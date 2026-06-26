@@ -84,6 +84,15 @@ void gpu_copy_rk_matrix_column_to_rlwe_component(
     std::size_t subring_degree,
     std::size_t column);
 
+void gpu_copy_rlwe_component_to_rk_matrix_column(
+    const GpuDeviceRlweCiphertext& input,
+    GpuDeviceUint64Buffer& output,
+    std::size_t component,
+    std::size_t tower,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t column);
+
 GpuDeviceMlweMatrixCiphertext gpu_upload_mlwe_ciphertext(
     const GpuCkksContext& context,
     std::size_t rows,

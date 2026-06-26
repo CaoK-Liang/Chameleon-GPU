@@ -274,6 +274,29 @@ __global__ void rk_matrix_column_to_rlwe_component_kernel(
     output[output_index] = input[input_index];
 }
 
+__global__ void rlwe_component_to_rk_matrix_column_kernel(
+    const std::uint64_t* input,
+    std::uint64_t* output,
+    std::size_t component,
+    std::size_t tower,
+    std::size_t tower_count,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t column,
+    std::size_t total) {
+    const std::size_t coeff_index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (coeff_index >= total)
+        return;
+    const std::size_t row = coeff_index % dim;
+    const std::size_t coeff = coeff_index / dim;
+    const std::size_t input_index =
+        (component * tower_count + tower) * total + coeff_index;
+    const std::size_t output_index =
+        (row * dim + column) * subring_degree + coeff;
+    output[output_index] = input[input_index];
+}
+
 __global__ void multiply_by_table_kernel(
     std::uint64_t* poly,
     const std::uint64_t* table,
@@ -2622,6 +2645,40 @@ void gpu_copy_rk_matrix_column_to_rlwe_component(
         input.data(), output.data(), component, tower, output.tower_count(),
         dim, subring_degree, column, degree);
     check_cuda(cudaGetLastError(), "device RK column to RLWE component");
+}
+
+void gpu_copy_rlwe_component_to_rk_matrix_column(
+    const GpuDeviceRlweCiphertext& input,
+    GpuDeviceUint64Buffer& output,
+    std::size_t component,
+    std::size_t tower,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t column) {
+    if (dim == 0 || subring_degree == 0)
+        throw std::invalid_argument("invalid RK matrix dimensions");
+    if (column >= dim)
+        throw std::out_of_range("RK matrix column out of range");
+    if (component >= input.component_count() || tower >= input.tower_count())
+        throw std::out_of_range("RLWE component or tower out of range");
+    if (input.is_ntt_form)
+        throw std::invalid_argument("RLWE to RK matrix expects coefficient form");
+    const std::size_t degree =
+        checked_mul(dim, subring_degree, "RK column polynomial degree");
+    if (degree != input.poly_modulus_degree())
+        throw std::invalid_argument("RLWE and RK column degree mismatch");
+    const std::size_t expected =
+        checked_mul(checked_mul(dim, dim, "RK matrix dimension"),
+                    subring_degree, "RK matrix tower words");
+    if (output.word_count() != expected)
+        throw std::invalid_argument("device RK column output shape mismatch");
+    constexpr int block_size = 256;
+    const int grid_size =
+        static_cast<int>((degree + block_size - 1) / block_size);
+    rlwe_component_to_rk_matrix_column_kernel<<<grid_size, block_size>>>(
+        input.data(), output.data(), component, tower, input.tower_count(),
+        dim, subring_degree, column, degree);
+    check_cuda(cudaGetLastError(), "device RLWE component to RK column");
 }
 
 GpuDeviceMlweMatrixCiphertext gpu_upload_mlwe_ciphertext(

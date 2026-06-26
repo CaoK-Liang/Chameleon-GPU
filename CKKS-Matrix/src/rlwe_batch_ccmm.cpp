@@ -935,6 +935,100 @@ GpuRkMatrix upload_rk_matrix_to_gpu(const RkMatrix &matrix) {
     return result;
 }
 
+RkMatrix download_gpu_rk_matrix(const GpuRkMatrix &matrix) {
+    validate_gpu_rk_shape(matrix);
+    RkMatrix result;
+    result.dim = matrix.dim;
+    result.subring_degree = matrix.subring_degree;
+    result.parms_id = matrix.parms_id;
+    result.towers.reserve(matrix.towers.size());
+    for (const auto &tower : matrix.towers) {
+        result.towers.push_back(gpu::gpu_download_u64_buffer(tower));
+    }
+    return result;
+}
+
+void validate_gpu_packed_rlwe_columns(
+    const seal::SEALContext &context,
+    const GpuPackedRlweCiphertexts &columns,
+    std::size_t dim,
+    std::size_t component) {
+    if (!is_power_of_two(dim) || columns.ciphertexts.size() != dim) {
+        throw std::invalid_argument("GPU batch CCMM expects dim power-of-two columns");
+    }
+    if (columns.ciphertexts.empty()) {
+        throw std::invalid_argument("empty GPU ciphertext matrix");
+    }
+    if (component >= 2) {
+        throw std::invalid_argument("GPU RK component must be 0 or 1");
+    }
+    const auto &data = context_data_for(context, columns.parms_id);
+    const std::size_t ring_degree = data.parms().poly_modulus_degree();
+    const std::size_t tower_count = data.parms().coeff_modulus().size();
+    if (ring_degree % dim != 0) {
+        throw std::invalid_argument("matrix dim must divide ring degree");
+    }
+    for (const auto &ciphertext : columns.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument("GPU ciphertext matrix has an empty column");
+        }
+        if (ciphertext->component_count() <= component ||
+            ciphertext->poly_modulus_degree() != ring_degree ||
+            ciphertext->tower_count() != tower_count) {
+            throw std::invalid_argument("GPU ciphertext column shape mismatch");
+        }
+    }
+}
+
+GpuRkMatrix component_to_gpu_rk_matrix(
+    const seal::SEALContext &context,
+    const GpuPackedRlweCiphertexts &columns,
+    std::size_t dim,
+    std::size_t component) {
+    validate_gpu_packed_rlwe_columns(context, columns, dim, component);
+    const auto &data = context_data_for(context, columns.parms_id);
+    const std::size_t ring_degree = data.parms().poly_modulus_degree();
+    const std::size_t tower_count = data.parms().coeff_modulus().size();
+    const std::size_t subring_degree = ring_degree / dim;
+
+    auto gpu_context = make_gpu_context_for_parms(context, columns.parms_id);
+    std::vector<std::unique_ptr<gpu::GpuDeviceRlweCiphertext>> owned_coeff_columns;
+    owned_coeff_columns.reserve(dim);
+    std::vector<const gpu::GpuDeviceRlweCiphertext*> coeff_columns(dim, nullptr);
+    for (std::size_t col = 0; col < dim; ++col) {
+        const auto &ciphertext = *columns.ciphertexts[col];
+        if (ciphertext.is_ntt_form) {
+            auto coeff_ciphertext =
+                std::make_unique<gpu::GpuDeviceRlweCiphertext>(
+                    gpu::gpu_clone_rlwe_ciphertext(ciphertext));
+            gpu::gpu_inverse_seal_ntt_inplace(gpu_context, *coeff_ciphertext);
+            coeff_columns[col] = coeff_ciphertext.get();
+            owned_coeff_columns.push_back(std::move(coeff_ciphertext));
+        } else {
+            coeff_columns[col] = &ciphertext;
+        }
+    }
+
+    GpuRkMatrix result;
+    result.dim = dim;
+    result.subring_degree = subring_degree;
+    result.parms_id = columns.parms_id;
+    const std::size_t tower_words = dim * dim * subring_degree;
+    result.towers.reserve(tower_count);
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        result.towers.emplace_back(tower_words);
+    }
+
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        for (std::size_t col = 0; col < dim; ++col) {
+            gpu::gpu_copy_rlwe_component_to_rk_matrix_column(
+                *coeff_columns[col], result.towers[tower], component,
+                tower, dim, subring_degree, col);
+        }
+    }
+    return result;
+}
+
 GpuRkMatrix transpose_gpu_rk_matrix(const GpuRkMatrix &input) {
     validate_gpu_rk_shape(input);
     GpuRkMatrix result;
@@ -1003,6 +1097,97 @@ gpu::GpuDeviceRlweCiphertext gpu_rk_matrices_column_to_rlwe_ntt(
     }
     gpu::gpu_forward_seal_ntt_inplace(gpu_context, result);
     return result;
+}
+
+gpu::GpuDeviceRlweCiphertext gpu_rk_matrix_column_to_relin_input_ntt(
+    const gpu::GpuCkksContext &gpu_context,
+    const GpuRkMatrix &c2,
+    std::size_t col,
+    double scale) {
+    validate_gpu_rk_shape(c2);
+    if (col >= c2.dim) {
+        throw std::out_of_range("device RK matrix column out of range");
+    }
+    const std::size_t ring_degree = c2.dim * c2.subring_degree;
+    if (ring_degree != gpu_context.poly_modulus_degree ||
+        c2.towers.size() != gpu_context.coeff_moduli.size()) {
+        throw std::invalid_argument("device RK matrix and GPU CKKS context shape mismatch");
+    }
+    gpu::GpuDeviceRlweCiphertext result(
+        3, ring_degree, gpu_context.coeff_moduli.size());
+    result.is_ntt_form = false;
+    result.scale = scale;
+    gpu::gpu_zero_rlwe_component(result, 0);
+    gpu::gpu_zero_rlwe_component(result, 1);
+    for (std::size_t tower = 0; tower < c2.towers.size(); ++tower) {
+        gpu::gpu_copy_rk_matrix_column_to_rlwe_component(
+            c2.towers[tower], result, 2, tower, c2.dim,
+            c2.subring_degree, col);
+    }
+    gpu::gpu_forward_seal_ntt_inplace(gpu_context, result);
+    return result;
+}
+
+std::pair<GpuRkMatrix, GpuRkMatrix> relinearize_d3_gpu(
+    const seal::SEALContext &context,
+    const seal::RelinKeys &relin_keys,
+    const RkMatrix &d3,
+    double scale) {
+    GpuRkMatrix d3_gpu = upload_rk_matrix_to_gpu(d3);
+    auto gpu_context = make_gpu_context_for_parms(context, d3.parms_id);
+    GpuPackedRlweCiphertexts relin_input;
+    relin_input.parms_id = d3.parms_id;
+    relin_input.scale = scale;
+    relin_input.ciphertexts.reserve(d3.dim);
+    for (std::size_t col = 0; col < d3.dim; ++col) {
+        auto device_ciphertext = gpu_rk_matrix_column_to_relin_input_ntt(
+            gpu_context, d3_gpu, col, scale);
+        relin_input.ciphertexts.push_back(
+            std::make_shared<gpu::GpuDeviceRlweCiphertext>(
+                std::move(device_ciphertext)));
+    }
+
+    GpuPackedRlweCiphertexts relined =
+        relinearize_gpu_rlwe_ciphertexts(context, relin_input, relin_keys);
+    GpuRkMatrix e0 =
+        component_to_gpu_rk_matrix(context, relined, d3.dim, 0);
+    GpuRkMatrix e1 =
+        component_to_gpu_rk_matrix(context, relined, d3.dim, 1);
+    return {std::move(e0), std::move(e1)};
+}
+
+GpuPackedRlweCiphertexts combine_and_rescale_gpu(
+    const seal::SEALContext &context,
+    const RkMatrix &d0,
+    const RkMatrix &d1,
+    const RkMatrix &d2,
+    const GpuRkMatrix &e0,
+    const GpuRkMatrix &e1,
+    double scale) {
+    GpuRkMatrix d0_gpu = upload_rk_matrix_to_gpu(d0);
+    GpuRkMatrix d1_gpu = upload_rk_matrix_to_gpu(d1);
+    GpuRkMatrix d2_gpu = upload_rk_matrix_to_gpu(d2);
+    GpuRkMatrix b = add_gpu_rk_matrix(context, d0_gpu, e0);
+    GpuRkMatrix d1_plus_d2 = add_gpu_rk_matrix(context, d1_gpu, d2_gpu);
+    GpuRkMatrix a = add_gpu_rk_matrix(context, d1_plus_d2, e1);
+    if (b.dim != a.dim || b.subring_degree != a.subring_degree ||
+        b.parms_id != a.parms_id) {
+        throw std::invalid_argument("GPU CCMM final component shape mismatch");
+    }
+
+    auto gpu_context = make_gpu_context_for_parms(context, b.parms_id);
+    GpuPackedRlweCiphertexts packed;
+    packed.parms_id = b.parms_id;
+    packed.scale = scale;
+    packed.ciphertexts.reserve(b.dim);
+    for (std::size_t col = 0; col < b.dim; ++col) {
+        auto device_ciphertext = gpu_rk_matrices_column_to_rlwe_ntt(
+            gpu_context, b, a, col, scale);
+        packed.ciphertexts.push_back(
+            std::make_shared<gpu::GpuDeviceRlweCiphertext>(
+                std::move(device_ciphertext)));
+    }
+    return rescale_gpu_rlwe_ciphertexts_to_next(context, packed);
 }
 
 std::vector<std::uint64_t> rk_matrix_column_to_ntt_poly(
@@ -1669,10 +1854,22 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
         left_columns.front().scale() * right_columns.front().scale();
 
     RlweBatchCcmmStats local_stats;
-    RkMatrix b_left = component_to_rk_matrix(context, left_columns, matrix_dim, 0);
-    RkMatrix a_left = component_to_rk_matrix(context, left_columns, matrix_dim, 1);
-    RkMatrix b_right = component_to_rk_matrix(context, right_columns, matrix_dim, 0);
-    RkMatrix a_right = component_to_rk_matrix(context, right_columns, matrix_dim, 1);
+    GpuPackedRlweCiphertexts left_gpu =
+        upload_seal_ciphertexts_to_gpu_rlwe(context, left_columns);
+    GpuPackedRlweCiphertexts right_gpu =
+        upload_seal_ciphertexts_to_gpu_rlwe(context, right_columns);
+    GpuRkMatrix b_left_gpu =
+        component_to_gpu_rk_matrix(context, left_gpu, matrix_dim, 0);
+    GpuRkMatrix a_left_gpu =
+        component_to_gpu_rk_matrix(context, left_gpu, matrix_dim, 1);
+    GpuRkMatrix b_right_gpu =
+        component_to_gpu_rk_matrix(context, right_gpu, matrix_dim, 0);
+    GpuRkMatrix a_right_gpu =
+        component_to_gpu_rk_matrix(context, right_gpu, matrix_dim, 1);
+    RkMatrix b_left = download_gpu_rk_matrix(b_left_gpu);
+    RkMatrix a_left = download_gpu_rk_matrix(a_left_gpu);
+    RkMatrix b_right = download_gpu_rk_matrix(b_right_gpu);
+    RkMatrix a_right = download_gpu_rk_matrix(a_right_gpu);
 
     auto start = Clock::now();
     auto [b_right_row, a_right_row] =
@@ -1693,11 +1890,12 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
         cmt_row_to_column(context, galois_keys, c10, c11, product_scale);
     auto after_second_cmt = Clock::now();
 
-    auto [e0, e1] = relinearize_d3(context, relin_keys, d3, product_scale);
+    auto [e0_gpu, e1_gpu] =
+        relinearize_d3_gpu(context, relin_keys, d3, product_scale);
     auto after_relin = Clock::now();
 
     auto result = combine_and_rescale_gpu(
-        context, d0, d1, d2, e0, e1, product_scale);
+        context, d0, d1, d2, e0_gpu, e1_gpu, product_scale);
     auto after_rescale = Clock::now();
 
     local_stats.right_cmt_ms = elapsed_ms(start, after_right_cmt);
@@ -1730,16 +1928,28 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_right_transposed_gpu(
         left_columns.front().scale() * right_transposed_columns.front().scale();
 
     RlweBatchCcmmStats local_stats;
-    RkMatrix b_left = component_to_rk_matrix(context, left_columns, matrix_dim, 0);
-    RkMatrix a_left = component_to_rk_matrix(context, left_columns, matrix_dim, 1);
-    RkMatrix b_right_transposed =
-        component_to_rk_matrix(context, right_transposed_columns, matrix_dim, 0);
-    RkMatrix a_right_transposed =
-        component_to_rk_matrix(context, right_transposed_columns, matrix_dim, 1);
+    GpuPackedRlweCiphertexts left_gpu =
+        upload_seal_ciphertexts_to_gpu_rlwe(context, left_columns);
+    GpuPackedRlweCiphertexts right_transposed_gpu =
+        upload_seal_ciphertexts_to_gpu_rlwe(context, right_transposed_columns);
+    GpuRkMatrix b_left_gpu =
+        component_to_gpu_rk_matrix(context, left_gpu, matrix_dim, 0);
+    GpuRkMatrix a_left_gpu =
+        component_to_gpu_rk_matrix(context, left_gpu, matrix_dim, 1);
+    GpuRkMatrix b_right_transposed_gpu =
+        component_to_gpu_rk_matrix(context, right_transposed_gpu, matrix_dim, 0);
+    GpuRkMatrix a_right_transposed_gpu =
+        component_to_gpu_rk_matrix(context, right_transposed_gpu, matrix_dim, 1);
+    RkMatrix b_left = download_gpu_rk_matrix(b_left_gpu);
+    RkMatrix a_left = download_gpu_rk_matrix(a_left_gpu);
 
     auto start = Clock::now();
-    RkMatrix b_right_row = transpose_rk_matrix(b_right_transposed);
-    RkMatrix a_right_row = transpose_rk_matrix(a_right_transposed);
+    GpuRkMatrix b_right_row_gpu =
+        transpose_gpu_rk_matrix(b_right_transposed_gpu);
+    GpuRkMatrix a_right_row_gpu =
+        transpose_gpu_rk_matrix(a_right_transposed_gpu);
+    RkMatrix b_right_row = download_gpu_rk_matrix(b_right_row_gpu);
+    RkMatrix a_right_row = download_gpu_rk_matrix(a_right_row_gpu);
     auto after_right_layout = Clock::now();
 
     RkMatrix c00 = multiply_rk_matrix(context, b_left, b_right_row);
@@ -1755,11 +1965,12 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_right_transposed_gpu(
         cmt_row_to_column(context, galois_keys, c10, c11, product_scale);
     auto after_second_cmt = Clock::now();
 
-    auto [e0, e1] = relinearize_d3(context, relin_keys, d3, product_scale);
+    auto [e0_gpu, e1_gpu] =
+        relinearize_d3_gpu(context, relin_keys, d3, product_scale);
     auto after_relin = Clock::now();
 
     auto result = combine_and_rescale_gpu(
-        context, d0, d1, d2, e0, e1, product_scale);
+        context, d0, d1, d2, e0_gpu, e1_gpu, product_scale);
     auto after_rescale = Clock::now();
 
     local_stats.right_cmt_ms = elapsed_ms(start, after_right_layout);
