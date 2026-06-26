@@ -1,0 +1,225 @@
+#pragma once
+
+#include "gpu_ckks_context.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace ckks_matrix::gpu {
+
+void gpu_rns_add_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs);
+
+void gpu_rns_sub_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs);
+
+void gpu_rns_multiply_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs);
+
+void gpu_forward_negacyclic_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly);
+
+void gpu_inverse_negacyclic_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly);
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::uint64_t* poly,
+    std::size_t word_count);
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::uint64_t* poly,
+    std::size_t word_count);
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly);
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly);
+
+std::vector<std::uint64_t> gpu_rescale_ntt_poly_to_next(
+    const GpuCkksContext& context,
+    const std::vector<std::uint64_t>& poly);
+
+GpuDeviceRnsPolynomial gpu_upload_rns_poly(
+    const GpuCkksContext& context,
+    const std::vector<std::uint64_t>& poly);
+
+std::vector<std::uint64_t> gpu_download_rns_poly(
+    const GpuDeviceRnsPolynomial& poly);
+
+GpuDeviceUint64Buffer gpu_upload_u64_buffer(
+    const std::vector<std::uint64_t>& data);
+
+GpuDeviceMlweMatrixCiphertext gpu_upload_mlwe_ciphertext(
+    const GpuCkksContext& context,
+    std::size_t rows,
+    std::size_t cols,
+    const std::vector<std::vector<std::uint64_t>>& a_towers,
+    const std::vector<std::vector<std::uint64_t>>& b_towers,
+    double scale);
+
+void gpu_download_mlwe_ciphertext(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::vector<std::vector<std::uint64_t>>& a_towers,
+    std::vector<std::vector<std::uint64_t>>& b_towers);
+
+void gpu_zero_mlwe_ciphertext(GpuDeviceMlweMatrixCiphertext& ciphertext);
+
+GpuDeviceMlweMatrixCiphertext gpu_decompose_rlwe_ciphertexts_to_mlwe(
+    const GpuCkksContext& context,
+    const std::vector<const GpuDeviceRlweCiphertext*>& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ciphertext,
+    double scale);
+
+GpuDeviceRlweCiphertext gpu_upload_rlwe_ciphertext(
+    const GpuCkksContext& context,
+    const std::vector<std::vector<std::uint64_t>>& components,
+    bool is_ntt_form,
+    double scale);
+
+std::vector<std::vector<std::uint64_t>> gpu_download_rlwe_ciphertext(
+    const GpuDeviceRlweCiphertext& ciphertext);
+
+GpuDeviceRlweCiphertext gpu_clone_rlwe_ciphertext(
+    const GpuDeviceRlweCiphertext& ciphertext);
+
+GpuDeviceRlweCiphertext gpu_make_rlwe_accumulator_from_c0_ntt(
+    const GpuDeviceRnsPolynomial& c0_ntt,
+    std::size_t component_count,
+    double scale);
+
+void gpu_reset_rlwe_accumulator_from_c0_ntt(
+    const GpuDeviceRnsPolynomial& c0_ntt,
+    GpuDeviceRlweCiphertext& accumulator,
+    std::size_t component_count,
+    double scale);
+
+GpuDeviceRnsPolynomial gpu_pack_blas_ub_strip_to_device_coeff_poly(
+    const GpuCkksContext& context,
+    const std::vector<std::vector<std::uint64_t>>& tower_products,
+    std::size_t strip,
+    std::size_t ciphertext_cols,
+    std::size_t rows_per_ciphertext);
+
+GpuDeviceRnsPolynomial gpu_pack_blas_ua_component_strip_to_device_coeff_poly(
+    const GpuCkksContext& context,
+    const std::vector<std::vector<std::uint64_t>>& tower_products,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t ciphertext_cols,
+    std::size_t rows_per_ciphertext);
+
+GpuDeviceRnsPolynomial gpu_pack_mlwe_b_strip_to_device_coeff_poly(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext);
+
+void gpu_pack_mlwe_b_strip_to_device_coeff_poly_into(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    GpuDeviceRnsPolynomial& output);
+
+GpuDeviceRnsPolynomial gpu_pack_mlwe_a_component_strip_to_device_coeff_poly(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext);
+
+GpuDeviceRlweCiphertext gpu_pack_mlwe_a_strip_components_to_device_ntt_batch(
+    const GpuCkksContext& context,
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext);
+
+void gpu_pack_mlwe_a_strip_components_to_device_ntt_batch_into(
+    const GpuCkksContext& context,
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    GpuDeviceRlweCiphertext& output);
+
+void gpu_unpack_device_coeff_poly_to_mlwe_b_strip(
+    const GpuDeviceRnsPolynomial& coeff_poly,
+    GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext);
+
+void gpu_unpack_device_coeff_poly_to_mlwe_a_component_strip(
+    const GpuDeviceRnsPolynomial& coeff_poly,
+    GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext);
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRnsPolynomial& poly);
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRnsPolynomial& poly);
+
+GpuDeviceRnsPolynomial gpu_rescale_ntt_poly_to_next_device(
+    const GpuCkksContext& context,
+    const GpuDeviceRnsPolynomial& poly);
+
+std::vector<std::uint64_t> gpu_keyswitch_stage1_accumulate(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const std::vector<std::uint64_t>& target_ntt,
+    const std::vector<std::uint64_t>& flattened_key,
+    std::size_t key_component_count);
+
+std::vector<std::uint64_t> gpu_keyswitch_stage2_modswitch_accumulate(
+    const GpuCkksContext& switch_context,
+    const GpuCkksContext& current_context,
+    const std::vector<std::uint64_t>& stage1_product,
+    const std::vector<std::uint64_t>& accumulator_ntt,
+    std::size_t key_component_count);
+
+std::vector<std::uint64_t> gpu_keyswitch_batched_accumulate(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const std::vector<std::uint64_t>& targets_ntt,
+    const std::vector<std::uint64_t>& flattened_keys,
+    const std::vector<std::uint64_t>& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count);
+
+void gpu_keyswitch_batched_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    const std::vector<std::uint64_t>& flattened_keys,
+    GpuDeviceRlweCiphertext& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count);
+
+void gpu_keyswitch_batched_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    const GpuDeviceUint64Buffer& flattened_keys,
+    GpuDeviceRlweCiphertext& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count);
+
+}  // namespace ckks_matrix::gpu

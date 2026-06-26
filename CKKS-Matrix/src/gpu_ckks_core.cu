@@ -1,0 +1,3059 @@
+#include "gpu_ckks_core.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+namespace ckks_matrix::gpu {
+namespace {
+
+void check_cuda(cudaError_t status, const char* op) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(op) + " failed: " + cudaGetErrorString(status));
+}
+
+std::size_t checked_mul(std::size_t a, std::size_t b, const char* name) {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
+        throw std::overflow_error(std::string(name) + " size overflow");
+    return a * b;
+}
+
+void validate_poly_shape(const GpuCkksContext& context, const std::vector<std::uint64_t>& poly) {
+    if (poly.size() != context.rns_word_count())
+        throw std::invalid_argument("unexpected GPU RNS polynomial size");
+}
+
+void validate_poly_shape(const GpuCkksContext& context, std::size_t word_count) {
+    if (word_count != context.rns_word_count())
+        throw std::invalid_argument("unexpected GPU RNS polynomial size");
+}
+
+template <typename T>
+class DeviceBuffer {
+public:
+    explicit DeviceBuffer(std::size_t count = 0) : count_(count) {
+        if (count_ != 0) {
+            check_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr_),
+                                  checked_mul(count_, sizeof(T), "device allocation")),
+                       "cudaMalloc");
+        }
+    }
+
+    ~DeviceBuffer() {
+        if (ptr_ != nullptr)
+            cudaFree(ptr_);
+    }
+
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+    T* get() { return ptr_; }
+    const T* get() const { return ptr_; }
+    std::size_t count() const { return count_; }
+
+    void ensure(std::size_t count) {
+        if (count <= count_)
+            return;
+        if (ptr_ != nullptr) {
+            cudaFree(ptr_);
+            ptr_ = nullptr;
+            count_ = 0;
+        }
+        count_ = count;
+        if (count_ != 0) {
+            check_cuda(cudaMalloc(reinterpret_cast<void**>(&ptr_),
+                                  checked_mul(count_, sizeof(T), "device allocation")),
+                       "cudaMalloc");
+        }
+    }
+
+private:
+    T* ptr_ = nullptr;
+    std::size_t count_ = 0;
+};
+
+__device__ std::uint64_t add_mod_device(
+    std::uint64_t a, std::uint64_t b, std::uint64_t modulus) {
+    const std::uint64_t sum = a + b;
+    return (sum >= modulus || sum < a) ? sum - modulus : sum;
+}
+
+__device__ std::uint64_t sub_mod_device(
+    std::uint64_t a, std::uint64_t b, std::uint64_t modulus) {
+    return a >= b ? a - b : modulus - (b - a);
+}
+
+__device__ std::uint64_t mul_mod_device(
+    std::uint64_t a, std::uint64_t b, std::uint64_t modulus) {
+    return static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(a) * b) % modulus);
+}
+
+__global__ void rns_add_kernel(
+    std::uint64_t* lhs,
+    const std::uint64_t* rhs,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::uint64_t modulus = moduli[index / degree];
+    lhs[index] = add_mod_device(lhs[index], rhs[index], modulus);
+}
+
+__global__ void rns_sub_kernel(
+    std::uint64_t* lhs,
+    const std::uint64_t* rhs,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::uint64_t modulus = moduli[index / degree];
+    lhs[index] = sub_mod_device(lhs[index], rhs[index], modulus);
+}
+
+__global__ void rns_mul_kernel(
+    std::uint64_t* lhs,
+    const std::uint64_t* rhs,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::uint64_t modulus = moduli[index / degree];
+    lhs[index] = mul_mod_device(lhs[index], rhs[index], modulus);
+}
+
+__global__ void multiply_by_table_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* table,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::size_t tower = index / degree;
+    const std::size_t coeff = index - tower * degree;
+    poly[index] = mul_mod_device(poly[index], table[tower * degree + coeff], moduli[tower]);
+}
+
+__global__ void multiply_by_tower_scalar_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* scalars,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::size_t tower = index / degree;
+    poly[index] = mul_mod_device(poly[index], scalars[tower], moduli[tower]);
+}
+
+__global__ void bit_reverse_kernel(
+    std::uint64_t* poly,
+    const std::uint32_t* bit_reverse,
+    std::size_t degree,
+    std::size_t tower_count) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = degree * tower_count;
+    if (index >= total)
+        return;
+    const std::size_t tower = index / degree;
+    const std::size_t coeff = index - tower * degree;
+    const std::size_t reversed = bit_reverse[coeff];
+    if (coeff < reversed) {
+        const std::size_t other = tower * degree + reversed;
+        const std::uint64_t tmp = poly[index];
+        poly[index] = poly[other];
+        poly[other] = tmp;
+    }
+}
+
+__global__ void ntt_stage_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* roots,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t half_size,
+    std::size_t tower_count) {
+    const std::size_t butterflies_per_tower = degree / 2;
+    const std::size_t task = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = butterflies_per_tower * tower_count;
+    if (task >= total)
+        return;
+
+    const std::size_t tower = task / butterflies_per_tower;
+    const std::size_t local = task - tower * butterflies_per_tower;
+    const std::size_t group = local / half_size;
+    const std::size_t offset = local - group * half_size;
+    const std::size_t span = half_size * 2;
+    const std::size_t root_step = degree / span;
+    const std::size_t left_index = tower * degree + group * span + offset;
+    const std::size_t right_index = left_index + half_size;
+
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t w = roots[tower * degree + offset * root_step];
+    const std::uint64_t u = poly[left_index];
+    const std::uint64_t v = mul_mod_device(poly[right_index], w, modulus);
+    poly[left_index] = add_mod_device(u, v, modulus);
+    poly[right_index] = sub_mod_device(u, v, modulus);
+}
+
+__global__ void seal_forward_ntt_stage_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* roots,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t m,
+    std::size_t gap,
+    std::size_t tower_count) {
+    const std::size_t butterflies_per_tower = degree / 2;
+    const std::size_t task = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = butterflies_per_tower * tower_count;
+    if (task >= total)
+        return;
+
+    const std::size_t tower = task / butterflies_per_tower;
+    const std::size_t local = task - tower * butterflies_per_tower;
+    const std::size_t group = local / gap;
+    const std::size_t offset = local - group * gap;
+    const std::size_t left_index = tower * degree + group * (gap << 1U) + offset;
+    const std::size_t right_index = left_index + gap;
+
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t root = roots[tower * degree + m + group];
+    const std::uint64_t u = poly[left_index];
+    const std::uint64_t v = mul_mod_device(poly[right_index], root, modulus);
+    poly[left_index] = add_mod_device(u, v, modulus);
+    poly[right_index] = sub_mod_device(u, v, modulus);
+}
+
+__global__ void seal_inverse_ntt_stage_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* roots,
+    const std::uint64_t* inverse_degree_mod,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t m,
+    std::size_t gap,
+    std::size_t tower_count) {
+    const std::size_t butterflies_per_tower = degree / 2;
+    const std::size_t task = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = butterflies_per_tower * tower_count;
+    if (task >= total)
+        return;
+
+    const std::size_t tower = task / butterflies_per_tower;
+    const std::size_t local = task - tower * butterflies_per_tower;
+    const std::size_t group = local / gap;
+    const std::size_t offset = local - group * gap;
+    const std::size_t left_index = tower * degree + group * (gap << 1U) + offset;
+    const std::size_t right_index = left_index + gap;
+    const std::size_t root_index = degree - (m << 1U) + 1U + group;
+
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t root = roots[tower * degree + root_index];
+    const std::uint64_t u = poly[left_index];
+    const std::uint64_t v = poly[right_index];
+    std::uint64_t sum = add_mod_device(u, v, modulus);
+    std::uint64_t diff = sub_mod_device(u, v, modulus);
+    diff = mul_mod_device(diff, root, modulus);
+
+    if (m == 1) {
+        const std::uint64_t scalar = inverse_degree_mod[tower];
+        sum = mul_mod_device(sum, scalar, modulus);
+        diff = mul_mod_device(diff, scalar, modulus);
+    }
+
+    poly[left_index] = sum;
+    poly[right_index] = diff;
+}
+
+__global__ void seal_forward_ntt_stage_repeated_tables_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* roots,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t m,
+    std::size_t gap,
+    std::size_t tower_count,
+    std::size_t batch_count) {
+    const std::size_t butterflies_per_tower = degree / 2;
+    const std::size_t task = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t towers_per_batch = butterflies_per_tower * tower_count;
+    const std::size_t total = towers_per_batch * batch_count;
+    if (task >= total)
+        return;
+
+    const std::size_t batch = task / towers_per_batch;
+    const std::size_t batch_local = task - batch * towers_per_batch;
+    const std::size_t tower = batch_local / butterflies_per_tower;
+    const std::size_t local = batch_local - tower * butterflies_per_tower;
+    const std::size_t group = local / gap;
+    const std::size_t offset = local - group * gap;
+    const std::size_t base = (batch * tower_count + tower) * degree;
+    const std::size_t left_index = base + group * (gap << 1U) + offset;
+    const std::size_t right_index = left_index + gap;
+
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t root = roots[tower * degree + m + group];
+    const std::uint64_t u = poly[left_index];
+    const std::uint64_t v = mul_mod_device(poly[right_index], root, modulus);
+    poly[left_index] = add_mod_device(u, v, modulus);
+    poly[right_index] = sub_mod_device(u, v, modulus);
+}
+
+__global__ void seal_inverse_ntt_stage_repeated_tables_kernel(
+    std::uint64_t* poly,
+    const std::uint64_t* roots,
+    const std::uint64_t* inverse_degree_mod,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t m,
+    std::size_t gap,
+    std::size_t tower_count,
+    std::size_t batch_count) {
+    const std::size_t butterflies_per_tower = degree / 2;
+    const std::size_t task = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t towers_per_batch = butterflies_per_tower * tower_count;
+    const std::size_t total = towers_per_batch * batch_count;
+    if (task >= total)
+        return;
+
+    const std::size_t batch = task / towers_per_batch;
+    const std::size_t batch_local = task - batch * towers_per_batch;
+    const std::size_t tower = batch_local / butterflies_per_tower;
+    const std::size_t local = batch_local - tower * butterflies_per_tower;
+    const std::size_t group = local / gap;
+    const std::size_t offset = local - group * gap;
+    const std::size_t base = (batch * tower_count + tower) * degree;
+    const std::size_t left_index = base + group * (gap << 1U) + offset;
+    const std::size_t right_index = left_index + gap;
+    const std::size_t root_index = degree - (m << 1U) + 1U + group;
+
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t root = roots[tower * degree + root_index];
+    const std::uint64_t u = poly[left_index];
+    const std::uint64_t v = poly[right_index];
+    std::uint64_t sum = add_mod_device(u, v, modulus);
+    std::uint64_t diff = sub_mod_device(u, v, modulus);
+    diff = mul_mod_device(diff, root, modulus);
+
+    if (m == 1) {
+        const std::uint64_t scalar = inverse_degree_mod[tower];
+        sum = mul_mod_device(sum, scalar, modulus);
+        diff = mul_mod_device(diff, scalar, modulus);
+    }
+
+    poly[left_index] = sum;
+    poly[right_index] = diff;
+}
+
+__global__ void add_scalar_mod_kernel(
+    std::uint64_t* poly,
+    std::uint64_t scalar,
+    std::uint64_t modulus,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    poly[index] = add_mod_device(poly[index], scalar, modulus);
+}
+
+__global__ void rescale_prepare_correction_kernel(
+    const std::uint64_t* last_coeff,
+    std::uint64_t* correction,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::uint64_t last_modulus,
+    std::uint64_t half_last_modulus) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t total = degree * tower_count;
+    if (index >= total)
+        return;
+
+    const std::size_t tower = index / degree;
+    const std::size_t coeff = index - tower * degree;
+    const std::uint64_t modulus = moduli[tower];
+    std::uint64_t value = last_coeff[coeff];
+    if (modulus < last_modulus)
+        value %= modulus;
+    const std::uint64_t half_mod = half_last_modulus % modulus;
+    correction[index] = sub_mod_device(value, half_mod, modulus);
+}
+
+__global__ void rescale_finish_kernel(
+    const std::uint64_t* input_ntt,
+    const std::uint64_t* correction_ntt,
+    std::uint64_t* output_ntt,
+    const std::uint64_t* inv_q_last_mod_q,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t tower = index / degree;
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t diff = sub_mod_device(input_ntt[index], correction_ntt[index], modulus);
+    output_ntt[index] = mul_mod_device(diff, inv_q_last_mod_q[tower], modulus);
+}
+
+__global__ void rescale_prepare_correction_batched_kernel(
+    const std::uint64_t* last_coeff,
+    std::uint64_t* correction,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t batch_count,
+    std::uint64_t last_modulus,
+    std::uint64_t half_last_modulus) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t per_batch = degree * tower_count;
+    const std::size_t total = per_batch * batch_count;
+    if (index >= total)
+        return;
+
+    const std::size_t batch = index / per_batch;
+    const std::size_t local = index - batch * per_batch;
+    const std::size_t tower = local / degree;
+    const std::size_t coeff = local - tower * degree;
+    const std::uint64_t modulus = moduli[tower];
+    std::uint64_t value = last_coeff[batch * degree + coeff];
+    if (modulus < last_modulus)
+        value %= modulus;
+    const std::uint64_t half_mod = half_last_modulus % modulus;
+    correction[index] = sub_mod_device(value, half_mod, modulus);
+}
+
+__global__ void rescale_finish_batched_kernel(
+    const std::uint64_t* input_ntt,
+    const std::uint64_t* correction_ntt,
+    std::uint64_t* output_ntt,
+    const std::uint64_t* inv_q_last_mod_q,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t input_tower_count,
+    std::size_t tower_count,
+    std::size_t batch_count) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t per_batch = degree * tower_count;
+    const std::size_t total = per_batch * batch_count;
+    if (index >= total)
+        return;
+
+    const std::size_t local = index % per_batch;
+    const std::size_t tower = local / degree;
+    const std::uint64_t modulus = moduli[tower];
+    const std::size_t batch = index / per_batch;
+    const std::size_t input_index =
+        batch * input_tower_count * degree + tower * degree + (local - tower * degree);
+    const std::uint64_t diff =
+        sub_mod_device(input_ntt[input_index], correction_ntt[index], modulus);
+    output_ntt[index] = mul_mod_device(diff, inv_q_last_mod_q[tower], modulus);
+}
+
+__global__ void convert_coeff_modulus_kernel(
+    const std::uint64_t* input,
+    std::uint64_t* output,
+    std::uint64_t source_modulus,
+    std::uint64_t target_modulus,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    std::uint64_t value = input[index];
+    if (source_modulus > target_modulus)
+        value %= target_modulus;
+    output[index] = value;
+}
+
+__global__ void keyswitch_stage1_accumulate_kernel(
+    const std::uint64_t* operands,
+    const std::uint64_t* flattened_key,
+    std::uint64_t* output,
+    const std::uint64_t* output_moduli,
+    std::size_t degree,
+    std::size_t decomp_modulus_size,
+    std::size_t rns_modulus_size,
+    std::size_t key_component_count,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t coeff = index % degree;
+    const std::size_t tower = (index / degree) % rns_modulus_size;
+    const std::size_t component = index / (degree * rns_modulus_size);
+    const std::uint64_t modulus = output_moduli[tower];
+
+    unsigned __int128 accumulator = 0;
+    for (std::size_t j = 0; j < decomp_modulus_size; ++j) {
+        const std::uint64_t operand =
+            operands[(tower * decomp_modulus_size + j) * degree + coeff];
+        const std::uint64_t key_value =
+            flattened_key[((j * key_component_count + component) * rns_modulus_size + tower) *
+                          degree + coeff];
+        accumulator += static_cast<unsigned __int128>(operand) * key_value;
+        accumulator %= modulus;
+    }
+    output[index] = static_cast<std::uint64_t>(accumulator);
+}
+
+__global__ void keyswitch_stage1_fill_batched_operands_kernel(
+    const std::uint64_t* targets_ntt,
+    const std::uint64_t* target_coeff,
+    std::uint64_t* operands,
+    const std::uint64_t* current_moduli,
+    const std::uint64_t* output_moduli,
+    std::size_t degree,
+    std::size_t decomp_modulus_size,
+    std::size_t rns_modulus_size,
+    std::size_t switch_component_count,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t coeff = index % degree;
+    const std::size_t switch_component = (index / degree) % switch_component_count;
+    const std::size_t j =
+        (index / (degree * switch_component_count)) % decomp_modulus_size;
+    const std::size_t tower =
+        index / (degree * switch_component_count * decomp_modulus_size);
+
+    std::uint64_t value = 0;
+    if (tower == j) {
+        value =
+            targets_ntt[(switch_component * decomp_modulus_size + j) * degree + coeff];
+    } else {
+        value =
+            target_coeff[(switch_component * decomp_modulus_size + j) * degree + coeff];
+        const std::uint64_t source_modulus = current_moduli[j];
+        const std::uint64_t target_modulus = output_moduli[tower];
+        if (source_modulus > target_modulus)
+            value %= target_modulus;
+    }
+
+    operands[index] = value;
+}
+
+__global__ void keyswitch_stage1_accumulate_batched_kernel(
+    const std::uint64_t* operands,
+    const std::uint64_t* flattened_keys,
+    std::uint64_t* output,
+    const std::uint64_t* output_moduli,
+    std::size_t degree,
+    std::size_t decomp_modulus_size,
+    std::size_t rns_modulus_size,
+    std::size_t switch_component_count,
+    std::size_t key_component_count,
+    std::size_t key_words_per_switch_component,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t coeff = index % degree;
+    const std::size_t tower = (index / degree) % rns_modulus_size;
+    const std::size_t key_component =
+        (index / (degree * rns_modulus_size)) % key_component_count;
+    const std::size_t switch_component =
+        index / (degree * rns_modulus_size * key_component_count);
+    const std::uint64_t modulus = output_moduli[tower];
+
+    unsigned __int128 accumulator = 0;
+    for (std::size_t j = 0; j < decomp_modulus_size; ++j) {
+        const std::uint64_t operand =
+            operands[((tower * decomp_modulus_size + j) * switch_component_count +
+                      switch_component) *
+                         degree +
+                     coeff];
+        const std::uint64_t key_value =
+            flattened_keys[switch_component * key_words_per_switch_component +
+                           ((j * key_component_count + key_component) *
+                                rns_modulus_size +
+                            tower) *
+                               degree +
+                           coeff];
+        accumulator += static_cast<unsigned __int128>(operand) * key_value;
+        accumulator %= modulus;
+    }
+
+    output[index] = static_cast<std::uint64_t>(accumulator);
+}
+
+__global__ void keyswitch_stage2_accumulate_batched_kernel(
+    const std::uint64_t* rescaled_products,
+    std::uint64_t* accumulator,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t current_modulus_size,
+    std::size_t switch_component_count,
+    std::size_t key_component_count,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t current_poly_words = degree * current_modulus_size;
+    const std::size_t key_component = index / current_poly_words;
+    const std::size_t local = index - key_component * current_poly_words;
+    const std::size_t tower = local / degree;
+    const std::size_t coeff = local - tower * degree;
+    const std::uint64_t modulus = moduli[tower];
+
+    std::uint64_t value = accumulator[index];
+    for (std::size_t switch_component = 0;
+         switch_component < switch_component_count;
+         ++switch_component) {
+        const std::size_t product_index =
+            ((switch_component * key_component_count + key_component) *
+                 current_modulus_size +
+             tower) *
+                degree +
+            coeff;
+        value = add_mod_device(value, rescaled_products[product_index], modulus);
+    }
+    accumulator[index] = value;
+}
+
+__global__ void pack_blas_ub_strip_kernel(
+    const std::uint64_t* tower_products,
+    std::uint64_t* output_poly,
+    std::size_t product_words_per_tower,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t strip,
+    std::size_t ciphertext_cols,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t tower = index / degree;
+    const std::size_t coeff = index - tower * degree;
+    std::uint64_t value = 0;
+    if (tower < tower_count && coeff < ciphertext_cols * rows_per_ciphertext) {
+        const std::size_t h = coeff / rows_per_ciphertext;
+        const std::size_t row_in_strip = coeff - h * rows_per_ciphertext;
+        const std::size_t out_row = strip * rows_per_ciphertext + row_in_strip;
+        value = tower_products[tower * product_words_per_tower +
+                               out_row * ciphertext_cols + h];
+    }
+    output_poly[index] = value;
+}
+
+__global__ void pack_blas_ua_component_strip_kernel(
+    const std::uint64_t* tower_products,
+    std::uint64_t* output_poly,
+    std::size_t product_words_per_tower,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t ciphertext_cols,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t tower = index / degree;
+    const std::size_t coeff = index - tower * degree;
+    std::uint64_t value = 0;
+    if (tower < tower_count && coeff < ciphertext_cols * rows_per_ciphertext) {
+        const std::size_t h = coeff / rows_per_ciphertext;
+        const std::size_t row_in_strip = coeff - h * rows_per_ciphertext;
+        const std::size_t out_row = strip * rows_per_ciphertext + row_in_strip;
+        value = tower_products[tower * product_words_per_tower +
+                               out_row * degree + component * ciphertext_cols + h];
+    }
+    output_poly[index] = value;
+}
+
+__global__ void pack_mlwe_a_components_strip_batch_kernel(
+    const std::uint64_t* mlwe_a,
+    std::uint64_t* output_polys,
+    std::size_t a_words_per_tower,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t cols,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t words_per_poly = tower_count * degree;
+    const std::size_t component = index / words_per_poly;
+    const std::size_t local = index - component * words_per_poly;
+    const std::size_t tower = local / degree;
+    const std::size_t coeff = local - tower * degree;
+
+    std::uint64_t value = 0;
+    if (component < rows_per_ciphertext && tower < tower_count &&
+        coeff < cols * rows_per_ciphertext) {
+        const std::size_t h = coeff / rows_per_ciphertext;
+        const std::size_t row_in_strip = coeff - h * rows_per_ciphertext;
+        const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+        value = mlwe_a[tower * a_words_per_tower +
+                       row * degree + component * cols + h];
+    }
+    output_polys[index] = value;
+}
+
+__global__ void unpack_mlwe_b_strip_kernel(
+    const std::uint64_t* coeff_poly,
+    std::uint64_t* mlwe_b,
+    std::size_t degree,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t b_words_per_tower,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t entries_per_tower = rows_per_ciphertext * cols;
+    const std::size_t tower = index / entries_per_tower;
+    const std::size_t local = index - tower * entries_per_tower;
+    const std::size_t h = local / rows_per_ciphertext;
+    const std::size_t row_in_strip = local - h * rows_per_ciphertext;
+    const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+    if (row >= rows)
+        return;
+
+    mlwe_b[tower * b_words_per_tower + row * cols + h] =
+        coeff_poly[tower * degree + h * rows_per_ciphertext + row_in_strip];
+}
+
+__global__ void unpack_mlwe_a_component_strip_kernel(
+    const std::uint64_t* coeff_poly,
+    std::uint64_t* mlwe_a,
+    std::size_t degree,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t a_words_per_tower,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t entries_per_tower = rows_per_ciphertext * cols;
+    const std::size_t tower = index / entries_per_tower;
+    const std::size_t local = index - tower * entries_per_tower;
+    const std::size_t h = local / rows_per_ciphertext;
+    const std::size_t row_in_strip = local - h * rows_per_ciphertext;
+    const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+    if (row >= rows)
+        return;
+
+    mlwe_a[tower * a_words_per_tower + row * degree + component * cols + h] =
+        coeff_poly[tower * degree + h * rows_per_ciphertext + row_in_strip];
+}
+
+__global__ void decompose_rlwe_b_to_mlwe_strip_kernel(
+    const std::uint64_t* coeff_rlwe,
+    std::uint64_t* mlwe_b,
+    std::size_t degree,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t tower_count,
+    std::size_t b_words_per_tower,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t entries_per_tower = rows_per_ciphertext * cols;
+    const std::size_t tower = index / entries_per_tower;
+    const std::size_t local = index - tower * entries_per_tower;
+    const std::size_t h = local / rows_per_ciphertext;
+    const std::size_t row_in_strip = local - h * rows_per_ciphertext;
+    const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+    if (tower >= tower_count || row >= rows)
+        return;
+
+    mlwe_b[tower * b_words_per_tower + row * cols + h] =
+        coeff_rlwe[tower * degree + h * rows_per_ciphertext + row_in_strip];
+}
+
+__global__ void decompose_rlwe_a_to_mlwe_strip_kernel(
+    const std::uint64_t* coeff_rlwe,
+    std::uint64_t* mlwe_a,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t tower_count,
+    std::size_t a_words_per_tower,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t entries_per_tower =
+        rows_per_ciphertext * rows_per_ciphertext * cols;
+    const std::size_t tower = index / entries_per_tower;
+    const std::size_t local = index - tower * entries_per_tower;
+    const std::size_t h = local % cols;
+    const std::size_t component = (local / cols) % rows_per_ciphertext;
+    const std::size_t row_in_strip = local / (cols * rows_per_ciphertext);
+    const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+    if (tower >= tower_count || row >= rows)
+        return;
+
+    std::size_t src_h = h;
+    std::size_t src_residue = 0;
+    bool negate = false;
+    if (row_in_strip >= component) {
+        src_residue = row_in_strip - component;
+    } else {
+        src_residue = rows_per_ciphertext + row_in_strip - component;
+        if (h == 0) {
+            src_h = cols - 1;
+            negate = true;
+        } else {
+            src_h = h - 1;
+        }
+    }
+
+    const std::size_t component_words = tower_count * degree;
+    std::uint64_t value =
+        coeff_rlwe[component_words + tower * degree +
+                   src_h * rows_per_ciphertext + src_residue];
+    if (negate && value != 0) {
+        const std::uint64_t modulus = moduli[tower];
+        value = modulus - value;
+    }
+    mlwe_a[tower * a_words_per_tower + row * degree + component * cols + h] =
+        value;
+}
+
+void copy_to_device(const std::vector<std::uint64_t>& src, DeviceBuffer<std::uint64_t>& dst, const char* name) {
+    if (src.empty())
+        return;
+    check_cuda(cudaMemcpy(dst.get(), src.data(), checked_mul(src.size(), sizeof(std::uint64_t), name),
+                          cudaMemcpyHostToDevice),
+               name);
+}
+
+void copy_to_device(const std::vector<std::uint32_t>& src, DeviceBuffer<std::uint32_t>& dst, const char* name) {
+    if (src.empty())
+        return;
+    check_cuda(cudaMemcpy(dst.get(), src.data(), checked_mul(src.size(), sizeof(std::uint32_t), name),
+                          cudaMemcpyHostToDevice),
+               name);
+}
+
+struct CachedGpuTables {
+    explicit CachedGpuTables(const GpuCkksContext& context)
+        : degree(context.poly_modulus_degree),
+          tower_count(context.coeff_moduli.size()),
+          total(context.rns_word_count()),
+          moduli(tower_count),
+          forward_roots(total),
+          inverse_roots(total),
+          inverse_degree(tower_count),
+          inv_q_last_mod_q(tower_count > 1 ? tower_count - 1 : 0) {
+        if (context.seal_ntt_roots.size() != total ||
+            context.seal_inverse_ntt_roots.size() != total ||
+            context.inverse_degree_mod.size() != tower_count)
+            throw std::invalid_argument("GPU CKKS context is missing cached table inputs");
+
+        copy_to_device(context.coeff_moduli, moduli, "cache moduli");
+        copy_to_device(context.seal_ntt_roots, forward_roots, "cache forward roots");
+        copy_to_device(context.seal_inverse_ntt_roots, inverse_roots, "cache inverse roots");
+        copy_to_device(context.inverse_degree_mod, inverse_degree, "cache inverse degree");
+
+        if (tower_count > 1) {
+            std::vector<std::uint64_t> inv_q_last(tower_count - 1);
+            const std::uint64_t last_modulus = context.coeff_moduli.back();
+            for (std::size_t tower = 0; tower + 1 < tower_count; ++tower) {
+                const std::uint64_t modulus = context.coeff_moduli[tower];
+                inv_q_last[tower] =
+                    pow_mod_u64(last_modulus % modulus, modulus - 2, modulus);
+            }
+            copy_to_device(inv_q_last, inv_q_last_mod_q, "cache inverse q last");
+        }
+    }
+
+    std::size_t degree = 0;
+    std::size_t tower_count = 0;
+    std::size_t total = 0;
+    DeviceBuffer<std::uint64_t> moduli;
+    DeviceBuffer<std::uint64_t> forward_roots;
+    DeviceBuffer<std::uint64_t> inverse_roots;
+    DeviceBuffer<std::uint64_t> inverse_degree;
+    DeviceBuffer<std::uint64_t> inv_q_last_mod_q;
+};
+
+std::string table_cache_key(const GpuCkksContext& context) {
+    std::ostringstream out;
+    out << context.poly_modulus_degree;
+    for (const std::uint64_t modulus : context.coeff_moduli)
+        out << ':' << modulus;
+    return out.str();
+}
+
+const CachedGpuTables& cached_gpu_tables(const GpuCkksContext& context) {
+    static std::mutex cache_mutex;
+    static std::map<std::string, std::shared_ptr<CachedGpuTables>> cache;
+
+    const std::string key = table_cache_key(context);
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    auto found = cache.find(key);
+    if (found != cache.end())
+        return *found->second;
+
+    auto created = std::make_shared<CachedGpuTables>(context);
+    auto inserted = cache.emplace(key, std::move(created));
+    return *inserted.first->second;
+}
+
+void run_rns_binary_kernel(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs,
+    void (*kernel)(std::uint64_t*, const std::uint64_t*, const std::uint64_t*, std::size_t, std::size_t)) {
+    validate_poly_shape(context, lhs);
+    validate_poly_shape(context, rhs);
+
+    const std::size_t total = context.rns_word_count();
+    DeviceBuffer<std::uint64_t> d_lhs(total);
+    DeviceBuffer<std::uint64_t> d_rhs(total);
+    DeviceBuffer<std::uint64_t> d_moduli(context.coeff_moduli.size());
+    copy_to_device(lhs, d_lhs, "copy lhs");
+    copy_to_device(rhs, d_rhs, "copy rhs");
+    copy_to_device(context.coeff_moduli, d_moduli, "copy moduli");
+
+    constexpr int block_size = 256;
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    kernel<<<grid_size, block_size>>>(
+        d_lhs.get(), d_rhs.get(), d_moduli.get(), context.poly_modulus_degree, total);
+    check_cuda(cudaGetLastError(), "RNS binary kernel");
+
+    check_cuda(cudaMemcpy(lhs.data(), d_lhs.get(), checked_mul(total, sizeof(std::uint64_t), "copy lhs back"),
+                          cudaMemcpyDeviceToHost),
+               "copy lhs back");
+}
+
+void run_ntt_stages(
+    const GpuCkksContext& context,
+    DeviceBuffer<std::uint64_t>& d_poly,
+    const std::uint64_t* roots,
+    const std::uint64_t* moduli) {
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    constexpr int block_size = 256;
+    const std::size_t butterflies = degree * tower_count / 2;
+    const int grid_size = static_cast<int>((butterflies + block_size - 1) / block_size);
+    for (std::size_t half_size = 1; half_size < degree; half_size <<= 1U) {
+        ntt_stage_kernel<<<grid_size, block_size>>>(
+            d_poly.get(), roots, moduli, degree, half_size, tower_count);
+        check_cuda(cudaGetLastError(), "ntt_stage_kernel");
+    }
+}
+
+void run_negacyclic_ntt(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly,
+    bool inverse) {
+    validate_poly_shape(context, poly);
+
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    const std::size_t total = context.rns_word_count();
+    DeviceBuffer<std::uint64_t> d_poly(total);
+    DeviceBuffer<std::uint64_t> d_moduli(tower_count);
+    DeviceBuffer<std::uint64_t> d_roots(total);
+    DeviceBuffer<std::uint64_t> d_twist(total);
+    DeviceBuffer<std::uint64_t> d_inverse_degree(tower_count);
+    DeviceBuffer<std::uint32_t> d_bit_reverse(degree);
+
+    copy_to_device(poly, d_poly, "copy poly");
+    copy_to_device(context.coeff_moduli, d_moduli, "copy moduli");
+    copy_to_device(inverse ? context.inverse_ntt_roots : context.ntt_roots,
+                   d_roots, "copy ntt roots");
+    copy_to_device(inverse ? context.inverse_twist_roots : context.twist_roots,
+                   d_twist, "copy twist roots");
+    copy_to_device(context.inverse_degree_mod, d_inverse_degree, "copy inverse degree");
+    copy_to_device(context.bit_reverse, d_bit_reverse, "copy bit reverse");
+
+    constexpr int block_size = 256;
+    const int total_grid = static_cast<int>((total + block_size - 1) / block_size);
+    const int bit_reverse_grid = static_cast<int>((total + block_size - 1) / block_size);
+
+    if (!inverse) {
+        multiply_by_table_kernel<<<total_grid, block_size>>>(
+            d_poly.get(), d_twist.get(), d_moduli.get(), degree, total);
+        check_cuda(cudaGetLastError(), "forward twist");
+    }
+
+    bit_reverse_kernel<<<bit_reverse_grid, block_size>>>(
+        d_poly.get(), d_bit_reverse.get(), degree, tower_count);
+    check_cuda(cudaGetLastError(), "bit_reverse_kernel");
+
+    run_ntt_stages(context, d_poly, d_roots.get(), d_moduli.get());
+
+    if (inverse) {
+        multiply_by_tower_scalar_kernel<<<total_grid, block_size>>>(
+            d_poly.get(), d_inverse_degree.get(), d_moduli.get(), degree, total);
+        check_cuda(cudaGetLastError(), "inverse degree scale");
+        multiply_by_table_kernel<<<total_grid, block_size>>>(
+            d_poly.get(), d_twist.get(), d_moduli.get(), degree, total);
+        check_cuda(cudaGetLastError(), "inverse twist");
+    }
+
+    check_cuda(cudaMemcpy(poly.data(), d_poly.get(), checked_mul(total, sizeof(std::uint64_t), "copy poly back"),
+                          cudaMemcpyDeviceToHost),
+               "copy poly back");
+}
+
+void run_seal_ntt_device(
+    std::uint64_t* d_poly,
+    const std::uint64_t* d_moduli,
+    const std::uint64_t* d_roots,
+    const std::uint64_t* d_inverse_degree,
+    std::size_t degree,
+    std::size_t tower_count,
+    bool inverse) {
+    constexpr int block_size = 256;
+    const std::size_t butterflies = degree * tower_count / 2;
+    const int grid_size = static_cast<int>((butterflies + block_size - 1) / block_size);
+    if (!inverse) {
+        std::size_t gap = degree >> 1U;
+        for (std::size_t m = 1; m < degree; m <<= 1U) {
+            seal_forward_ntt_stage_kernel<<<grid_size, block_size>>>(
+                d_poly, d_roots, d_moduli, degree, m, gap, tower_count);
+            check_cuda(cudaGetLastError(), "seal_forward_ntt_stage_kernel");
+            gap >>= 1U;
+        }
+    } else {
+        std::size_t gap = 1;
+        for (std::size_t m = degree >> 1U; m >= 1; m >>= 1U) {
+            seal_inverse_ntt_stage_kernel<<<grid_size, block_size>>>(
+                d_poly, d_roots, d_inverse_degree, d_moduli,
+                degree, m, gap, tower_count);
+            check_cuda(cudaGetLastError(), "seal_inverse_ntt_stage_kernel");
+            if (m == 1)
+                break;
+            gap <<= 1U;
+        }
+    }
+}
+
+void run_seal_ntt_repeated_tables_device(
+    std::uint64_t* d_poly,
+    const std::uint64_t* d_moduli,
+    const std::uint64_t* d_roots,
+    const std::uint64_t* d_inverse_degree,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t batch_count,
+    bool inverse) {
+    if (batch_count == 0)
+        return;
+
+    constexpr int block_size = 256;
+    const std::size_t butterflies = degree * tower_count * batch_count / 2;
+    const int grid_size = static_cast<int>((butterflies + block_size - 1) / block_size);
+    if (!inverse) {
+        std::size_t gap = degree >> 1U;
+        for (std::size_t m = 1; m < degree; m <<= 1U) {
+            seal_forward_ntt_stage_repeated_tables_kernel<<<grid_size, block_size>>>(
+                d_poly, d_roots, d_moduli, degree, m, gap,
+                tower_count, batch_count);
+            check_cuda(cudaGetLastError(), "seal_forward_ntt_stage_repeated_tables_kernel");
+            gap >>= 1U;
+        }
+    } else {
+        std::size_t gap = 1;
+        for (std::size_t m = degree >> 1U; m >= 1; m >>= 1U) {
+            seal_inverse_ntt_stage_repeated_tables_kernel<<<grid_size, block_size>>>(
+                d_poly, d_roots, d_inverse_degree, d_moduli,
+                degree, m, gap, tower_count, batch_count);
+            check_cuda(cudaGetLastError(), "seal_inverse_ntt_stage_repeated_tables_kernel");
+            if (m == 1)
+                break;
+            gap <<= 1U;
+        }
+    }
+}
+
+void run_seal_ntt(
+    const GpuCkksContext& context,
+    std::uint64_t* poly,
+    std::size_t word_count,
+    bool inverse) {
+    if (poly == nullptr)
+        throw std::invalid_argument("GPU SEAL NTT pointer must not be null");
+    validate_poly_shape(context, word_count);
+    const std::size_t total = context.rns_word_count();
+    if (context.seal_ntt_roots.size() != total ||
+        context.seal_inverse_ntt_roots.size() != total ||
+        context.inverse_degree_mod.size() != context.coeff_moduli.size())
+        throw std::invalid_argument("GPU SEAL NTT context is missing Harvey tables");
+
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    const auto& tables = cached_gpu_tables(context);
+    DeviceBuffer<std::uint64_t> d_poly(total);
+
+    check_cuda(cudaMemcpy(d_poly.get(), poly, checked_mul(total, sizeof(std::uint64_t), "copy poly"),
+                          cudaMemcpyHostToDevice),
+               "copy poly");
+
+    run_seal_ntt_device(
+        d_poly.get(),
+        tables.moduli.get(),
+        inverse ? tables.inverse_roots.get() : tables.forward_roots.get(),
+        tables.inverse_degree.get(),
+        degree, tower_count, inverse);
+
+    check_cuda(cudaMemcpy(poly, d_poly.get(), checked_mul(total, sizeof(std::uint64_t), "copy poly back"),
+                          cudaMemcpyDeviceToHost),
+               "copy poly back");
+}
+
+void validate_device_poly_shape(
+    const GpuCkksContext& context,
+    const GpuDeviceRnsPolynomial& poly) {
+    if (poly.poly_modulus_degree() != context.poly_modulus_degree ||
+        poly.tower_count() != context.coeff_moduli.size() ||
+        poly.data() == nullptr)
+        throw std::invalid_argument("unexpected GPU device RNS polynomial shape");
+}
+
+void run_rescale_ntt_to_next_device_into(
+    const GpuCkksContext& context,
+    const std::uint64_t* d_poly,
+    std::uint64_t* d_output,
+    std::uint64_t* d_last,
+    std::uint64_t* d_correction) {
+    if (d_poly == nullptr || d_output == nullptr ||
+        d_last == nullptr || d_correction == nullptr)
+        throw std::invalid_argument("GPU rescale device pointers must not be null");
+
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    if (tower_count < 2)
+        throw std::invalid_argument("GPU rescale requires at least two RNS towers");
+
+    const std::size_t next_tower_count = tower_count - 1;
+    const std::size_t total = context.rns_word_count();
+    const std::size_t next_total = degree * next_tower_count;
+    if (context.seal_ntt_roots.size() != total ||
+        context.seal_inverse_ntt_roots.size() != total ||
+        context.inverse_degree_mod.size() != tower_count)
+        throw std::invalid_argument("GPU rescale context is missing Harvey tables");
+
+    const std::uint64_t last_modulus = context.coeff_moduli.back();
+    const std::uint64_t half_last_modulus = last_modulus >> 1U;
+    const auto& tables = cached_gpu_tables(context);
+
+    const std::size_t last_tower = tower_count - 1;
+    check_cuda(cudaMemcpy(
+                   d_last, d_poly + last_tower * degree,
+                   checked_mul(degree, sizeof(std::uint64_t), "copy last tower"),
+                   cudaMemcpyDeviceToDevice),
+               "copy last tower");
+
+    run_seal_ntt_device(
+        d_last,
+        tables.moduli.get() + last_tower,
+        tables.inverse_roots.get() + last_tower * degree,
+        tables.inverse_degree.get() + last_tower,
+        degree,
+        1,
+        true);
+
+    constexpr int block_size = 256;
+    const int degree_grid = static_cast<int>((degree + block_size - 1) / block_size);
+    add_scalar_mod_kernel<<<degree_grid, block_size>>>(
+        d_last, half_last_modulus, last_modulus, degree);
+    check_cuda(cudaGetLastError(), "rescale add half");
+
+    const int next_grid = static_cast<int>((next_total + block_size - 1) / block_size);
+    rescale_prepare_correction_kernel<<<next_grid, block_size>>>(
+        d_last, d_correction, tables.moduli.get(), degree, next_tower_count,
+        last_modulus, half_last_modulus);
+    check_cuda(cudaGetLastError(), "rescale prepare correction");
+
+    run_seal_ntt_device(
+        d_correction,
+        tables.moduli.get(),
+        tables.forward_roots.get(),
+        tables.inverse_degree.get(),
+        degree,
+        next_tower_count,
+        false);
+
+    rescale_finish_kernel<<<next_grid, block_size>>>(
+        d_poly, d_correction, d_output, tables.inv_q_last_mod_q.get(),
+        tables.moduli.get(), degree, next_total);
+    check_cuda(cudaGetLastError(), "rescale finish");
+}
+
+void run_rescale_ntt_to_next_batched_device_into(
+    const GpuCkksContext& context,
+    const std::uint64_t* d_poly,
+    std::uint64_t* d_output,
+    std::uint64_t* d_last,
+    std::uint64_t* d_correction,
+    std::size_t batch_count) {
+    if (batch_count == 0)
+        return;
+    if (d_poly == nullptr || d_output == nullptr ||
+        d_last == nullptr || d_correction == nullptr)
+        throw std::invalid_argument("GPU batched rescale device pointers must not be null");
+
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    if (tower_count < 2)
+        throw std::invalid_argument("GPU batched rescale requires at least two RNS towers");
+
+    const std::size_t next_tower_count = tower_count - 1;
+    const std::size_t next_total = degree * next_tower_count;
+    const std::size_t total = context.rns_word_count();
+    if (context.seal_ntt_roots.size() != total ||
+        context.seal_inverse_ntt_roots.size() != total ||
+        context.inverse_degree_mod.size() != tower_count)
+        throw std::invalid_argument("GPU batched rescale context is missing Harvey tables");
+
+    const std::uint64_t last_modulus = context.coeff_moduli.back();
+    const std::uint64_t half_last_modulus = last_modulus >> 1U;
+    const auto& tables = cached_gpu_tables(context);
+
+    const std::size_t last_tower = tower_count - 1;
+    check_cuda(cudaMemcpy2D(
+                   d_last,
+                   checked_mul(degree, sizeof(std::uint64_t),
+                               "batched rescale last tower destination pitch"),
+                   d_poly + last_tower * degree,
+                   checked_mul(total, sizeof(std::uint64_t),
+                               "batched rescale source pitch"),
+                   checked_mul(degree, sizeof(std::uint64_t),
+                               "batched rescale last tower row bytes"),
+                   batch_count,
+                   cudaMemcpyDeviceToDevice),
+               "copy batched rescale last towers");
+
+    run_seal_ntt_repeated_tables_device(
+        d_last,
+        tables.moduli.get() + last_tower,
+        tables.inverse_roots.get() + last_tower * degree,
+        tables.inverse_degree.get() + last_tower,
+        degree,
+        1,
+        batch_count,
+        true);
+
+    constexpr int block_size = 256;
+    const std::size_t last_total = checked_mul(
+        batch_count, degree, "batched rescale last tower words");
+    const int last_grid =
+        static_cast<int>((last_total + block_size - 1) / block_size);
+    add_scalar_mod_kernel<<<last_grid, block_size>>>(
+        d_last, half_last_modulus, last_modulus, last_total);
+    check_cuda(cudaGetLastError(), "batched rescale add half");
+
+    const std::size_t correction_total = checked_mul(
+        batch_count, next_total, "batched rescale correction words");
+    const int correction_grid =
+        static_cast<int>((correction_total + block_size - 1) / block_size);
+    rescale_prepare_correction_batched_kernel<<<correction_grid, block_size>>>(
+        d_last, d_correction, tables.moduli.get(), degree, next_tower_count,
+        batch_count, last_modulus, half_last_modulus);
+    check_cuda(cudaGetLastError(), "batched rescale prepare correction");
+
+    run_seal_ntt_repeated_tables_device(
+        d_correction,
+        tables.moduli.get(),
+        tables.forward_roots.get(),
+        tables.inverse_degree.get(),
+        degree,
+        next_tower_count,
+        batch_count,
+        false);
+
+    rescale_finish_batched_kernel<<<correction_grid, block_size>>>(
+        d_poly, d_correction, d_output, tables.inv_q_last_mod_q.get(),
+        tables.moduli.get(), degree, tower_count, next_tower_count, batch_count);
+    check_cuda(cudaGetLastError(), "batched rescale finish");
+}
+
+GpuDeviceRnsPolynomial run_rescale_ntt_to_next_device(
+    const GpuCkksContext& context,
+    const GpuDeviceRnsPolynomial& poly) {
+    validate_device_poly_shape(context, poly);
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    if (tower_count < 2)
+        throw std::invalid_argument("GPU rescale requires at least two RNS towers");
+
+    const std::size_t next_tower_count = tower_count - 1;
+    const std::size_t next_total = degree * next_tower_count;
+    GpuDeviceRnsPolynomial output(degree, next_tower_count);
+    DeviceBuffer<std::uint64_t> d_last(degree);
+    DeviceBuffer<std::uint64_t> d_correction(next_total);
+    run_rescale_ntt_to_next_device_into(
+        context, poly.data(), output.data(), d_last.get(), d_correction.get());
+    return output;
+}
+
+void validate_keyswitch_stage1_dimensions(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    std::size_t key_component_count) {
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    if (degree == 0 || key_component_count == 0)
+        throw std::invalid_argument("invalid GPU keyswitch stage1 dimensions");
+    if (key_context.poly_modulus_degree != degree)
+        throw std::invalid_argument("current and key contexts must use the same polynomial degree");
+    if (key_context.coeff_moduli.size() < decomp_modulus_size + 1)
+        throw std::invalid_argument("key context must contain current moduli and a special prime");
+}
+
+std::vector<std::uint64_t> make_keyswitch_output_moduli(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context) {
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    std::vector<std::uint64_t> output_moduli(rns_modulus_size);
+    for (std::size_t i = 0; i < decomp_modulus_size; ++i)
+        output_moduli[i] = key_context.coeff_moduli[i];
+    output_moduli[decomp_modulus_size] = key_context.coeff_moduli.back();
+    return output_moduli;
+}
+
+std::size_t keyswitch_stage1_switch_batch_size(std::size_t switch_component_count) {
+    constexpr std::size_t default_batch_size = 32;
+    std::size_t requested = default_batch_size;
+    if (const char* env = std::getenv("HIPPO_CUDA_KEYSWITCH_STAGE1_BATCH")) {
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(env, &end, 10);
+        if (end != env) {
+            if (parsed == 0)
+                return switch_component_count;
+            requested = static_cast<std::size_t>(parsed);
+        }
+    }
+    requested = std::max<std::size_t>(requested, 1);
+    return std::min(requested, switch_component_count);
+}
+
+void run_keyswitch_stage1_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const std::uint64_t* d_target_ntt,
+    const std::uint64_t* d_flattened_key,
+    std::uint64_t* d_target_coeff,
+    std::uint64_t* d_operands,
+    std::uint64_t* d_output,
+    const std::uint64_t* d_output_moduli,
+    std::size_t key_component_count) {
+    if (d_target_ntt == nullptr || d_flattened_key == nullptr ||
+        d_target_coeff == nullptr || d_operands == nullptr ||
+        d_output == nullptr || d_output_moduli == nullptr)
+        throw std::invalid_argument("GPU keyswitch stage1 device pointers must not be null");
+    validate_keyswitch_stage1_dimensions(
+        current_context, key_context, key_component_count);
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    const auto& current_tables = cached_gpu_tables(current_context);
+    const auto& key_tables = cached_gpu_tables(key_context);
+    const std::size_t current_total = current_context.rns_word_count();
+    const std::size_t output_total = checked_mul(
+        checked_mul(key_component_count, rns_modulus_size, "keyswitch output dimensions"),
+        degree,
+        "keyswitch output words");
+
+    check_cuda(cudaMemcpy(
+                   d_target_coeff, d_target_ntt,
+                   checked_mul(current_total, sizeof(std::uint64_t),
+                               "copy keyswitch target coeff scratch"),
+                   cudaMemcpyDeviceToDevice),
+               "copy keyswitch target coeff scratch");
+
+    run_seal_ntt_device(
+        d_target_coeff,
+        current_tables.moduli.get(),
+        current_tables.inverse_roots.get(),
+        current_tables.inverse_degree.get(),
+        degree,
+        decomp_modulus_size,
+        true);
+
+    constexpr int block_size = 256;
+    const int degree_grid = static_cast<int>((degree + block_size - 1) / block_size);
+    for (std::size_t tower = 0; tower < rns_modulus_size; ++tower) {
+        const std::size_t key_index =
+            tower == decomp_modulus_size ? key_context.coeff_moduli.size() - 1 : tower;
+        const std::uint64_t target_modulus = key_context.coeff_moduli[key_index];
+        for (std::size_t j = 0; j < decomp_modulus_size; ++j) {
+            std::uint64_t* operand =
+                d_operands + (tower * decomp_modulus_size + j) * degree;
+            if (tower == j) {
+                check_cuda(cudaMemcpy(
+                               operand, d_target_ntt + j * degree,
+                               checked_mul(degree, sizeof(std::uint64_t), "copy diagonal operand"),
+                               cudaMemcpyDeviceToDevice),
+                           "copy diagonal operand");
+                continue;
+            }
+
+            convert_coeff_modulus_kernel<<<degree_grid, block_size>>>(
+                d_target_coeff + j * degree,
+                operand,
+                current_context.coeff_moduli[j],
+                target_modulus,
+                degree);
+            check_cuda(cudaGetLastError(), "keyswitch convert operand modulus");
+            run_seal_ntt_device(
+                operand,
+                key_tables.moduli.get() + key_index,
+                key_tables.forward_roots.get() + key_index * degree,
+                key_tables.inverse_degree.get() + key_index,
+                degree,
+                1,
+                false);
+        }
+    }
+
+    const int output_grid = static_cast<int>((output_total + block_size - 1) / block_size);
+    keyswitch_stage1_accumulate_kernel<<<output_grid, block_size>>>(
+        d_operands,
+        d_flattened_key,
+        d_output,
+        d_output_moduli,
+        degree,
+        decomp_modulus_size,
+        rns_modulus_size,
+        key_component_count,
+        output_total);
+    check_cuda(cudaGetLastError(), "keyswitch stage1 accumulate");
+}
+
+void run_keyswitch_stage1_accumulate_batched_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const std::uint64_t* d_targets_ntt,
+    const std::uint64_t* d_flattened_keys,
+    std::uint64_t* d_target_coeff,
+    std::uint64_t* d_operands,
+    std::uint64_t* d_output,
+    const std::uint64_t* d_output_moduli,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    if (d_targets_ntt == nullptr || d_flattened_keys == nullptr ||
+        d_target_coeff == nullptr || d_operands == nullptr ||
+        d_output == nullptr || d_output_moduli == nullptr)
+        throw std::invalid_argument("GPU batched keyswitch stage1 device pointers must not be null");
+    if (switch_component_count == 0)
+        throw std::invalid_argument("GPU batched keyswitch stage1 requires at least one switch component");
+    validate_keyswitch_stage1_dimensions(
+        current_context, key_context, key_component_count);
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    const auto& current_tables = cached_gpu_tables(current_context);
+    const auto& key_tables = cached_gpu_tables(key_context);
+    const std::size_t current_total = current_context.rns_word_count();
+    const std::size_t target_words =
+        checked_mul(switch_component_count, current_total,
+                    "batched keyswitch target coeff words");
+
+    check_cuda(cudaMemcpy(
+                   d_target_coeff, d_targets_ntt,
+                   checked_mul(target_words, sizeof(std::uint64_t),
+                               "copy batched keyswitch target coeff scratch"),
+                   cudaMemcpyDeviceToDevice),
+               "copy batched keyswitch target coeff scratch");
+
+    run_seal_ntt_repeated_tables_device(
+        d_target_coeff,
+        current_tables.moduli.get(),
+        current_tables.inverse_roots.get(),
+        current_tables.inverse_degree.get(),
+        degree,
+        decomp_modulus_size,
+        switch_component_count,
+        true);
+
+    constexpr int block_size = 256;
+    const std::size_t operand_total = checked_mul(
+        checked_mul(rns_modulus_size, decomp_modulus_size,
+                    "batched keyswitch operand dimensions"),
+        checked_mul(switch_component_count, degree,
+                    "batched keyswitch operand words"),
+        "batched keyswitch operand words");
+    const int operand_grid =
+        static_cast<int>((operand_total + block_size - 1) / block_size);
+    keyswitch_stage1_fill_batched_operands_kernel<<<operand_grid, block_size>>>(
+        d_targets_ntt,
+        d_target_coeff,
+        d_operands,
+        current_tables.moduli.get(),
+        d_output_moduli,
+        degree,
+        decomp_modulus_size,
+        rns_modulus_size,
+        switch_component_count,
+        operand_total);
+    check_cuda(cudaGetLastError(), "keyswitch stage1 fill batched operands");
+
+    for (std::size_t tower = 0; tower < rns_modulus_size; ++tower) {
+        const std::size_t key_index =
+            tower == decomp_modulus_size ? key_context.coeff_moduli.size() - 1 : tower;
+        for (std::size_t j = 0; j < decomp_modulus_size; ++j) {
+            if (tower == j)
+                continue;
+            std::uint64_t* operand =
+                d_operands +
+                ((tower * decomp_modulus_size + j) * switch_component_count) *
+                    degree;
+            run_seal_ntt_repeated_tables_device(
+                operand,
+                key_tables.moduli.get() + key_index,
+                key_tables.forward_roots.get() + key_index * degree,
+                key_tables.inverse_degree.get() + key_index,
+                degree,
+                1,
+                switch_component_count,
+                false);
+        }
+    }
+
+    const std::size_t key_words_per_switch_component = checked_mul(
+        checked_mul(decomp_modulus_size, key_component_count,
+                    "batched keyswitch key dimensions"),
+        checked_mul(rns_modulus_size, degree,
+                    "batched keyswitch key words"),
+        "batched keyswitch key words");
+    const std::size_t output_total = checked_mul(
+        checked_mul(switch_component_count, key_component_count,
+                    "batched keyswitch output dimensions"),
+        checked_mul(rns_modulus_size, degree,
+                    "batched keyswitch output words"),
+        "batched keyswitch output words");
+    const int output_grid =
+        static_cast<int>((output_total + block_size - 1) / block_size);
+    keyswitch_stage1_accumulate_batched_kernel<<<output_grid, block_size>>>(
+        d_operands,
+        d_flattened_keys,
+        d_output,
+        d_output_moduli,
+        degree,
+        decomp_modulus_size,
+        rns_modulus_size,
+        switch_component_count,
+        key_component_count,
+        key_words_per_switch_component,
+        output_total);
+    check_cuda(cudaGetLastError(), "keyswitch stage1 batched accumulate");
+}
+
+std::vector<std::uint64_t> run_keyswitch_stage1_accumulate(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const std::vector<std::uint64_t>& target_ntt,
+    const std::vector<std::uint64_t>& flattened_key,
+    std::size_t key_component_count) {
+    validate_keyswitch_stage1_dimensions(
+        current_context, key_context, key_component_count);
+    validate_poly_shape(current_context, target_ntt);
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    const std::size_t key_words = checked_mul(
+        checked_mul(decomp_modulus_size, key_component_count, "keyswitch key dimensions"),
+        checked_mul(rns_modulus_size, degree, "keyswitch key words"),
+        "keyswitch key words");
+    if (flattened_key.size() != key_words)
+        throw std::invalid_argument("unexpected flattened keyswitch key size");
+
+    const std::size_t current_total = current_context.rns_word_count();
+    const std::size_t operand_total = checked_mul(
+        checked_mul(rns_modulus_size, decomp_modulus_size, "keyswitch operand dimensions"),
+        degree,
+        "keyswitch operand words");
+    const std::size_t output_total = checked_mul(
+        checked_mul(key_component_count, rns_modulus_size, "keyswitch output dimensions"),
+        degree,
+        "keyswitch output words");
+
+    const std::vector<std::uint64_t> output_moduli =
+        make_keyswitch_output_moduli(current_context, key_context);
+    DeviceBuffer<std::uint64_t> d_target_ntt(current_total);
+    DeviceBuffer<std::uint64_t> d_target_coeff(current_total);
+    DeviceBuffer<std::uint64_t> d_operands(operand_total);
+    DeviceBuffer<std::uint64_t> d_key(flattened_key.size());
+    DeviceBuffer<std::uint64_t> d_output(output_total);
+    DeviceBuffer<std::uint64_t> d_output_moduli(rns_modulus_size);
+
+    copy_to_device(target_ntt, d_target_ntt, "copy keyswitch target ntt");
+    copy_to_device(flattened_key, d_key, "copy flattened keyswitch key");
+    copy_to_device(output_moduli, d_output_moduli, "copy keyswitch output moduli");
+
+    run_keyswitch_stage1_accumulate_device(
+        current_context, key_context, d_target_ntt.get(), d_key.get(),
+        d_target_coeff.get(), d_operands.get(), d_output.get(),
+        d_output_moduli.get(), key_component_count);
+
+    std::vector<std::uint64_t> output(output_total);
+    check_cuda(cudaMemcpy(
+                   output.data(), d_output.get(),
+                   checked_mul(output.size(), sizeof(std::uint64_t), "copy keyswitch stage1 output"),
+                   cudaMemcpyDeviceToHost),
+               "copy keyswitch stage1 output");
+    return output;
+}
+
+void validate_keyswitch_stage2_dimensions(
+    const GpuCkksContext& switch_context,
+    const GpuCkksContext& current_context,
+    std::size_t key_component_count) {
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    if (degree == 0 || key_component_count == 0)
+        throw std::invalid_argument("invalid GPU keyswitch stage2 dimensions");
+    if (switch_context.poly_modulus_degree != degree ||
+        switch_context.coeff_moduli.size() != rns_modulus_size)
+        throw std::invalid_argument("switch context must contain current moduli plus the special prime");
+    for (std::size_t i = 0; i < decomp_modulus_size; ++i) {
+        if (switch_context.coeff_moduli[i] != current_context.coeff_moduli[i])
+            throw std::invalid_argument("switch context current moduli do not match");
+    }
+}
+
+void run_keyswitch_stage2_modswitch_accumulate_device(
+    const GpuCkksContext& switch_context,
+    const GpuCkksContext& current_context,
+    const std::uint64_t* d_stage1_product,
+    std::uint64_t* d_accumulator_ntt,
+    std::uint64_t* d_product,
+    std::uint64_t* d_rescaled,
+    std::uint64_t* d_last,
+    std::uint64_t* d_correction,
+    std::size_t key_component_count) {
+    if (d_stage1_product == nullptr || d_accumulator_ntt == nullptr ||
+        d_product == nullptr || d_rescaled == nullptr ||
+        d_last == nullptr || d_correction == nullptr)
+        throw std::invalid_argument("GPU keyswitch stage2 device pointers must not be null");
+    validate_keyswitch_stage2_dimensions(
+        switch_context, current_context, key_component_count);
+
+    const std::size_t switch_poly_words = switch_context.rns_word_count();
+    const std::size_t current_poly_words = current_context.rns_word_count();
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const auto& current_tables = cached_gpu_tables(current_context);
+
+    constexpr int block_size = 256;
+    const int add_grid =
+        static_cast<int>((current_poly_words + block_size - 1) / block_size);
+    for (std::size_t component = 0; component < key_component_count; ++component) {
+        check_cuda(cudaMemcpy(
+                       d_product,
+                       d_stage1_product + component * switch_poly_words,
+                       checked_mul(switch_poly_words, sizeof(std::uint64_t),
+                                   "copy keyswitch stage1 component"),
+                       cudaMemcpyDeviceToDevice),
+                   "copy keyswitch stage1 component");
+        run_rescale_ntt_to_next_device_into(
+            switch_context, d_product, d_rescaled, d_last, d_correction);
+        rns_add_kernel<<<add_grid, block_size>>>(
+            d_accumulator_ntt + component * current_poly_words,
+            d_rescaled,
+            current_tables.moduli.get(),
+            degree,
+            current_poly_words);
+        check_cuda(cudaGetLastError(), "keyswitch stage2 accumulator add");
+    }
+}
+
+void run_keyswitch_stage2_modswitch_accumulate_batched_device(
+    const GpuCkksContext& switch_context,
+    const GpuCkksContext& current_context,
+    const std::uint64_t* d_stage1_products,
+    std::uint64_t* d_accumulator_ntt,
+    std::uint64_t* d_rescaled,
+    std::uint64_t* d_last,
+    std::uint64_t* d_correction,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    if (switch_component_count == 0)
+        return;
+    if (d_stage1_products == nullptr || d_accumulator_ntt == nullptr ||
+        d_rescaled == nullptr || d_last == nullptr || d_correction == nullptr)
+        throw std::invalid_argument("GPU batched keyswitch stage2 device pointers must not be null");
+    validate_keyswitch_stage2_dimensions(
+        switch_context, current_context, key_component_count);
+
+    const std::size_t batch_count = checked_mul(
+        switch_component_count, key_component_count,
+        "batched keyswitch stage2 batch dimensions");
+    const std::size_t current_poly_words = current_context.rns_word_count();
+    const std::size_t current_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const auto& current_tables = cached_gpu_tables(current_context);
+
+    run_rescale_ntt_to_next_batched_device_into(
+        switch_context, d_stage1_products, d_rescaled, d_last, d_correction,
+        batch_count);
+
+    constexpr int block_size = 256;
+    const std::size_t add_total = checked_mul(
+        key_component_count, current_poly_words,
+        "batched keyswitch stage2 accumulator words");
+    const int add_grid =
+        static_cast<int>((add_total + block_size - 1) / block_size);
+    keyswitch_stage2_accumulate_batched_kernel<<<add_grid, block_size>>>(
+        d_rescaled, d_accumulator_ntt, current_tables.moduli.get(), degree,
+        current_modulus_size, switch_component_count, key_component_count,
+        add_total);
+    check_cuda(cudaGetLastError(), "batched keyswitch stage2 accumulator add");
+}
+
+std::vector<std::uint64_t> run_keyswitch_stage2_modswitch_accumulate(
+    const GpuCkksContext& switch_context,
+    const GpuCkksContext& current_context,
+    const std::vector<std::uint64_t>& stage1_product,
+    const std::vector<std::uint64_t>& accumulator_ntt,
+    std::size_t key_component_count) {
+    validate_keyswitch_stage2_dimensions(
+        switch_context, current_context, key_component_count);
+
+    const std::size_t switch_poly_words = switch_context.rns_word_count();
+    const std::size_t current_poly_words = current_context.rns_word_count();
+    const std::size_t expected_stage1_words =
+        checked_mul(key_component_count, switch_poly_words, "keyswitch stage2 input words");
+    const std::size_t expected_acc_words =
+        checked_mul(key_component_count, current_poly_words, "keyswitch accumulator words");
+    if (stage1_product.size() != expected_stage1_words)
+        throw std::invalid_argument("unexpected stage1 product size");
+    if (accumulator_ntt.size() != expected_acc_words)
+        throw std::invalid_argument("unexpected accumulator size");
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    DeviceBuffer<std::uint64_t> d_accumulator(accumulator_ntt.size());
+    DeviceBuffer<std::uint64_t> d_stage1(stage1_product.size());
+    DeviceBuffer<std::uint64_t> d_product(switch_poly_words);
+    DeviceBuffer<std::uint64_t> d_rescaled(current_poly_words);
+    DeviceBuffer<std::uint64_t> d_last(degree);
+    DeviceBuffer<std::uint64_t> d_correction(current_poly_words);
+    copy_to_device(stage1_product, d_stage1, "copy keyswitch stage1 product");
+    copy_to_device(accumulator_ntt, d_accumulator, "copy keyswitch accumulator");
+
+    run_keyswitch_stage2_modswitch_accumulate_device(
+        switch_context, current_context, d_stage1.get(), d_accumulator.get(),
+        d_product.get(), d_rescaled.get(), d_last.get(), d_correction.get(),
+        key_component_count);
+
+    std::vector<std::uint64_t> output(accumulator_ntt.size());
+    check_cuda(cudaMemcpy(
+                   output.data(), d_accumulator.get(),
+                   checked_mul(output.size(), sizeof(std::uint64_t),
+                               "copy keyswitch stage2 output"),
+                   cudaMemcpyDeviceToHost),
+               "copy keyswitch stage2 output");
+    return output;
+}
+
+std::vector<std::uint64_t> run_keyswitch_batched_accumulate(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const std::vector<std::uint64_t>& targets_ntt,
+    const std::vector<std::uint64_t>& flattened_keys,
+    const std::vector<std::uint64_t>& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    if (switch_component_count == 0)
+        return accumulator_ntt;
+    validate_keyswitch_stage1_dimensions(
+        current_context, key_context, key_component_count);
+    validate_keyswitch_stage2_dimensions(
+        switch_context, current_context, key_component_count);
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    const std::size_t current_total = current_context.rns_word_count();
+    const std::size_t switch_poly_words = switch_context.rns_word_count();
+    const std::size_t key_words_per_component = checked_mul(
+        checked_mul(decomp_modulus_size, key_component_count, "batched keyswitch key dimensions"),
+        checked_mul(rns_modulus_size, degree, "batched keyswitch key words"),
+        "batched keyswitch key words");
+    const std::size_t expected_targets = checked_mul(
+        switch_component_count, current_total, "batched keyswitch target words");
+    const std::size_t expected_keys = checked_mul(
+        switch_component_count, key_words_per_component, "batched keyswitch key words");
+    const std::size_t expected_accumulator = checked_mul(
+        key_component_count, current_total, "batched keyswitch accumulator words");
+    if (targets_ntt.size() != expected_targets)
+        throw std::invalid_argument("unexpected batched keyswitch target size");
+    if (flattened_keys.size() != expected_keys)
+        throw std::invalid_argument("unexpected batched keyswitch key size");
+    if (accumulator_ntt.size() != expected_accumulator)
+        throw std::invalid_argument("unexpected batched keyswitch accumulator size");
+
+    const std::size_t operand_total = checked_mul(
+        checked_mul(rns_modulus_size, decomp_modulus_size, "batched keyswitch operand dimensions"),
+        checked_mul(keyswitch_stage1_switch_batch_size(switch_component_count), degree,
+                    "batched keyswitch operand words"),
+        "batched keyswitch operand words");
+    const std::size_t stage1_total = checked_mul(
+        key_component_count, switch_poly_words, "batched keyswitch stage1 words");
+    const std::size_t max_stage1_switch_batch =
+        keyswitch_stage1_switch_batch_size(switch_component_count);
+
+    const std::vector<std::uint64_t> output_moduli =
+        make_keyswitch_output_moduli(current_context, key_context);
+    DeviceBuffer<std::uint64_t> d_targets(targets_ntt.size());
+    DeviceBuffer<std::uint64_t> d_keys(flattened_keys.size());
+    DeviceBuffer<std::uint64_t> d_accumulator(accumulator_ntt.size());
+    DeviceBuffer<std::uint64_t> d_target_coeff(
+        checked_mul(max_stage1_switch_batch, current_total,
+                    "batched keyswitch target coeff scratch"));
+    DeviceBuffer<std::uint64_t> d_operands(operand_total);
+    DeviceBuffer<std::uint64_t> d_stage1(
+        checked_mul(max_stage1_switch_batch, stage1_total,
+                    "batched keyswitch stage1 scratch"));
+    DeviceBuffer<std::uint64_t> d_output_moduli(rns_modulus_size);
+    DeviceBuffer<std::uint64_t> d_rescaled(
+        checked_mul(
+            checked_mul(max_stage1_switch_batch, key_component_count,
+                        "batched keyswitch stage2 rescaled dimensions"),
+            current_total,
+            "batched keyswitch stage2 rescaled words"));
+    DeviceBuffer<std::uint64_t> d_last(
+        checked_mul(
+            checked_mul(max_stage1_switch_batch, key_component_count,
+                        "batched keyswitch stage2 last dimensions"),
+            degree,
+            "batched keyswitch stage2 last words"));
+    DeviceBuffer<std::uint64_t> d_correction(d_rescaled.count());
+
+    copy_to_device(targets_ntt, d_targets, "copy batched keyswitch targets");
+    copy_to_device(flattened_keys, d_keys, "copy batched keyswitch keys");
+    copy_to_device(accumulator_ntt, d_accumulator, "copy batched keyswitch accumulator");
+    copy_to_device(output_moduli, d_output_moduli, "copy batched keyswitch output moduli");
+
+    for (std::size_t chunk_start = 0;
+         chunk_start < switch_component_count;
+         chunk_start += max_stage1_switch_batch) {
+        const std::size_t chunk_count = std::min(
+            max_stage1_switch_batch, switch_component_count - chunk_start);
+        run_keyswitch_stage1_accumulate_batched_device(
+            current_context, key_context,
+            d_targets.get() + chunk_start * current_total,
+            d_keys.get() + chunk_start * key_words_per_component,
+            d_target_coeff.get(), d_operands.get(), d_stage1.get(),
+            d_output_moduli.get(), chunk_count, key_component_count);
+
+        run_keyswitch_stage2_modswitch_accumulate_batched_device(
+            switch_context, current_context, d_stage1.get(), d_accumulator.get(),
+            d_rescaled.get(), d_last.get(), d_correction.get(), chunk_count,
+            key_component_count);
+    }
+
+    std::vector<std::uint64_t> output(accumulator_ntt.size());
+    check_cuda(cudaMemcpy(
+                   output.data(), d_accumulator.get(),
+                   checked_mul(output.size(), sizeof(std::uint64_t),
+                               "copy batched keyswitch output"),
+                   cudaMemcpyDeviceToHost),
+               "copy batched keyswitch output");
+    return output;
+}
+
+struct ThreadLocalBatchedKeyswitchScratch {
+    DeviceBuffer<std::uint64_t> d_target_coeff;
+    DeviceBuffer<std::uint64_t> d_operands;
+    DeviceBuffer<std::uint64_t> d_stage1;
+    DeviceBuffer<std::uint64_t> d_output_moduli;
+    DeviceBuffer<std::uint64_t> d_rescaled;
+    DeviceBuffer<std::uint64_t> d_last;
+    DeviceBuffer<std::uint64_t> d_correction;
+};
+
+ThreadLocalBatchedKeyswitchScratch& thread_local_batched_keyswitch_scratch() {
+    thread_local ThreadLocalBatchedKeyswitchScratch scratch;
+    return scratch;
+}
+
+void run_keyswitch_batched_accumulate_device_inputs(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const std::uint64_t* d_targets_ntt,
+    const std::uint64_t* d_flattened_keys,
+    std::size_t flattened_key_words,
+    std::uint64_t* d_accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    if (switch_component_count == 0)
+        return;
+    if (d_targets_ntt == nullptr || d_flattened_keys == nullptr ||
+        d_accumulator_ntt == nullptr)
+        throw std::invalid_argument("device batched keyswitch pointers must not be null");
+    validate_keyswitch_stage1_dimensions(
+        current_context, key_context, key_component_count);
+    validate_keyswitch_stage2_dimensions(
+        switch_context, current_context, key_component_count);
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    const std::size_t decomp_modulus_size = current_context.coeff_moduli.size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    const std::size_t current_total = current_context.rns_word_count();
+    const std::size_t switch_poly_words = switch_context.rns_word_count();
+    const std::size_t key_words_per_component = checked_mul(
+        checked_mul(decomp_modulus_size, key_component_count,
+                    "device batched keyswitch key dimensions"),
+        checked_mul(rns_modulus_size, degree,
+                    "device batched keyswitch key words"),
+        "device batched keyswitch key words");
+    const std::size_t expected_keys = checked_mul(
+        switch_component_count, key_words_per_component,
+        "device batched keyswitch key words");
+    if (flattened_key_words != expected_keys)
+        throw std::invalid_argument("unexpected device batched keyswitch key size");
+
+    const std::size_t max_stage1_switch_batch =
+        keyswitch_stage1_switch_batch_size(switch_component_count);
+    const std::size_t operand_total = checked_mul(
+        checked_mul(rns_modulus_size, decomp_modulus_size,
+                    "device batched keyswitch operand dimensions"),
+        checked_mul(max_stage1_switch_batch, degree,
+                    "device batched keyswitch operand words"),
+        "device batched keyswitch operand words");
+    const std::size_t stage1_total = checked_mul(
+        key_component_count, switch_poly_words,
+        "device batched keyswitch stage1 words");
+
+    const std::vector<std::uint64_t> output_moduli =
+        make_keyswitch_output_moduli(current_context, key_context);
+    auto& scratch = thread_local_batched_keyswitch_scratch();
+    scratch.d_target_coeff.ensure(
+        checked_mul(max_stage1_switch_batch, current_total,
+                    "device batched keyswitch target coeff scratch"));
+    scratch.d_operands.ensure(operand_total);
+    scratch.d_stage1.ensure(
+        checked_mul(max_stage1_switch_batch, stage1_total,
+                    "device batched keyswitch stage1 scratch"));
+    scratch.d_output_moduli.ensure(rns_modulus_size);
+    const std::size_t max_stage2_batch = checked_mul(
+        max_stage1_switch_batch, key_component_count,
+        "device batched keyswitch stage2 batch dimensions");
+    scratch.d_rescaled.ensure(
+        checked_mul(max_stage2_batch, current_total,
+                    "device batched keyswitch stage2 rescaled scratch"));
+    scratch.d_last.ensure(
+        checked_mul(max_stage2_batch, degree,
+                    "device batched keyswitch stage2 last scratch"));
+    scratch.d_correction.ensure(
+        checked_mul(max_stage2_batch, current_total,
+                    "device batched keyswitch stage2 correction scratch"));
+
+    copy_to_device(output_moduli, scratch.d_output_moduli,
+                   "copy device batched keyswitch output moduli");
+
+    for (std::size_t chunk_start = 0;
+         chunk_start < switch_component_count;
+         chunk_start += max_stage1_switch_batch) {
+        const std::size_t chunk_count = std::min(
+            max_stage1_switch_batch, switch_component_count - chunk_start);
+        run_keyswitch_stage1_accumulate_batched_device(
+            current_context, key_context,
+            d_targets_ntt + chunk_start * current_total,
+            d_flattened_keys + chunk_start * key_words_per_component,
+            scratch.d_target_coeff.get(), scratch.d_operands.get(),
+            scratch.d_stage1.get(), scratch.d_output_moduli.get(),
+            chunk_count, key_component_count);
+
+        run_keyswitch_stage2_modswitch_accumulate_batched_device(
+            switch_context, current_context, scratch.d_stage1.get(),
+            d_accumulator_ntt, scratch.d_rescaled.get(), scratch.d_last.get(),
+            scratch.d_correction.get(), chunk_count, key_component_count);
+    }
+}
+
+}  // namespace
+
+GpuDeviceRnsPolynomial::GpuDeviceRnsPolynomial(
+    std::size_t poly_modulus_degree,
+    std::size_t tower_count)
+    : poly_modulus_degree_(poly_modulus_degree), tower_count_(tower_count) {
+    const std::size_t words = word_count();
+    if (words == 0)
+        return;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&data_),
+                          checked_mul(words, sizeof(std::uint64_t), "device RNS poly allocation")),
+               "cudaMalloc device RNS poly");
+}
+
+GpuDeviceRnsPolynomial::~GpuDeviceRnsPolynomial() {
+    release();
+}
+
+GpuDeviceRnsPolynomial::GpuDeviceRnsPolynomial(
+    GpuDeviceRnsPolynomial&& other) noexcept
+    : poly_modulus_degree_(other.poly_modulus_degree_),
+      tower_count_(other.tower_count_),
+      data_(other.data_) {
+    other.poly_modulus_degree_ = 0;
+    other.tower_count_ = 0;
+    other.data_ = nullptr;
+}
+
+GpuDeviceRnsPolynomial& GpuDeviceRnsPolynomial::operator=(
+    GpuDeviceRnsPolynomial&& other) noexcept {
+    if (this != &other) {
+        release();
+        poly_modulus_degree_ = other.poly_modulus_degree_;
+        tower_count_ = other.tower_count_;
+        data_ = other.data_;
+        other.poly_modulus_degree_ = 0;
+        other.tower_count_ = 0;
+        other.data_ = nullptr;
+    }
+    return *this;
+}
+
+void GpuDeviceRnsPolynomial::release() {
+    if (data_ != nullptr) {
+        cudaFree(data_);
+        data_ = nullptr;
+    }
+    poly_modulus_degree_ = 0;
+    tower_count_ = 0;
+}
+
+GpuDeviceUint64Buffer::GpuDeviceUint64Buffer(std::size_t word_count)
+    : word_count_(word_count) {
+    if (word_count_ == 0)
+        return;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&data_),
+                          checked_mul(word_count_, sizeof(std::uint64_t),
+                                      "device uint64 buffer allocation")),
+               "cudaMalloc device uint64 buffer");
+}
+
+GpuDeviceUint64Buffer::~GpuDeviceUint64Buffer() {
+    release();
+}
+
+GpuDeviceUint64Buffer::GpuDeviceUint64Buffer(
+    GpuDeviceUint64Buffer&& other) noexcept
+    : word_count_(other.word_count_),
+      data_(other.data_) {
+    other.word_count_ = 0;
+    other.data_ = nullptr;
+}
+
+GpuDeviceUint64Buffer& GpuDeviceUint64Buffer::operator=(
+    GpuDeviceUint64Buffer&& other) noexcept {
+    if (this != &other) {
+        release();
+        word_count_ = other.word_count_;
+        data_ = other.data_;
+        other.word_count_ = 0;
+        other.data_ = nullptr;
+    }
+    return *this;
+}
+
+void GpuDeviceUint64Buffer::release() {
+    if (data_ != nullptr) {
+        cudaFree(data_);
+        data_ = nullptr;
+    }
+    word_count_ = 0;
+}
+
+GpuDeviceRlweCiphertext::GpuDeviceRlweCiphertext(
+    std::size_t component_count,
+    std::size_t poly_modulus_degree,
+    std::size_t tower_count)
+    : component_count_(component_count),
+      poly_modulus_degree_(poly_modulus_degree),
+      tower_count_(tower_count) {
+    const std::size_t words = word_count();
+    if (words == 0)
+        return;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&data_),
+                          checked_mul(words, sizeof(std::uint64_t),
+                                      "device RLWE ciphertext allocation")),
+               "cudaMalloc device RLWE ciphertext");
+}
+
+GpuDeviceRlweCiphertext::~GpuDeviceRlweCiphertext() {
+    release();
+}
+
+GpuDeviceRlweCiphertext::GpuDeviceRlweCiphertext(
+    GpuDeviceRlweCiphertext&& other) noexcept
+    : component_count_(other.component_count_),
+      poly_modulus_degree_(other.poly_modulus_degree_),
+      tower_count_(other.tower_count_),
+      data_(other.data_),
+      is_ntt_form(other.is_ntt_form),
+      scale(other.scale) {
+    other.component_count_ = 0;
+    other.poly_modulus_degree_ = 0;
+    other.tower_count_ = 0;
+    other.data_ = nullptr;
+    other.is_ntt_form = false;
+    other.scale = 1.0;
+}
+
+GpuDeviceRlweCiphertext& GpuDeviceRlweCiphertext::operator=(
+    GpuDeviceRlweCiphertext&& other) noexcept {
+    if (this != &other) {
+        release();
+        component_count_ = other.component_count_;
+        poly_modulus_degree_ = other.poly_modulus_degree_;
+        tower_count_ = other.tower_count_;
+        data_ = other.data_;
+        is_ntt_form = other.is_ntt_form;
+        scale = other.scale;
+        other.component_count_ = 0;
+        other.poly_modulus_degree_ = 0;
+        other.tower_count_ = 0;
+        other.data_ = nullptr;
+        other.is_ntt_form = false;
+        other.scale = 1.0;
+    }
+    return *this;
+}
+
+void GpuDeviceRlweCiphertext::release() {
+    if (data_ != nullptr) {
+        cudaFree(data_);
+        data_ = nullptr;
+    }
+    component_count_ = 0;
+    poly_modulus_degree_ = 0;
+    tower_count_ = 0;
+}
+
+GpuDeviceMlweMatrixCiphertext::GpuDeviceMlweMatrixCiphertext(
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t poly_modulus_degree,
+    std::size_t tower_count,
+    bool allocate_a)
+    : rows_(rows),
+      cols_(cols),
+      poly_modulus_degree_(poly_modulus_degree),
+      tower_count_(tower_count) {
+    const std::size_t b_words = b_word_count();
+    if (b_words != 0) {
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&b_data_),
+                              checked_mul(b_words, sizeof(std::uint64_t),
+                                          "device MLWE b allocation")),
+                   "cudaMalloc device MLWE b");
+    }
+    const std::size_t a_words = a_word_count();
+    if (allocate_a && a_words != 0) {
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&a_data_),
+                              checked_mul(a_words, sizeof(std::uint64_t),
+                                          "device MLWE a allocation")),
+                   "cudaMalloc device MLWE a");
+    }
+}
+
+GpuDeviceMlweMatrixCiphertext::~GpuDeviceMlweMatrixCiphertext() {
+    release();
+}
+
+GpuDeviceMlweMatrixCiphertext::GpuDeviceMlweMatrixCiphertext(
+    GpuDeviceMlweMatrixCiphertext&& other) noexcept
+    : rows_(other.rows_),
+      cols_(other.cols_),
+      poly_modulus_degree_(other.poly_modulus_degree_),
+      tower_count_(other.tower_count_),
+      a_data_(other.a_data_),
+      b_data_(other.b_data_),
+      scale(other.scale) {
+    other.rows_ = 0;
+    other.cols_ = 0;
+    other.poly_modulus_degree_ = 0;
+    other.tower_count_ = 0;
+    other.a_data_ = nullptr;
+    other.b_data_ = nullptr;
+    other.scale = 1.0;
+}
+
+GpuDeviceMlweMatrixCiphertext& GpuDeviceMlweMatrixCiphertext::operator=(
+    GpuDeviceMlweMatrixCiphertext&& other) noexcept {
+    if (this != &other) {
+        release();
+        rows_ = other.rows_;
+        cols_ = other.cols_;
+        poly_modulus_degree_ = other.poly_modulus_degree_;
+        tower_count_ = other.tower_count_;
+        a_data_ = other.a_data_;
+        b_data_ = other.b_data_;
+        scale = other.scale;
+        other.rows_ = 0;
+        other.cols_ = 0;
+        other.poly_modulus_degree_ = 0;
+        other.tower_count_ = 0;
+        other.a_data_ = nullptr;
+        other.b_data_ = nullptr;
+        other.scale = 1.0;
+    }
+    return *this;
+}
+
+void GpuDeviceMlweMatrixCiphertext::release() {
+    if (a_data_ != nullptr) {
+        cudaFree(a_data_);
+        a_data_ = nullptr;
+    }
+    if (b_data_ != nullptr) {
+        cudaFree(b_data_);
+        b_data_ = nullptr;
+    }
+    rows_ = 0;
+    cols_ = 0;
+    poly_modulus_degree_ = 0;
+    tower_count_ = 0;
+}
+
+void gpu_rns_add_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs) {
+    run_rns_binary_kernel(context, lhs, rhs, rns_add_kernel);
+}
+
+void gpu_rns_sub_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs) {
+    run_rns_binary_kernel(context, lhs, rhs, rns_sub_kernel);
+}
+
+void gpu_rns_multiply_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs) {
+    run_rns_binary_kernel(context, lhs, rhs, rns_mul_kernel);
+}
+
+void gpu_forward_negacyclic_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly) {
+    run_negacyclic_ntt(context, poly, false);
+}
+
+void gpu_inverse_negacyclic_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly) {
+    run_negacyclic_ntt(context, poly, true);
+}
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::uint64_t* poly,
+    std::size_t word_count) {
+    run_seal_ntt(context, poly, word_count, false);
+}
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::uint64_t* poly,
+    std::size_t word_count) {
+    run_seal_ntt(context, poly, word_count, true);
+}
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly) {
+    gpu_forward_seal_ntt_inplace(context, poly.data(), poly.size());
+}
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    std::vector<std::uint64_t>& poly) {
+    gpu_inverse_seal_ntt_inplace(context, poly.data(), poly.size());
+}
+
+std::vector<std::uint64_t> gpu_rescale_ntt_poly_to_next(
+    const GpuCkksContext& context,
+    const std::vector<std::uint64_t>& poly) {
+    auto device_poly = gpu_upload_rns_poly(context, poly);
+    auto device_output = gpu_rescale_ntt_poly_to_next_device(context, device_poly);
+    return gpu_download_rns_poly(device_output);
+}
+
+GpuDeviceRnsPolynomial gpu_upload_rns_poly(
+    const GpuCkksContext& context,
+    const std::vector<std::uint64_t>& poly) {
+    validate_poly_shape(context, poly);
+    GpuDeviceRnsPolynomial device_poly(
+        context.poly_modulus_degree, context.coeff_moduli.size());
+    if (!poly.empty()) {
+        check_cuda(cudaMemcpy(
+                       device_poly.data(), poly.data(),
+                       checked_mul(poly.size(), sizeof(std::uint64_t), "upload RNS poly"),
+                       cudaMemcpyHostToDevice),
+                   "upload RNS poly");
+    }
+    return device_poly;
+}
+
+std::vector<std::uint64_t> gpu_download_rns_poly(
+    const GpuDeviceRnsPolynomial& poly) {
+    std::vector<std::uint64_t> host(poly.word_count());
+    if (!host.empty()) {
+        check_cuda(cudaMemcpy(
+                       host.data(), poly.data(),
+                       checked_mul(host.size(), sizeof(std::uint64_t), "download RNS poly"),
+                       cudaMemcpyDeviceToHost),
+                   "download RNS poly");
+    }
+    return host;
+}
+
+GpuDeviceUint64Buffer gpu_upload_u64_buffer(
+    const std::vector<std::uint64_t>& data) {
+    GpuDeviceUint64Buffer device(data.size());
+    if (!data.empty()) {
+        check_cuda(cudaMemcpy(
+                       device.data(), data.data(),
+                       checked_mul(data.size(), sizeof(std::uint64_t),
+                                   "upload uint64 buffer"),
+                       cudaMemcpyHostToDevice),
+                   "upload uint64 buffer");
+    }
+    return device;
+}
+
+GpuDeviceMlweMatrixCiphertext gpu_upload_mlwe_ciphertext(
+    const GpuCkksContext& context,
+    std::size_t rows,
+    std::size_t cols,
+    const std::vector<std::vector<std::uint64_t>>& a_towers,
+    const std::vector<std::vector<std::uint64_t>>& b_towers,
+    double scale) {
+    const std::size_t tower_count = context.coeff_moduli.size();
+    if (b_towers.size() != tower_count)
+        throw std::invalid_argument("unexpected MLWE b tower count");
+    const bool has_a = !a_towers.empty();
+    if (has_a && a_towers.size() != tower_count)
+        throw std::invalid_argument("unexpected MLWE a tower count");
+
+    GpuDeviceMlweMatrixCiphertext device(
+        rows, cols, context.poly_modulus_degree, tower_count, has_a);
+    device.scale = scale;
+
+    const std::size_t b_words_per_tower = rows * cols;
+    std::vector<std::uint64_t> flat_b(
+        checked_mul(tower_count, b_words_per_tower, "MLWE b upload words"));
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        if (b_towers[tower].size() != b_words_per_tower)
+            throw std::invalid_argument("unexpected MLWE b tower size");
+        std::copy(
+            b_towers[tower].begin(), b_towers[tower].end(),
+            flat_b.begin() + static_cast<std::ptrdiff_t>(tower * b_words_per_tower));
+    }
+    if (!flat_b.empty()) {
+        check_cuda(cudaMemcpy(
+                       device.b_data(), flat_b.data(),
+                       checked_mul(flat_b.size(), sizeof(std::uint64_t),
+                                   "upload MLWE b"),
+                       cudaMemcpyHostToDevice),
+                   "upload MLWE b");
+    }
+
+    if (has_a) {
+        const std::size_t a_words_per_tower =
+            rows * context.poly_modulus_degree;
+        std::vector<std::uint64_t> flat_a(
+            checked_mul(tower_count, a_words_per_tower, "MLWE a upload words"));
+        for (std::size_t tower = 0; tower < tower_count; ++tower) {
+            if (a_towers[tower].size() != a_words_per_tower)
+                throw std::invalid_argument("unexpected MLWE a tower size");
+            std::copy(
+                a_towers[tower].begin(), a_towers[tower].end(),
+                flat_a.begin() + static_cast<std::ptrdiff_t>(tower * a_words_per_tower));
+        }
+        if (!flat_a.empty()) {
+            check_cuda(cudaMemcpy(
+                           device.a_data(), flat_a.data(),
+                           checked_mul(flat_a.size(), sizeof(std::uint64_t),
+                                       "upload MLWE a"),
+                           cudaMemcpyHostToDevice),
+                       "upload MLWE a");
+        }
+    }
+
+    return device;
+}
+
+void gpu_download_mlwe_ciphertext(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::vector<std::vector<std::uint64_t>>& a_towers,
+    std::vector<std::vector<std::uint64_t>>& b_towers) {
+    const std::size_t tower_count = ciphertext.tower_count();
+    b_towers.assign(
+        tower_count, std::vector<std::uint64_t>(ciphertext.b_words_per_tower()));
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        check_cuda(cudaMemcpy(
+                       b_towers[tower].data(), ciphertext.b_tower_data(tower),
+                       checked_mul(ciphertext.b_words_per_tower(), sizeof(std::uint64_t),
+                                   "download MLWE b tower"),
+                       cudaMemcpyDeviceToHost),
+                   "download MLWE b tower");
+    }
+
+    if (!ciphertext.has_a()) {
+        a_towers.clear();
+        return;
+    }
+    a_towers.assign(
+        tower_count, std::vector<std::uint64_t>(ciphertext.a_words_per_tower()));
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        check_cuda(cudaMemcpy(
+                       a_towers[tower].data(), ciphertext.a_tower_data(tower),
+                       checked_mul(ciphertext.a_words_per_tower(), sizeof(std::uint64_t),
+                                   "download MLWE a tower"),
+                       cudaMemcpyDeviceToHost),
+                   "download MLWE a tower");
+    }
+}
+
+void gpu_zero_mlwe_ciphertext(GpuDeviceMlweMatrixCiphertext& ciphertext) {
+    if (ciphertext.b_data() != nullptr && ciphertext.b_word_count() != 0) {
+        check_cuda(cudaMemset(
+                       ciphertext.b_data(), 0,
+                       checked_mul(ciphertext.b_word_count(), sizeof(std::uint64_t),
+                                   "zero MLWE b")),
+                   "zero MLWE b");
+    }
+    if (ciphertext.a_data() != nullptr && ciphertext.a_word_count() != 0) {
+        check_cuda(cudaMemset(
+                       ciphertext.a_data(), 0,
+                       checked_mul(ciphertext.a_word_count(), sizeof(std::uint64_t),
+                                   "zero MLWE a")),
+                   "zero MLWE a");
+    }
+}
+
+GpuDeviceMlweMatrixCiphertext gpu_decompose_rlwe_ciphertexts_to_mlwe(
+    const GpuCkksContext& context,
+    const std::vector<const GpuDeviceRlweCiphertext*>& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ciphertext,
+    double scale) {
+    if (ciphertexts.empty())
+        throw std::invalid_argument("RLWE ciphertext batch must not be empty");
+    if (rows == 0 || cols == 0 || rows_per_ciphertext == 0)
+        throw std::invalid_argument("invalid RLWE to MLWE dimensions");
+    if (rows_per_ciphertext * cols > context.poly_modulus_degree)
+        throw std::invalid_argument("RLWE to MLWE packed dimensions exceed polynomial degree");
+
+    const std::size_t strip_count =
+        (rows + rows_per_ciphertext - 1) / rows_per_ciphertext;
+    if (ciphertexts.size() < strip_count)
+        throw std::invalid_argument("not enough RLWE ciphertexts for MLWE rows");
+
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t tower_count = context.coeff_moduli.size();
+    GpuDeviceMlweMatrixCiphertext mlwe(
+        rows, cols, degree, tower_count, true);
+    mlwe.scale = scale;
+    gpu_zero_mlwe_ciphertext(mlwe);
+
+    const auto& tables = cached_gpu_tables(context);
+    constexpr int block_size = 256;
+    for (std::size_t strip = 0; strip < strip_count; ++strip) {
+        const GpuDeviceRlweCiphertext* ciphertext = ciphertexts[strip];
+        if (ciphertext == nullptr)
+            throw std::invalid_argument("RLWE ciphertext pointer must not be null");
+        if (ciphertext->component_count() < 2 ||
+            ciphertext->poly_modulus_degree() != degree ||
+            ciphertext->tower_count() != tower_count)
+            throw std::invalid_argument("RLWE ciphertext shape mismatch for MLWE decomposition");
+
+        auto coeff_ciphertext = gpu_clone_rlwe_ciphertext(*ciphertext);
+        if (coeff_ciphertext.is_ntt_form) {
+            run_seal_ntt_repeated_tables_device(
+                coeff_ciphertext.data(), tables.moduli.get(),
+                tables.inverse_roots.get(), tables.inverse_degree.get(),
+                degree, tower_count, 2, true);
+            coeff_ciphertext.is_ntt_form = false;
+        }
+
+        const std::size_t b_total = checked_mul(
+            tower_count,
+            checked_mul(rows_per_ciphertext, cols,
+                        "RLWE to MLWE b strip dimensions"),
+            "RLWE to MLWE b strip words");
+        const int b_grid =
+            static_cast<int>((b_total + block_size - 1) / block_size);
+        decompose_rlwe_b_to_mlwe_strip_kernel<<<b_grid, block_size>>>(
+            coeff_ciphertext.data(), mlwe.b_data(), degree, rows, cols,
+            tower_count, mlwe.b_words_per_tower(), strip, rows_per_ciphertext,
+            b_total);
+        check_cuda(cudaGetLastError(), "decompose RLWE b to MLWE strip");
+
+        const std::size_t a_total = checked_mul(
+            tower_count,
+            checked_mul(
+                checked_mul(rows_per_ciphertext, rows_per_ciphertext,
+                            "RLWE to MLWE a strip dimensions"),
+                cols,
+                "RLWE to MLWE a strip dimensions"),
+            "RLWE to MLWE a strip words");
+        const int a_grid =
+            static_cast<int>((a_total + block_size - 1) / block_size);
+        decompose_rlwe_a_to_mlwe_strip_kernel<<<a_grid, block_size>>>(
+            coeff_ciphertext.data(), mlwe.a_data(), tables.moduli.get(),
+            degree, rows, cols, tower_count, mlwe.a_words_per_tower(), strip,
+            rows_per_ciphertext, a_total);
+        check_cuda(cudaGetLastError(), "decompose RLWE a to MLWE strip");
+    }
+
+    return mlwe;
+}
+
+GpuDeviceRlweCiphertext gpu_upload_rlwe_ciphertext(
+    const GpuCkksContext& context,
+    const std::vector<std::vector<std::uint64_t>>& components,
+    bool is_ntt_form,
+    double scale) {
+    if (components.empty())
+        throw std::invalid_argument("RLWE ciphertext must have at least one component");
+    const std::size_t words_per_component = context.rns_word_count();
+    GpuDeviceRlweCiphertext device(
+        components.size(), context.poly_modulus_degree, context.coeff_moduli.size());
+    device.is_ntt_form = is_ntt_form;
+    device.scale = scale;
+
+    std::vector<std::uint64_t> flat(
+        checked_mul(components.size(), words_per_component, "RLWE upload words"));
+    for (std::size_t component = 0; component < components.size(); ++component) {
+        if (components[component].size() != words_per_component)
+            throw std::invalid_argument("unexpected RLWE component size");
+        std::copy(
+            components[component].begin(), components[component].end(),
+            flat.begin() + static_cast<std::ptrdiff_t>(component * words_per_component));
+    }
+    check_cuda(cudaMemcpy(
+                   device.data(), flat.data(),
+                   checked_mul(flat.size(), sizeof(std::uint64_t), "upload RLWE"),
+                   cudaMemcpyHostToDevice),
+               "upload RLWE");
+    return device;
+}
+
+std::vector<std::vector<std::uint64_t>> gpu_download_rlwe_ciphertext(
+    const GpuDeviceRlweCiphertext& ciphertext) {
+    std::vector<std::vector<std::uint64_t>> components(
+        ciphertext.component_count(),
+        std::vector<std::uint64_t>(ciphertext.words_per_component()));
+    for (std::size_t component = 0; component < ciphertext.component_count(); ++component) {
+        check_cuda(cudaMemcpy(
+                       components[component].data(), ciphertext.component_data(component),
+                       checked_mul(ciphertext.words_per_component(), sizeof(std::uint64_t),
+                                   "download RLWE component"),
+                       cudaMemcpyDeviceToHost),
+                   "download RLWE component");
+    }
+    return components;
+}
+
+GpuDeviceRlweCiphertext gpu_clone_rlwe_ciphertext(
+    const GpuDeviceRlweCiphertext& ciphertext) {
+    if (ciphertext.empty() || ciphertext.component_count() == 0 ||
+        ciphertext.poly_modulus_degree() == 0 || ciphertext.tower_count() == 0)
+        throw std::invalid_argument("device RLWE ciphertext is empty");
+    GpuDeviceRlweCiphertext cloned(
+        ciphertext.component_count(), ciphertext.poly_modulus_degree(),
+        ciphertext.tower_count());
+    cloned.is_ntt_form = ciphertext.is_ntt_form;
+    cloned.scale = ciphertext.scale;
+    check_cuda(cudaMemcpy(
+                   cloned.data(), ciphertext.data(),
+                   checked_mul(ciphertext.word_count(), sizeof(std::uint64_t),
+                               "clone device RLWE ciphertext"),
+                   cudaMemcpyDeviceToDevice),
+               "clone device RLWE ciphertext");
+    return cloned;
+}
+
+GpuDeviceRlweCiphertext gpu_make_rlwe_accumulator_from_c0_ntt(
+    const GpuDeviceRnsPolynomial& c0_ntt,
+    std::size_t component_count,
+    double scale) {
+    GpuDeviceRlweCiphertext accumulator;
+    gpu_reset_rlwe_accumulator_from_c0_ntt(
+        c0_ntt, accumulator, component_count, scale);
+    return accumulator;
+}
+
+void gpu_reset_rlwe_accumulator_from_c0_ntt(
+    const GpuDeviceRnsPolynomial& c0_ntt,
+    GpuDeviceRlweCiphertext& accumulator,
+    std::size_t component_count,
+    double scale) {
+    if (component_count == 0)
+        throw std::invalid_argument("device RLWE accumulator must have components");
+    if (c0_ntt.empty())
+        throw std::invalid_argument("device RLWE accumulator c0 is empty");
+
+    if (accumulator.component_count() != component_count ||
+        accumulator.poly_modulus_degree() != c0_ntt.poly_modulus_degree() ||
+        accumulator.tower_count() != c0_ntt.tower_count()) {
+        accumulator = GpuDeviceRlweCiphertext(
+            component_count, c0_ntt.poly_modulus_degree(),
+            c0_ntt.tower_count());
+    }
+    accumulator.is_ntt_form = true;
+    accumulator.scale = scale;
+    if (accumulator.word_count() != 0) {
+        check_cuda(cudaMemset(
+                       accumulator.data(), 0,
+                       checked_mul(accumulator.word_count(), sizeof(std::uint64_t),
+                                   "zero device RLWE accumulator")),
+                   "zero device RLWE accumulator");
+    }
+    check_cuda(cudaMemcpy(
+                   accumulator.component_data(0), c0_ntt.data(),
+                   checked_mul(c0_ntt.word_count(), sizeof(std::uint64_t),
+                               "copy device RLWE accumulator c0"),
+                   cudaMemcpyDeviceToDevice),
+               "copy device RLWE accumulator c0");
+}
+
+GpuDeviceRnsPolynomial gpu_pack_blas_ub_strip_to_device_coeff_poly(
+    const GpuCkksContext& context,
+    const std::vector<std::vector<std::uint64_t>>& tower_products,
+    std::size_t strip,
+    std::size_t ciphertext_cols,
+    std::size_t rows_per_ciphertext) {
+    const std::size_t tower_count = context.coeff_moduli.size();
+    if (tower_products.size() != tower_count)
+        throw std::invalid_argument("unexpected UB tower product count");
+    if (ciphertext_cols == 0 || rows_per_ciphertext == 0)
+        throw std::invalid_argument("invalid UB packing dimensions");
+    if (ciphertext_cols * rows_per_ciphertext > context.poly_modulus_degree)
+        throw std::invalid_argument("UB packing dimensions exceed polynomial degree");
+
+    const std::size_t required_words =
+        checked_mul((strip + 1) * rows_per_ciphertext, ciphertext_cols,
+                    "UB packed product required words");
+    const std::size_t product_words_per_tower = tower_products.front().size();
+    if (product_words_per_tower < required_words)
+        throw std::invalid_argument("UB tower product is too small for strip");
+
+    std::vector<std::uint64_t> flat(
+        checked_mul(tower_count, product_words_per_tower, "UB product upload words"));
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        if (tower_products[tower].size() != product_words_per_tower)
+            throw std::invalid_argument("inconsistent UB tower product size");
+        std::copy(
+            tower_products[tower].begin(), tower_products[tower].end(),
+            flat.begin() + static_cast<std::ptrdiff_t>(tower * product_words_per_tower));
+    }
+
+    DeviceBuffer<std::uint64_t> d_products(flat.size());
+    copy_to_device(flat, d_products, "upload UB tower products");
+    GpuDeviceRnsPolynomial output(context.poly_modulus_degree, tower_count);
+
+    constexpr int block_size = 256;
+    const std::size_t total = context.rns_word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    pack_blas_ub_strip_kernel<<<grid_size, block_size>>>(
+        d_products.get(), output.data(), product_words_per_tower,
+        context.poly_modulus_degree, tower_count, strip, ciphertext_cols,
+        rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "pack UB strip kernel");
+    return output;
+}
+
+GpuDeviceRnsPolynomial gpu_pack_blas_ua_component_strip_to_device_coeff_poly(
+    const GpuCkksContext& context,
+    const std::vector<std::vector<std::uint64_t>>& tower_products,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t ciphertext_cols,
+    std::size_t rows_per_ciphertext) {
+    const std::size_t tower_count = context.coeff_moduli.size();
+    if (tower_products.size() != tower_count)
+        throw std::invalid_argument("unexpected UA tower product count");
+    if (ciphertext_cols == 0 || rows_per_ciphertext == 0)
+        throw std::invalid_argument("invalid UA packing dimensions");
+    if (component >= rows_per_ciphertext)
+        throw std::invalid_argument("UA component out of range");
+    if ((component + 1) * ciphertext_cols > context.poly_modulus_degree)
+        throw std::invalid_argument("UA component dimensions exceed polynomial degree");
+
+    const std::size_t product_words_per_tower = tower_products.front().size();
+    if (product_words_per_tower % context.poly_modulus_degree != 0)
+        throw std::invalid_argument("UA product tower size must be row-major polynomial rows");
+    const std::size_t required_words =
+        checked_mul(strip + 1, rows_per_ciphertext,
+                    "UA packed product required rows") *
+        context.poly_modulus_degree;
+    if (product_words_per_tower < required_words)
+        throw std::invalid_argument("UA tower product is too small for strip");
+
+    std::vector<std::uint64_t> flat(
+        checked_mul(tower_count, product_words_per_tower, "UA product upload words"));
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        if (tower_products[tower].size() != product_words_per_tower)
+            throw std::invalid_argument("inconsistent UA tower product size");
+        std::copy(
+            tower_products[tower].begin(), tower_products[tower].end(),
+            flat.begin() + static_cast<std::ptrdiff_t>(tower * product_words_per_tower));
+    }
+
+    DeviceBuffer<std::uint64_t> d_products(flat.size());
+    copy_to_device(flat, d_products, "upload UA tower products");
+    GpuDeviceRnsPolynomial output(context.poly_modulus_degree, tower_count);
+
+    constexpr int block_size = 256;
+    const std::size_t total = context.rns_word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    pack_blas_ua_component_strip_kernel<<<grid_size, block_size>>>(
+        d_products.get(), output.data(), product_words_per_tower,
+        context.poly_modulus_degree, tower_count, component, strip,
+        ciphertext_cols, rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "pack UA component strip kernel");
+    return output;
+}
+
+GpuDeviceRnsPolynomial gpu_pack_mlwe_b_strip_to_device_coeff_poly(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext) {
+    GpuDeviceRnsPolynomial output;
+    gpu_pack_mlwe_b_strip_to_device_coeff_poly_into(
+        ciphertext, strip, rows_per_ciphertext, output);
+    return output;
+}
+
+void gpu_pack_mlwe_b_strip_to_device_coeff_poly_into(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    GpuDeviceRnsPolynomial& output) {
+    if (ciphertext.b_data() == nullptr)
+        throw std::invalid_argument("MLWE b device buffer is empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > ciphertext.rows())
+        throw std::invalid_argument("MLWE b strip out of range");
+    if (ciphertext.cols() * rows_per_ciphertext > ciphertext.poly_modulus_degree())
+        throw std::invalid_argument("MLWE b strip dimensions exceed polynomial degree");
+
+    if (output.poly_modulus_degree() != ciphertext.poly_modulus_degree() ||
+        output.tower_count() != ciphertext.tower_count()) {
+        output = GpuDeviceRnsPolynomial(
+            ciphertext.poly_modulus_degree(), ciphertext.tower_count());
+    }
+    constexpr int block_size = 256;
+    const std::size_t total = output.word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    pack_blas_ub_strip_kernel<<<grid_size, block_size>>>(
+        ciphertext.b_data(), output.data(), ciphertext.b_words_per_tower(),
+        ciphertext.poly_modulus_degree(), ciphertext.tower_count(), strip,
+        ciphertext.cols(), rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "pack MLWE b strip kernel");
+}
+
+GpuDeviceRnsPolynomial gpu_pack_mlwe_a_component_strip_to_device_coeff_poly(
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext) {
+    if (ciphertext.a_data() == nullptr)
+        throw std::invalid_argument("MLWE a device buffer is empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > ciphertext.rows())
+        throw std::invalid_argument("MLWE a strip out of range");
+    if (component >= rows_per_ciphertext)
+        throw std::invalid_argument("MLWE a component out of range");
+    if ((component + 1) * ciphertext.cols() > ciphertext.poly_modulus_degree())
+        throw std::invalid_argument("MLWE a component dimensions exceed polynomial degree");
+
+    GpuDeviceRnsPolynomial output(
+        ciphertext.poly_modulus_degree(), ciphertext.tower_count());
+    constexpr int block_size = 256;
+    const std::size_t total = output.word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    pack_blas_ua_component_strip_kernel<<<grid_size, block_size>>>(
+        ciphertext.a_data(), output.data(), ciphertext.a_words_per_tower(),
+        ciphertext.poly_modulus_degree(), ciphertext.tower_count(), component,
+        strip, ciphertext.cols(), rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "pack MLWE a component strip kernel");
+    return output;
+}
+
+GpuDeviceRlweCiphertext gpu_pack_mlwe_a_strip_components_to_device_ntt_batch(
+    const GpuCkksContext& context,
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext) {
+    GpuDeviceRlweCiphertext output;
+    gpu_pack_mlwe_a_strip_components_to_device_ntt_batch_into(
+        context, ciphertext, strip, rows_per_ciphertext, output);
+    return output;
+}
+
+void gpu_pack_mlwe_a_strip_components_to_device_ntt_batch_into(
+    const GpuCkksContext& context,
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    GpuDeviceRlweCiphertext& output) {
+    if (ciphertext.a_data() == nullptr)
+        throw std::invalid_argument("MLWE a device buffer is empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > ciphertext.rows())
+        throw std::invalid_argument("MLWE a strip out of range");
+    if (ciphertext.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("MLWE a batch context shape mismatch");
+    if (ciphertext.cols() * rows_per_ciphertext > ciphertext.poly_modulus_degree())
+        throw std::invalid_argument("MLWE a batch strip dimensions exceed polynomial degree");
+
+    if (output.component_count() != rows_per_ciphertext ||
+        output.poly_modulus_degree() != ciphertext.poly_modulus_degree() ||
+        output.tower_count() != ciphertext.tower_count()) {
+        output = GpuDeviceRlweCiphertext(
+            rows_per_ciphertext, ciphertext.poly_modulus_degree(),
+            ciphertext.tower_count());
+    }
+    output.scale = ciphertext.scale;
+    output.is_ntt_form = false;
+
+    constexpr int block_size = 256;
+    const std::size_t total = output.word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    pack_mlwe_a_components_strip_batch_kernel<<<grid_size, block_size>>>(
+        ciphertext.a_data(), output.data(), ciphertext.a_words_per_tower(),
+        ciphertext.poly_modulus_degree(), ciphertext.tower_count(),
+        ciphertext.cols(), strip, rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "pack MLWE a components strip batch kernel");
+
+    const auto& tables = cached_gpu_tables(context);
+    run_seal_ntt_repeated_tables_device(
+        output.data(), tables.moduli.get(), tables.forward_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), rows_per_ciphertext, false);
+    output.is_ntt_form = true;
+}
+
+void gpu_unpack_device_coeff_poly_to_mlwe_b_strip(
+    const GpuDeviceRnsPolynomial& coeff_poly,
+    GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext) {
+    if (coeff_poly.poly_modulus_degree() != ciphertext.poly_modulus_degree() ||
+        coeff_poly.tower_count() != ciphertext.tower_count())
+        throw std::invalid_argument("MLWE b unpack shape mismatch");
+    if (ciphertext.b_data() == nullptr)
+        throw std::invalid_argument("MLWE b device buffer is empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > ciphertext.rows())
+        throw std::invalid_argument("MLWE b strip out of range");
+    if (ciphertext.cols() * rows_per_ciphertext > ciphertext.poly_modulus_degree())
+        throw std::invalid_argument("MLWE b strip dimensions exceed polynomial degree");
+
+    constexpr int block_size = 256;
+    const std::size_t total =
+        ciphertext.tower_count() * rows_per_ciphertext * ciphertext.cols();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    unpack_mlwe_b_strip_kernel<<<grid_size, block_size>>>(
+        coeff_poly.data(), ciphertext.b_data(), ciphertext.poly_modulus_degree(),
+        ciphertext.rows(), ciphertext.cols(), ciphertext.b_words_per_tower(),
+        strip, rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "unpack MLWE b strip kernel");
+}
+
+void gpu_unpack_device_coeff_poly_to_mlwe_a_component_strip(
+    const GpuDeviceRnsPolynomial& coeff_poly,
+    GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t component,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext) {
+    if (coeff_poly.poly_modulus_degree() != ciphertext.poly_modulus_degree() ||
+        coeff_poly.tower_count() != ciphertext.tower_count())
+        throw std::invalid_argument("MLWE a unpack shape mismatch");
+    if (ciphertext.a_data() == nullptr)
+        throw std::invalid_argument("MLWE a device buffer is empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > ciphertext.rows())
+        throw std::invalid_argument("MLWE a strip out of range");
+    if (component >= rows_per_ciphertext)
+        throw std::invalid_argument("MLWE a component out of range");
+    if ((component + 1) * ciphertext.cols() > ciphertext.poly_modulus_degree())
+        throw std::invalid_argument("MLWE a component dimensions exceed polynomial degree");
+
+    constexpr int block_size = 256;
+    const std::size_t total =
+        ciphertext.tower_count() * rows_per_ciphertext * ciphertext.cols();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    unpack_mlwe_a_component_strip_kernel<<<grid_size, block_size>>>(
+        coeff_poly.data(), ciphertext.a_data(), ciphertext.poly_modulus_degree(),
+        ciphertext.rows(), ciphertext.cols(), ciphertext.a_words_per_tower(),
+        component, strip, rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "unpack MLWE a component strip kernel");
+}
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRnsPolynomial& poly) {
+    validate_device_poly_shape(context, poly);
+    const auto& tables = cached_gpu_tables(context);
+    run_seal_ntt_device(
+        poly.data(), tables.moduli.get(), tables.forward_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), false);
+}
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRnsPolynomial& poly) {
+    validate_device_poly_shape(context, poly);
+    const auto& tables = cached_gpu_tables(context);
+    run_seal_ntt_device(
+        poly.data(), tables.moduli.get(), tables.inverse_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), true);
+}
+
+GpuDeviceRnsPolynomial gpu_rescale_ntt_poly_to_next_device(
+    const GpuCkksContext& context,
+    const GpuDeviceRnsPolynomial& poly) {
+    return run_rescale_ntt_to_next_device(context, poly);
+}
+
+std::vector<std::uint64_t> gpu_keyswitch_stage1_accumulate(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const std::vector<std::uint64_t>& target_ntt,
+    const std::vector<std::uint64_t>& flattened_key,
+    std::size_t key_component_count) {
+    return run_keyswitch_stage1_accumulate(
+        current_context, key_context, target_ntt, flattened_key, key_component_count);
+}
+
+std::vector<std::uint64_t> gpu_keyswitch_stage2_modswitch_accumulate(
+    const GpuCkksContext& switch_context,
+    const GpuCkksContext& current_context,
+    const std::vector<std::uint64_t>& stage1_product,
+    const std::vector<std::uint64_t>& accumulator_ntt,
+    std::size_t key_component_count) {
+    return run_keyswitch_stage2_modswitch_accumulate(
+        switch_context, current_context, stage1_product, accumulator_ntt,
+        key_component_count);
+}
+
+std::vector<std::uint64_t> gpu_keyswitch_batched_accumulate(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const std::vector<std::uint64_t>& targets_ntt,
+    const std::vector<std::uint64_t>& flattened_keys,
+    const std::vector<std::uint64_t>& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    return run_keyswitch_batched_accumulate(
+        current_context, key_context, switch_context, targets_ntt, flattened_keys,
+        accumulator_ntt, switch_component_count, key_component_count);
+}
+
+void gpu_keyswitch_batched_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    const std::vector<std::uint64_t>& flattened_keys,
+    GpuDeviceRlweCiphertext& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    auto device_keys = gpu_upload_u64_buffer(flattened_keys);
+    gpu_keyswitch_batched_accumulate_device(
+        current_context, key_context, switch_context, targets_ntt,
+        device_keys, accumulator_ntt, switch_component_count,
+        key_component_count);
+}
+
+void gpu_keyswitch_batched_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    const GpuDeviceUint64Buffer& flattened_keys,
+    GpuDeviceRlweCiphertext& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    if (switch_component_count == 0)
+        return;
+    if (!targets_ntt.is_ntt_form || !accumulator_ntt.is_ntt_form)
+        throw std::invalid_argument("device batched keyswitch inputs must be NTT form");
+    if (flattened_keys.empty())
+        throw std::invalid_argument("device batched keyswitch key buffer is empty");
+    if (targets_ntt.component_count() < switch_component_count ||
+        targets_ntt.poly_modulus_degree() != current_context.poly_modulus_degree ||
+        targets_ntt.tower_count() != current_context.coeff_moduli.size())
+        throw std::invalid_argument("device batched keyswitch target shape mismatch");
+    if (accumulator_ntt.component_count() < key_component_count ||
+        accumulator_ntt.poly_modulus_degree() != current_context.poly_modulus_degree ||
+        accumulator_ntt.tower_count() != current_context.coeff_moduli.size())
+        throw std::invalid_argument("device batched keyswitch accumulator shape mismatch");
+
+    run_keyswitch_batched_accumulate_device_inputs(
+        current_context, key_context, switch_context, targets_ntt.data(),
+        flattened_keys.data(), flattened_keys.word_count(),
+        accumulator_ntt.data(), switch_component_count, key_component_count);
+}
+
+}  // namespace ckks_matrix::gpu
