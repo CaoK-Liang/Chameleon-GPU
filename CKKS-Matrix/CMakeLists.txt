@@ -202,6 +202,29 @@ if(HIPPO_ENABLE_CUDA)
         set_target_properties(demo_gpu_keyswitch_stage1_compat PROPERTIES
             CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
 
+        add_executable(demo_gpu_rlwe_evaluator_compat
+            demo/demo_gpu_rlwe_evaluator_compat.cpp
+            ${CKKS_MATRIX_COMMON_SOURCES})
+        target_include_directories(demo_gpu_rlwe_evaluator_compat PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_compile_definitions(demo_gpu_rlwe_evaluator_compat PRIVATE
+            CKKS_MATRIX_HAS_PPMM_BACKEND=1
+            CKKS_MATRIX_USE_CUDA_PPMM=1
+            CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
+        target_link_libraries(demo_gpu_rlwe_evaluator_compat PRIVATE
+            SEAL::seal
+            HEXL::hexl
+            CUDA::cudart
+            CUDA::cublas)
+        if(OpenMP_CXX_FOUND)
+            target_link_libraries(demo_gpu_rlwe_evaluator_compat PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_link_libraries(demo_gpu_rlwe_evaluator_compat PRIVATE supc++)
+        endif()
+        set_target_properties(demo_gpu_rlwe_evaluator_compat PROPERTIES
+            CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+
         add_executable(demo_gpu_rlwe_mlwe_decomp
             demo/demo_gpu_rlwe_mlwe_decomp.cpp
             ${CKKS_MATRIX_COMMON_SOURCES})
@@ -257,6 +280,7 @@ if(HIPPO_ENABLE_CUDA)
         add_test(NAME demo_gpu_seal_ntt_compat COMMAND demo_gpu_seal_ntt_compat)
         add_test(NAME demo_gpu_rescale_ntt_compat COMMAND demo_gpu_rescale_ntt_compat)
         add_test(NAME demo_gpu_keyswitch_stage1_compat COMMAND demo_gpu_keyswitch_stage1_compat)
+        add_test(NAME demo_gpu_rlwe_evaluator_compat COMMAND demo_gpu_rlwe_evaluator_compat)
         add_test(NAME demo_gpu_rlwe_mlwe_decomp COMMAND demo_gpu_rlwe_mlwe_decomp)
     endif()
 endif()

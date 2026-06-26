@@ -158,6 +158,29 @@ GpuPackedRlweCiphertexts multiply_gpu_rlwe_ciphertexts_ntt(
     const GpuPackedRlweCiphertexts& lhs,
     const GpuPackedRlweCiphertexts& rhs);
 
+GpuPackedRlweCiphertexts relinearize_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    const seal::RelinKeys& relin_keys);
+
+GpuPackedRlweCiphertexts multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs,
+    const seal::RelinKeys& relin_keys);
+
+GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    std::uint32_t galois_elt,
+    const seal::GaloisKeys& galois_keys);
+
+GpuPackedRlweCiphertexts rotate_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    int steps,
+    const seal::GaloisKeys& galois_keys);
+
 GpuPackedRlweCiphertexts rescale_gpu_rlwe_ciphertexts_to_next(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& ciphertexts);

@@ -679,6 +679,29 @@ __global__ void keyswitch_stage2_accumulate_batched_kernel(
     accumulator[index] = value;
 }
 
+__global__ void rlwe_apply_galois_ntt_kernel(
+    const std::uint64_t* input,
+    std::uint64_t* output,
+    const std::uint64_t* permutation_table,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t total) {
+    const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t coeff = index % degree;
+    const std::size_t table_index = static_cast<std::size_t>(permutation_table[coeff]);
+    if (table_index >= degree)
+        return;
+
+    const std::size_t tower = (index / degree) % tower_count;
+    const std::size_t component = index / (degree * tower_count);
+    const std::size_t src_index =
+        (component * tower_count + tower) * degree + table_index;
+    output[index] = input[src_index];
+}
+
 __global__ void pack_blas_ub_strip_kernel(
     const std::uint64_t* tower_products,
     std::uint64_t* output_poly,
@@ -2665,6 +2688,72 @@ GpuDeviceRlweCiphertext gpu_clone_rlwe_ciphertext(
                    cudaMemcpyDeviceToDevice),
                "clone device RLWE ciphertext");
     return cloned;
+}
+
+GpuDeviceRlweCiphertext gpu_extract_rlwe_components(
+    const GpuDeviceRlweCiphertext& ciphertext,
+    std::size_t first_component,
+    std::size_t component_count) {
+    if (ciphertext.empty() || ciphertext.component_count() == 0)
+        throw std::invalid_argument("device RLWE ciphertext is empty");
+    if (component_count == 0)
+        throw std::invalid_argument("component count must be non-zero");
+    if (first_component > ciphertext.component_count() ||
+        component_count > ciphertext.component_count() - first_component)
+        throw std::out_of_range("device RLWE component slice out of range");
+
+    GpuDeviceRlweCiphertext sliced(
+        component_count, ciphertext.poly_modulus_degree(),
+        ciphertext.tower_count());
+    sliced.is_ntt_form = ciphertext.is_ntt_form;
+    sliced.scale = ciphertext.scale;
+    check_cuda(cudaMemcpy(
+                   sliced.data(), ciphertext.component_data(first_component),
+                   checked_mul(sliced.word_count(), sizeof(std::uint64_t),
+                               "extract device RLWE components"),
+                   cudaMemcpyDeviceToDevice),
+               "extract device RLWE components");
+    return sliced;
+}
+
+GpuDeviceRlweCiphertext gpu_apply_galois_ntt_rlwe(
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceUint64Buffer& permutation_table) {
+    if (ciphertext_ntt.empty() || ciphertext_ntt.component_count() == 0)
+        throw std::invalid_argument("device RLWE ciphertext is empty");
+    if (!ciphertext_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE Galois expects NTT input");
+    if (permutation_table.empty() ||
+        permutation_table.word_count() != ciphertext_ntt.poly_modulus_degree())
+        throw std::invalid_argument("device Galois permutation table shape mismatch");
+
+    GpuDeviceRlweCiphertext output(
+        ciphertext_ntt.component_count(), ciphertext_ntt.poly_modulus_degree(),
+        ciphertext_ntt.tower_count());
+    output.is_ntt_form = true;
+    output.scale = ciphertext_ntt.scale;
+
+    constexpr int block_size = 256;
+    const std::size_t total = ciphertext_ntt.word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    rlwe_apply_galois_ntt_kernel<<<grid_size, block_size>>>(
+        ciphertext_ntt.data(), output.data(), permutation_table.data(),
+        ciphertext_ntt.poly_modulus_degree(), ciphertext_ntt.tower_count(),
+        total);
+    check_cuda(cudaGetLastError(), "device RLWE Galois NTT");
+    return output;
+}
+
+void gpu_zero_rlwe_component(
+    GpuDeviceRlweCiphertext& ciphertext,
+    std::size_t component) {
+    if (ciphertext.empty() || component >= ciphertext.component_count())
+        throw std::out_of_range("device RLWE component out of range");
+    check_cuda(cudaMemset(
+                   ciphertext.component_data(component), 0,
+                   checked_mul(ciphertext.words_per_component(), sizeof(std::uint64_t),
+                               "zero device RLWE component")),
+               "zero device RLWE component");
 }
 
 void gpu_add_rlwe_ciphertext_inplace(

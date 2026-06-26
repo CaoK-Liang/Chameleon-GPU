@@ -1,0 +1,126 @@
+#include "algorithm2.hpp"
+
+#include <seal/seal.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+seal::SEALContext make_context() {
+    seal::EncryptionParameters parms(seal::scheme_type::ckks);
+    parms.set_poly_modulus_degree(8192);
+    parms.set_coeff_modulus(
+        seal::CoeffModulus::Create(8192, {60, 40, 40, 60}));
+    return seal::SEALContext(parms, true, seal::sec_level_type::none);
+}
+
+seal::Ciphertext encrypt_test_vector(
+    const seal::SEALContext& context,
+    const seal::PublicKey& public_key,
+    double scale,
+    double offset) {
+    seal::CKKSEncoder encoder(context);
+    std::vector<double> values(encoder.slot_count(), 0.0);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = std::sin(static_cast<double>(i) * 0.03125 + offset) * 0.5;
+    }
+
+    seal::Plaintext plain;
+    encoder.encode(values, scale, plain);
+    seal::Encryptor encryptor(context, public_key);
+    seal::Ciphertext encrypted;
+    encryptor.encrypt(plain, encrypted);
+    return encrypted;
+}
+
+void require_ciphertext_equal(
+    const std::string& name,
+    const seal::Ciphertext& actual,
+    const seal::Ciphertext& expected) {
+    if (actual.size() != expected.size())
+        throw std::runtime_error(name + " component count mismatch");
+    if (actual.parms_id() != expected.parms_id())
+        throw std::runtime_error(name + " parms_id mismatch");
+    if (actual.is_ntt_form() != expected.is_ntt_form())
+        throw std::runtime_error(name + " NTT form mismatch");
+    if (actual.poly_modulus_degree() != expected.poly_modulus_degree() ||
+        actual.coeff_modulus_size() != expected.coeff_modulus_size())
+        throw std::runtime_error(name + " shape mismatch");
+    if (actual.scale() != expected.scale())
+        throw std::runtime_error(name + " scale mismatch");
+
+    const std::size_t words =
+        actual.poly_modulus_degree() * actual.coeff_modulus_size();
+    for (std::size_t component = 0; component < actual.size(); ++component) {
+        const auto* a = actual.data(component);
+        const auto* e = expected.data(component);
+        for (std::size_t i = 0; i < words; ++i) {
+            if (a[i] != e[i]) {
+                std::cerr << name << " mismatch at component=" << component
+                          << ", word=" << i << ": actual=" << a[i]
+                          << ", expected=" << e[i] << '\n';
+                throw std::runtime_error(name + " data mismatch");
+            }
+        }
+    }
+    std::cout << name << " ok, components=" << actual.size()
+              << ", words_per_component=" << words << '\n';
+}
+
+}  // namespace
+
+int main() {
+    setenv("HIPPO_CUDA_SEAL_NTT", "1", 1);
+    setenv("HIPPO_CUDA_KEYSWITCH", "1", 1);
+    setenv("HIPPO_CUDA_KEYSWITCH_BATCH", "1", 1);
+
+    auto context = make_context();
+    seal::KeyGenerator keygen(context);
+    seal::SecretKey secret_key = keygen.secret_key();
+    (void)secret_key;
+    seal::PublicKey public_key;
+    keygen.create_public_key(public_key);
+    seal::RelinKeys relin_keys;
+    keygen.create_relin_keys(relin_keys);
+
+    const auto* galois_tool = context.key_context_data()->galois_tool();
+    const std::uint32_t rotate_one_elt = galois_tool->get_elt_from_step(1);
+    seal::GaloisKeys galois_keys;
+    keygen.create_galois_keys(std::vector<std::uint32_t>{rotate_one_elt}, galois_keys);
+
+    const double scale = std::pow(2.0, 40);
+    auto lhs = encrypt_test_vector(context, public_key, scale, 0.0);
+    auto rhs = encrypt_test_vector(context, public_key, scale, 0.7);
+
+    seal::Evaluator evaluator(context);
+    seal::Ciphertext expected_product;
+    evaluator.multiply(lhs, rhs, expected_product);
+    evaluator.relinearize_inplace(expected_product, relin_keys);
+
+    auto gpu_lhs = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(context, {lhs});
+    auto gpu_rhs = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(context, {rhs});
+    auto gpu_product = ckks_matrix::multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
+        context, gpu_lhs, gpu_rhs, relin_keys);
+    auto actual_products =
+        ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, gpu_product);
+    require_ciphertext_equal(
+        "gpu_multiply_relinearize", actual_products.front(), expected_product);
+
+    seal::Ciphertext expected_rotation;
+    evaluator.rotate_vector(lhs, 1, galois_keys, expected_rotation);
+    auto gpu_rotation = ckks_matrix::rotate_gpu_rlwe_ciphertexts(
+        context, gpu_lhs, 1, galois_keys);
+    auto actual_rotations =
+        ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, gpu_rotation);
+    require_ciphertext_equal(
+        "gpu_rotate_vector_step_1", actual_rotations.front(), expected_rotation);
+
+    std::cout << "GPU RLWE evaluator compatibility checks passed.\n";
+    return 0;
+}
