@@ -194,8 +194,17 @@ std::uint64_t gpu_rlwe_ciphertext_uncompressed_bytes(
     const GpuPackedRlweCiphertexts& packed,
     std::size_t index);
 
+std::uint64_t gpu_rlwe_ciphertext_uncompressed_bytes(
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index);
+
 GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs);
+
+GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
+    const GpuCkksBackend& backend,
     const GpuPackedRlweCiphertexts& lhs,
     const GpuPackedRlweCiphertexts& rhs);
 
@@ -219,15 +228,30 @@ void multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
     GpuPackedRlweCiphertexts& ciphertexts,
     std::size_t shift);
 
+void multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+    const GpuCkksBackend& backend,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t shift);
+
 void add_plain_to_gpu_rlwe_ciphertexts_inplace(
     const seal::SEALContext& context,
     GpuPackedRlweCiphertexts& ciphertexts,
     const seal::Plaintext& plain);
 
+void add_plain_to_gpu_rlwe_ciphertexts_inplace(
+    const GpuCkksBackend& backend,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    const GpuCkksPlaintext& plain);
+
 void sub_plain_from_gpu_rlwe_ciphertexts_inplace(
     const seal::SEALContext& context,
     GpuPackedRlweCiphertexts& ciphertexts,
     const seal::Plaintext& plain);
+
+void sub_plain_from_gpu_rlwe_ciphertexts_inplace(
+    const GpuCkksBackend& backend,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    const GpuCkksPlaintext& plain);
 
 GpuPackedRlweCiphertexts mod_switch_gpu_rlwe_ciphertexts_to(
     const seal::SEALContext& context,

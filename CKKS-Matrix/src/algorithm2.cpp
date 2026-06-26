@@ -2256,6 +2256,17 @@ std::uint64_t gpu_rlwe_ciphertext_uncompressed_bytes(
         packed.ciphertexts[index]->word_count() * sizeof(std::uint64_t));
 }
 
+std::uint64_t gpu_rlwe_ciphertext_uncompressed_bytes(
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index) {
+    if (index >= packed.ciphertexts.size())
+        throw std::out_of_range("GPU RLWE ciphertext index out of range");
+    if (!packed.ciphertexts[index])
+        throw std::invalid_argument("GPU RLWE ciphertext output is empty");
+    return static_cast<std::uint64_t>(
+        packed.ciphertexts[index]->word_count() * sizeof(std::uint64_t));
+}
+
 GpuPackedRlweCiphertexts clone_gpu_rlwe_ciphertexts(
     const GpuPackedRlweCiphertexts& ciphertexts) {
     GpuPackedRlweCiphertexts output;
@@ -2329,6 +2340,21 @@ void multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
     }
 }
 
+void multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+    const GpuCkksBackend& backend,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t shift) {
+    const auto level = backend.level_info(ciphertexts.parms_id);
+    (void)level;
+    const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
+    for (auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext)
+            throw std::invalid_argument("GPU RLWE negacyclic shift saw an empty ciphertext");
+        gpu::gpu_negacyclic_shift_rlwe_ciphertext_inplace(
+            gpu_context, *ciphertext, shift);
+    }
+}
+
 void add_plain_to_gpu_rlwe_ciphertexts_inplace(
     const seal::SEALContext& context,
     GpuPackedRlweCiphertexts& ciphertexts,
@@ -2349,6 +2375,30 @@ void add_plain_to_gpu_rlwe_ciphertexts_inplace(
         plain.data(), plain.data() + static_cast<std::ptrdiff_t>(expected_words));
     const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
     auto device_plain = gpu::gpu_upload_rns_poly(gpu_context, plain_words);
+    for (auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext)
+            throw std::invalid_argument("GPU RLWE add-plain saw an empty ciphertext");
+        gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
+            gpu_context, *ciphertext, device_plain);
+    }
+}
+
+void add_plain_to_gpu_rlwe_ciphertexts_inplace(
+    const GpuCkksBackend& backend,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    const GpuCkksPlaintext& plain) {
+    if (plain.parms_id != ciphertexts.parms_id)
+        throw std::invalid_argument("GPU RLWE add-plain parms_id mismatch");
+    if (!plain.is_ntt_form)
+        throw std::invalid_argument("GPU RLWE add-plain expects NTT plaintext");
+    const auto level = backend.level_info(ciphertexts.parms_id);
+    const std::size_t expected_words =
+        level.poly_modulus_degree * level.coeff_moduli.size();
+    if (plain.coeffs.size() != expected_words)
+        throw std::invalid_argument("GPU RLWE add-plain shape mismatch");
+
+    const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
+    auto device_plain = gpu::gpu_upload_rns_poly(gpu_context, plain.coeffs);
     for (auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext)
             throw std::invalid_argument("GPU RLWE add-plain saw an empty ciphertext");
@@ -2385,6 +2435,41 @@ void sub_plain_from_gpu_rlwe_ciphertexts_inplace(
         }
     }
     const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    auto device_plain = gpu::gpu_upload_rns_poly(gpu_context, neg_plain);
+    for (auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext)
+            throw std::invalid_argument("GPU RLWE sub-plain saw an empty ciphertext");
+        gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
+            gpu_context, *ciphertext, device_plain);
+    }
+}
+
+void sub_plain_from_gpu_rlwe_ciphertexts_inplace(
+    const GpuCkksBackend& backend,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    const GpuCkksPlaintext& plain) {
+    if (plain.parms_id != ciphertexts.parms_id)
+        throw std::invalid_argument("GPU RLWE sub-plain parms_id mismatch");
+    if (!plain.is_ntt_form)
+        throw std::invalid_argument("GPU RLWE sub-plain expects NTT plaintext");
+    const auto level = backend.level_info(ciphertexts.parms_id);
+    const std::size_t degree = level.poly_modulus_degree;
+    const std::size_t tower_count = level.coeff_moduli.size();
+    const std::size_t expected_words = degree * tower_count;
+    if (plain.coeffs.size() != expected_words)
+        throw std::invalid_argument("GPU RLWE sub-plain shape mismatch");
+
+    std::vector<std::uint64_t> neg_plain(expected_words, 0);
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        const std::uint64_t modulus = level.coeff_moduli[tower];
+        const std::size_t base = tower * degree;
+        for (std::size_t i = 0; i < degree; ++i) {
+            const std::uint64_t value = plain.coeffs[base + i];
+            neg_plain[base + i] = value == 0 ? 0 : modulus - value;
+        }
+    }
+
+    const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
     auto device_plain = gpu::gpu_upload_rns_poly(gpu_context, neg_plain);
     for (auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext)
@@ -2441,6 +2526,32 @@ GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
         throw std::invalid_argument("invalid GPU RLWE add parms_id");
 
     const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    GpuPackedRlweCiphertexts output;
+    output.parms_id = lhs.parms_id;
+    output.scale = lhs.scale;
+    output.ciphertexts.reserve(lhs.ciphertexts.size());
+    for (std::size_t i = 0; i < lhs.ciphertexts.size(); ++i) {
+        if (!lhs.ciphertexts[i] || !rhs.ciphertexts[i])
+            throw std::invalid_argument("GPU RLWE add saw an empty ciphertext");
+        auto sum = gpu::gpu_clone_rlwe_ciphertext(*lhs.ciphertexts[i]);
+        gpu::gpu_add_rlwe_ciphertext_inplace(
+            gpu_context, sum, *rhs.ciphertexts[i]);
+        output.ciphertexts.push_back(
+            std::make_shared<gpu::GpuDeviceRlweCiphertext>(std::move(sum)));
+    }
+    return output;
+}
+
+GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
+    const GpuCkksBackend& backend,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs) {
+    if (lhs.parms_id != rhs.parms_id)
+        throw std::invalid_argument("GPU RLWE add parms_id mismatch");
+    if (lhs.ciphertexts.size() != rhs.ciphertexts.size())
+        throw std::invalid_argument("GPU RLWE add ciphertext count mismatch");
+    const auto& gpu_context = backend.gpu_context(lhs.parms_id);
+
     GpuPackedRlweCiphertexts output;
     output.parms_id = lhs.parms_id;
     output.scale = lhs.scale;

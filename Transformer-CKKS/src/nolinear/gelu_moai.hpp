@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace ckks_matrix {
+class GpuCkksBackend;
+}
+
 namespace transformer_ckks::nolinear {
 
 struct MoaiGeluConfig {
@@ -67,7 +71,8 @@ MoaiGeluResult run_moai_gelu(
     const seal::SecretKey& secret_key,
     const seal::GaloisKeys& galois_keys,
     const seal::RelinKeys& relin_keys,
-    const linear::MpcMatrixShares& input_transposed_shares);
+    const linear::MpcMatrixShares& input_transposed_shares,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 linear::HostMatrix open_moai_gelu_shares(
     const linear::MpcMatrixShares& shares);

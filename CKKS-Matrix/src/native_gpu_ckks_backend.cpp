@@ -200,10 +200,26 @@ std::uint64_t rounded_magnitude_mod(double magnitude, std::uint64_t modulus) {
             std::numeric_limits<std::uint64_t>::max())) {
         return static_cast<std::uint64_t>(magnitude) % modulus;
     }
-    const long double reduced = std::fmod(
-        static_cast<long double>(magnitude),
-        static_cast<long double>(modulus));
-    return static_cast<std::uint64_t>(reduced);
+
+    constexpr long double kTwoPower64 = 18446744073709551616.0L;
+    const std::uint64_t two_power_64_mod =
+        (std::numeric_limits<std::uint64_t>::max() % modulus + 1) % modulus;
+    std::uint64_t residue = 0;
+    std::uint64_t limb_weight = 1 % modulus;
+    long double remaining = static_cast<long double>(magnitude);
+    while (remaining >= 1.0L) {
+        const std::uint64_t limb = static_cast<std::uint64_t>(
+            std::fmod(remaining, kTwoPower64));
+        const std::uint64_t limb_mod = limb % modulus;
+        residue = gpu::add_mod_u64(
+            residue,
+            gpu::multiply_mod_u64(limb_mod, limb_weight, modulus),
+            modulus);
+        remaining = std::floor(remaining / kTwoPower64);
+        limb_weight = gpu::multiply_mod_u64(
+            limb_weight, two_power_64_mod, modulus);
+    }
+    return residue;
 }
 
 }  // namespace

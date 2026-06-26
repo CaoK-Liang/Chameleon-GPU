@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace ckks_matrix {
+class GpuCkksBackend;
+}
+
 namespace transformer_ckks::nolinear {
 
 struct EustonSoftmaxConfig {
@@ -79,7 +83,8 @@ EustonSoftmaxResult run_euston_softmax(
     const seal::SecretKey& secret_key,
     const seal::GaloisKeys& galois_keys,
     const seal::RelinKeys& relin_keys,
-    const std::vector<linear::HostMatrix>& shifted_scores);
+    const std::vector<linear::HostMatrix>& shifted_scores,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 EustonSoftmaxResult run_euston_softmax_mpc(
     const EustonSoftmaxConfig& config,
@@ -88,7 +93,8 @@ EustonSoftmaxResult run_euston_softmax_mpc(
     const seal::SecretKey& secret_key,
     const seal::GaloisKeys& galois_keys,
     const seal::RelinKeys& relin_keys,
-    const linear::MpcScoreShares& shifted_score_shares);
+    const linear::MpcScoreShares& shifted_score_shares,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 std::vector<linear::HostMatrix> reference_euston_softmax(
     const std::vector<linear::HostMatrix>& shifted_scores,

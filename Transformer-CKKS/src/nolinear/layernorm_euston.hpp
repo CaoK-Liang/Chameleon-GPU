@@ -8,6 +8,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace ckks_matrix {
+class GpuCkksBackend;
+}
+
 namespace transformer_ckks::nolinear {
 
 struct EustonLayerNormConfig {
@@ -86,7 +90,8 @@ EustonLayerNormResult run_euston_layernorm(
     const seal::SecretKey& secret_key,
     const seal::GaloisKeys& galois_keys,
     const seal::RelinKeys& relin_keys,
-    const linear::MpcMatrixShares& input_transposed_shares);
+    const linear::MpcMatrixShares& input_transposed_shares,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 linear::HostMatrix open_layernorm_shares(
     const linear::MpcMatrixShares& shares);

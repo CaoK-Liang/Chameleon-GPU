@@ -25,6 +25,14 @@ seal::SEALContext make_context() {
     return seal::SEALContext(parms, true, seal::sec_level_type::none);
 }
 
+seal::SEALContext make_softmax_like_context() {
+    seal::EncryptionParameters parms(seal::scheme_type::ckks);
+    parms.set_poly_modulus_degree(16384);
+    parms.set_coeff_modulus(seal::CoeffModulus::Create(
+        16384, {58, 40, 41, 41, 41, 41, 41, 42, 39, 39, 39, 58}));
+    return seal::SEALContext(parms, true, seal::sec_level_type::none);
+}
+
 seal::Ciphertext encrypt_test_vector(
     const seal::SEALContext& context,
     const seal::PublicKey& public_key,
@@ -215,6 +223,42 @@ void require_decoded_slots_close(
         throw std::runtime_error(name + " decoded error too large");
     }
     std::cout << name << " ok, max_error=" << max_error << '\n';
+}
+
+ckks_matrix::NativeGpuCkksBackend make_native_backend_from_context(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key) {
+    std::vector<ckks_matrix::NativeGpuCkksLevelSpec> levels;
+    ckks_matrix::GpuBackendParmsId first_parms_id{};
+    for (auto context_data = context.first_context_data(); context_data;
+         context_data = context_data->next_context_data()) {
+        ckks_matrix::GpuBackendParmsId parms_id =
+            ckks_matrix::to_gpu_backend_parms_id(context_data->parms_id());
+        if (levels.empty()) {
+            first_parms_id = parms_id;
+        }
+        ckks_matrix::NativeGpuCkksLevelSpec level;
+        level.parms_id = parms_id;
+        level.poly_modulus_degree =
+            context_data->parms().poly_modulus_degree();
+        level.chain_index = context_data->chain_index();
+        for (const auto& modulus : context_data->parms().coeff_modulus()) {
+            level.coeff_moduli.push_back(modulus.value());
+        }
+        levels.push_back(std::move(level));
+    }
+    ckks_matrix::NativeGpuCkksBackend backend(levels, first_parms_id);
+    for (const auto& level : levels) {
+        const std::size_t words =
+            level.poly_modulus_degree * level.coeff_moduli.size();
+        std::vector<std::uint64_t> secret_key_ntt(words, 0);
+        std::copy(secret_key.data().data(),
+                  secret_key.data().data() +
+                      static_cast<std::ptrdiff_t>(words),
+                  secret_key_ntt.begin());
+        backend.set_secret_key_ntt(level.parms_id, std::move(secret_key_ntt));
+    }
+    return backend;
 }
 
 }  // namespace
@@ -435,6 +479,80 @@ int main() {
     require_ciphertext_equal(
         "gpu_multiply_plain_rescale", actual_plain_products.front(),
         expected_plain_product);
+
+    {
+        auto softmax_context = make_softmax_like_context();
+        seal::KeyGenerator softmax_keygen(softmax_context);
+        const seal::SecretKey softmax_secret_key =
+            softmax_keygen.secret_key();
+        seal::PublicKey softmax_public_key;
+        softmax_keygen.create_public_key(softmax_public_key);
+        ckks_matrix::SealGpuCkksBackend softmax_seal_backend(
+            softmax_context, &softmax_secret_key, nullptr);
+        auto softmax_native_backend = make_native_backend_from_context(
+            softmax_context, softmax_secret_key);
+        const double softmax_scale = std::pow(2.0, 38);
+        seal::CKKSEncoder softmax_encoder(softmax_context);
+        std::vector<double> decrypt_probe_values(
+            softmax_encoder.slot_count(), 0.0);
+        for (std::size_t i = 0; i < decrypt_probe_values.size(); ++i) {
+            decrypt_probe_values[i] =
+                std::sin(static_cast<double>(i) * 0.005 + 0.4) * 0.25;
+        }
+        seal::Plaintext decrypt_probe_plain;
+        softmax_encoder.encode(
+            decrypt_probe_values, softmax_scale, decrypt_probe_plain);
+        seal::Encryptor softmax_encryptor(
+            softmax_context, softmax_public_key);
+        seal::Evaluator softmax_evaluator(softmax_context);
+        seal::Ciphertext decrypt_probe_ct;
+        softmax_encryptor.encrypt(decrypt_probe_plain, decrypt_probe_ct);
+        for (auto context_data = softmax_context.first_context_data();
+             context_data; context_data = context_data->next_context_data()) {
+            const auto parms_id =
+                ckks_matrix::to_gpu_backend_parms_id(context_data->parms_id());
+            const std::size_t slots =
+                context_data->parms().poly_modulus_degree() / 2;
+            std::vector<std::complex<double>> softmax_slots(
+                slots, {0.0, 0.0});
+            for (std::size_t i = 0; i < slots; ++i) {
+                const double x = static_cast<double>(i);
+                softmax_slots[i] = {
+                    std::sin(x * 0.007 + 0.1) * 0.75,
+                    std::cos(x * 0.011 - 0.3) * 0.5};
+            }
+            const auto seal_plain = softmax_seal_backend.encode_slots(
+                parms_id, softmax_slots, softmax_scale);
+            const auto native_plain = softmax_native_backend.encode_slots(
+                parms_id, softmax_slots, softmax_scale);
+            if (native_plain.parms_id != seal_plain.parms_id ||
+                native_plain.scale != seal_plain.scale ||
+                native_plain.is_ntt_form != seal_plain.is_ntt_form) {
+                throw std::runtime_error(
+                    "softmax-like native slot encoder metadata mismatch");
+            }
+            require_decoded_slots_close(
+                "native_gpu_backend_encode_slots_softmax_like",
+                softmax_context, parms_id, native_plain, softmax_slots, 1e-6);
+            seal::Ciphertext switched_probe = decrypt_probe_ct;
+            softmax_evaluator.mod_switch_to_inplace(
+                switched_probe, context_data->parms_id());
+            auto gpu_probe =
+                ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(
+                    softmax_context, {switched_probe});
+            const auto seal_decrypted =
+                ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+                    softmax_seal_backend, parms_id,
+                    *gpu_probe.ciphertexts.front());
+            const auto native_decrypted =
+                ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+                    softmax_native_backend, parms_id,
+                    *gpu_probe.ciphertexts.front());
+            require_vector_equal(
+                "native_gpu_backend_decrypt_ntt_softmax_like",
+                native_decrypted, seal_decrypted);
+        }
+    }
 
     std::cout << "GPU RLWE evaluator compatibility checks passed.\n";
     return 0;

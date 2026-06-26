@@ -1427,14 +1427,14 @@ std::vector<std::complex<double>> decode_gpu_ntt_plain(
 
 linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
     const seal::SEALContext& context,
-    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuCkksBackend& gpu_backend,
     const EustonLayerNormConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     EustonLayerNormStage& stage) {
     two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
     const auto start = Clock::now();
     seal::CKKSEncoder encoder(context);
-    const std::size_t slots = encoder.slot_count();
+    const std::size_t slots = config.poly_modulus_degree / 2;
     const std::size_t ct_count =
         (runtime && runtime->is_alice())
             ? slot_ciphertext_count(config)
@@ -1476,36 +1476,37 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
         } else {
             packed = ckks_matrix::select_gpu_rlwe_ciphertext(
                 ciphertexts, ct_index);
-            seal::Plaintext mask_plain;
-            encoder.encode(real_masks[ct_index], packed.parms_id, packed.scale,
-                           mask_plain);
+            std::vector<std::complex<double>> real_mask_slots(slots);
+            for (std::size_t i = 0; i < slots; ++i) {
+                real_mask_slots[i] = {real_masks[ct_index][i], 0.0};
+            }
+            const auto mask_plain = gpu_backend.encode_slots(
+                packed.parms_id, real_mask_slots, packed.scale);
             ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
-                context, packed, mask_plain);
+                gpu_backend, packed, mask_plain);
 
             if (has_imag) {
                 auto masked_imag = ckks_matrix::select_gpu_rlwe_ciphertext(
                     ciphertexts, imag_index);
-                seal::Plaintext imag_mask_plain;
-                encoder.encode(imag_masks[imag_index], masked_imag.parms_id,
-                               masked_imag.scale, imag_mask_plain);
+                std::vector<std::complex<double>> imag_mask_slots(slots);
+                for (std::size_t i = 0; i < slots; ++i) {
+                    imag_mask_slots[i] = {imag_masks[imag_index][i], 0.0};
+                }
+                const auto imag_mask_plain = gpu_backend.encode_slots(
+                    masked_imag.parms_id, imag_mask_slots,
+                    masked_imag.scale);
                 ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
-                    context, masked_imag, imag_mask_plain);
+                    gpu_backend, masked_imag, imag_mask_plain);
                 ckks_matrix::multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
-                    context, masked_imag, config.poly_modulus_degree / 2);
+                    gpu_backend, masked_imag, config.poly_modulus_degree / 2);
                 packed = ckks_matrix::add_gpu_rlwe_ciphertexts(
-                    context, packed, masked_imag);
+                    gpu_backend, packed, masked_imag);
             }
 
             if (runtime) {
-                const auto data = context.get_context_data(packed.parms_id);
-                if (!data) {
-                    throw std::invalid_argument(
-                        "invalid parms_id in GPU slot RLWE bridge");
-                }
-                const std::size_t degree =
-                    data->parms().poly_modulus_degree();
-                const std::size_t tower_count =
-                    data->parms().coeff_modulus().size();
+                const auto level = gpu_backend.level_info(packed.parms_id);
+                const std::size_t degree = level.poly_modulus_degree;
+                const std::size_t tower_count = level.coeff_moduli.size();
                 raw_packed.parms_id = packed.parms_id;
                 raw_packed.scale = packed.scale;
                 raw_packed.degree = degree;
@@ -1514,14 +1515,14 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
                     degree * tower_count, 0);
                 raw_packed.components =
                     ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
-                        context, packed, 0, zero_mask);
+                        gpu_backend, packed.parms_id, packed, 0, zero_mask);
                 two_party::detail::send_raw_rlwe_ciphertext(*runtime, raw_packed);
                 pair_comm_bytes[pair] =
                     two_party::detail::raw_rlwe_wire_bytes(raw_packed);
             } else {
                 pair_comm_bytes[pair] =
                     ckks_matrix::gpu_rlwe_ciphertext_uncompressed_bytes(
-                        context, packed, 0);
+                        packed, 0);
             }
         }
 
@@ -1529,14 +1530,16 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
             std::vector<std::uint64_t> plain_ntt =
                 runtime
                     ? ckks_matrix::decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
-                          context, secret_key, raw_packed.parms_id,
+                          gpu_backend, raw_packed.parms_id,
                           raw_packed.components, raw_packed.scale)
                     : ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
-                          context, secret_key, packed, 0);
+                          gpu_backend, packed.parms_id,
+                          *packed.ciphertexts.front());
             const auto decoded =
                 decode_gpu_ntt_plain(
                     encoder,
-                    runtime ? raw_packed.parms_id : packed.parms_id,
+                    ckks_matrix::to_seal_parms_id(
+                        runtime ? raw_packed.parms_id : packed.parms_id),
                     runtime ? raw_packed.scale : packed.scale, plain_ntt);
             for (std::size_t i = 0; i < slots; ++i) {
                 p0_slots[ct_index][i] = decoded[i].real();
@@ -1564,6 +1567,17 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
     shares.p1 = unpack_layernorm_slots(p1_slots, config);
     stage.online_ms = elapsed_ms(start);
     return shares;
+}
+
+linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    EustonLayerNormStage& stage) {
+    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
+    return slot_rlwe_to_mpc_shares_gpu(
+        context, gpu_backend, config, ciphertexts, stage);
 }
 #endif
 
@@ -1663,7 +1677,8 @@ EustonLayerNormResult run_euston_layernorm(
     const seal::SecretKey& secret_key,
     const seal::GaloisKeys& galois_keys,
     const seal::RelinKeys& relin_keys,
-    const linear::MpcMatrixShares& input_transposed_shares) {
+    const linear::MpcMatrixShares& input_transposed_shares,
+    const ckks_matrix::GpuCkksBackend* gpu_backend) {
     validate_config(config);
     validate_mpc_shares(input_transposed_shares, config);
     const auto total_start = Clock::now();
@@ -1741,9 +1756,13 @@ EustonLayerNormResult run_euston_layernorm(
                 "normalized_ct", context, secret_key, centered_gpu);
         }
 
-        result.normalized_mpc =
-            slot_rlwe_to_mpc_shares_gpu(context, secret_key, config,
-                                        centered_gpu, result.slot_rlwe_to_mpc);
+        result.normalized_mpc = gpu_backend
+            ? slot_rlwe_to_mpc_shares_gpu(
+                  context, *gpu_backend, config, centered_gpu,
+                  result.slot_rlwe_to_mpc)
+            : slot_rlwe_to_mpc_shares_gpu(
+                  context, secret_key, config, centered_gpu,
+                  result.slot_rlwe_to_mpc);
         apply_public_affine_inplace(result.normalized_mpc, config);
         result.normalized = open_layernorm_shares(result.normalized_mpc);
         result.total_ms = elapsed_ms(total_start);

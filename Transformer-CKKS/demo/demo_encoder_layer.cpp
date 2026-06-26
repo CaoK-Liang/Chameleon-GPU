@@ -72,37 +72,46 @@ double bytes_to_mb(std::uint64_t bytes) {
 ckks_matrix::NativeGpuCkksBackend make_native_gpu_backend_from_seal(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key) {
-    auto context_data = context.first_context_data();
-    if (!context_data) {
+    std::vector<ckks_matrix::NativeGpuCkksLevelSpec> levels;
+    ckks_matrix::GpuBackendParmsId first_parms_id{};
+    for (auto context_data = context.first_context_data(); context_data;
+         context_data = context_data->next_context_data()) {
+        ckks_matrix::GpuBackendParmsId parms_id{};
+        std::copy(context_data->parms_id().begin(),
+                  context_data->parms_id().end(), parms_id.begin());
+        if (levels.empty()) {
+            first_parms_id = parms_id;
+        }
+
+        ckks_matrix::NativeGpuCkksLevelSpec level;
+        level.parms_id = parms_id;
+        level.poly_modulus_degree =
+            context_data->parms().poly_modulus_degree();
+        level.chain_index = context_data->chain_index();
+        for (const auto& modulus : context_data->parms().coeff_modulus()) {
+            level.coeff_moduli.push_back(modulus.value());
+        }
+        levels.push_back(std::move(level));
+    }
+    if (levels.empty()) {
         throw std::invalid_argument("SEAL context has no first context data");
     }
 
-    ckks_matrix::GpuBackendParmsId parms_id{};
-    std::copy(context_data->parms_id().begin(),
-              context_data->parms_id().end(), parms_id.begin());
-
-    ckks_matrix::NativeGpuCkksLevelSpec level;
-    level.parms_id = parms_id;
-    level.poly_modulus_degree =
-        context_data->parms().poly_modulus_degree();
-    level.chain_index = context_data->chain_index();
-    for (const auto& modulus : context_data->parms().coeff_modulus()) {
-        level.coeff_moduli.push_back(modulus.value());
+    ckks_matrix::NativeGpuCkksBackend backend(levels, first_parms_id);
+    for (const auto& level : levels) {
+        const std::size_t word_count =
+            level.poly_modulus_degree * level.coeff_moduli.size();
+        if (secret_key.data().coeff_count() < word_count) {
+            throw std::invalid_argument(
+                "native GPU backend secret key is too small");
+        }
+        std::vector<std::uint64_t> secret_key_ntt(word_count, 0);
+        std::copy(secret_key.data().data(),
+                  secret_key.data().data() +
+                      static_cast<std::ptrdiff_t>(word_count),
+                  secret_key_ntt.begin());
+        backend.set_secret_key_ntt(level.parms_id, std::move(secret_key_ntt));
     }
-
-    ckks_matrix::NativeGpuCkksBackend backend({level}, parms_id);
-    const std::size_t word_count =
-        level.poly_modulus_degree * level.coeff_moduli.size();
-    if (secret_key.data().coeff_count() < word_count) {
-        throw std::invalid_argument(
-            "native GPU backend secret key is too small");
-    }
-    std::vector<std::uint64_t> secret_key_ntt(word_count, 0);
-    std::copy(secret_key.data().data(),
-              secret_key.data().data() +
-                  static_cast<std::ptrdiff_t>(word_count),
-              secret_key_ntt.begin());
-    backend.set_secret_key_ntt(parms_id, std::move(secret_key_ntt));
     return backend;
 }
 #endif
