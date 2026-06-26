@@ -144,6 +144,10 @@ set(CKKS_MATRIX_SOURCES
     "${CKKS_MATRIX_SRC_DIR}/timing.cpp"
     ${CKKS_MATRIX_CUDA_CPP_SOURCES}
     ${CKKS_MATRIX_CUDA_SOURCES})
+set(CKKS_MATRIX_NOLINEAR_SOURCES ${CKKS_MATRIX_LIGHT_SOURCES})
+if(HIPPO_ENABLE_CUDA)
+    set(CKKS_MATRIX_NOLINEAR_SOURCES ${CKKS_MATRIX_SOURCES})
+endif()
 
 option(TRANSFORMER_CKKS_USE_EZPC_SCI "Enable EzPC/SCI two-party support" ON)
 set(TRANSFORMER_CKKS_SOFTMAX_COMPILE_ARCH "" CACHE STRING
@@ -316,7 +320,7 @@ configure_transformer_demo(transformer_ckks_linear_fc2)
 
 add_library(transformer_ckks_nolinear_softmax_euston STATIC
     src/nolinear/softmax_euston.cpp
-    ${CKKS_MATRIX_LIGHT_SOURCES})
+    ${CKKS_MATRIX_NOLINEAR_SOURCES})
 configure_transformer_demo(transformer_ckks_nolinear_softmax_euston)
 if(TRANSFORMER_CKKS_SOFTMAX_COMPILE_ARCH)
     target_compile_options(transformer_ckks_nolinear_softmax_euston PRIVATE
@@ -325,12 +329,12 @@ endif()
 
 add_library(transformer_ckks_nolinear_layernorm_euston STATIC
     src/nolinear/layernorm_euston.cpp
-    ${CKKS_MATRIX_LIGHT_SOURCES})
+    ${CKKS_MATRIX_NOLINEAR_SOURCES})
 configure_transformer_demo(transformer_ckks_nolinear_layernorm_euston)
 
 add_library(transformer_ckks_nolinear_gelu_moai STATIC
     src/nolinear/gelu_moai.cpp
-    ${CKKS_MATRIX_LIGHT_SOURCES})
+    ${CKKS_MATRIX_NOLINEAR_SOURCES})
 configure_transformer_demo(transformer_ckks_nolinear_gelu_moai)
 
 add_executable(bert_qkv_attention

@@ -1,5 +1,6 @@
 #include "nolinear/softmax_euston.hpp"
 
+#include "nolinear/gpu_evaluator_bridge.hpp"
 #include "runtime/two_party_runtime.hpp"
 #include "seal_compat.hpp"
 
@@ -555,29 +556,41 @@ void multiply_const_rescale_natural(const seal::Ciphertext& src,
     evaluator.rescale_to_next_inplace(dst);
 }
 
-void square_rescale_inplace(seal::Ciphertext& ct,
+void square_rescale_inplace(const seal::SEALContext& context,
+                            seal::Ciphertext& ct,
                             seal::Evaluator& evaluator,
                             const seal::RelinKeys& relin_keys,
                             double target_scale) {
+    if (try_gpu_square_rescale_inplace(
+            context, ct, relin_keys, target_scale, true))
+        return;
     evaluator.square_inplace(ct);
     evaluator.relinearize_inplace(ct, relin_keys);
     evaluator.rescale_to_next_inplace(ct);
     ct.scale() = target_scale;
 }
 
-void square_rescale_natural_inplace(seal::Ciphertext& ct,
+void square_rescale_natural_inplace(const seal::SEALContext& context,
+                                    seal::Ciphertext& ct,
                                     seal::Evaluator& evaluator,
                                     const seal::RelinKeys& relin_keys) {
+    if (try_gpu_square_rescale_inplace(
+            context, ct, relin_keys, 1.0, false))
+        return;
     evaluator.square_inplace(ct);
     evaluator.relinearize_inplace(ct, relin_keys);
     evaluator.rescale_to_next_inplace(ct);
 }
 
-void multiply_rescale_inplace(seal::Ciphertext& lhs,
+void multiply_rescale_inplace(const seal::SEALContext& context,
+                              seal::Ciphertext& lhs,
                               seal::Ciphertext& rhs,
                               seal::Evaluator& evaluator,
                               const seal::RelinKeys& relin_keys,
                               double target_scale) {
+    if (try_gpu_multiply_rescale_inplace(
+            context, evaluator, lhs, rhs, relin_keys, target_scale, true))
+        return;
     evaluator.mod_switch_to_inplace(lhs, rhs.parms_id());
     lhs.scale() = target_scale;
     rhs.scale() = target_scale;
@@ -587,10 +600,14 @@ void multiply_rescale_inplace(seal::Ciphertext& lhs,
     lhs.scale() = target_scale;
 }
 
-void multiply_rescale_natural_inplace(seal::Ciphertext& lhs,
+void multiply_rescale_natural_inplace(const seal::SEALContext& context,
+                                      seal::Ciphertext& lhs,
                                       seal::Ciphertext& rhs,
                                       seal::Evaluator& evaluator,
                                       const seal::RelinKeys& relin_keys) {
+    if (try_gpu_multiply_rescale_inplace(
+            context, evaluator, lhs, rhs, relin_keys, 1.0, false))
+        return;
     evaluator.mod_switch_to_inplace(lhs, rhs.parms_id());
     evaluator.multiply_inplace(lhs, rhs);
     evaluator.relinearize_inplace(lhs, relin_keys);
@@ -624,15 +641,15 @@ seal::Ciphertext cipher_exp_5_euston(const seal::SEALContext& context,
     xs[1] = x_eval;
     xs[2] = x_eval;
     if (config.use_euston_scale_metadata_tricks) {
-        square_rescale_natural_inplace(xs[2], evaluator, relin_keys);
+        square_rescale_natural_inplace(context, xs[2], evaluator, relin_keys);
     } else {
-        square_rescale_inplace(xs[2], evaluator, relin_keys, target_scale);
+        square_rescale_inplace(context, xs[2], evaluator, relin_keys, target_scale);
     }
     xs[4] = xs[2];
     if (config.use_euston_scale_metadata_tricks) {
-        square_rescale_natural_inplace(xs[4], evaluator, relin_keys);
+        square_rescale_natural_inplace(context, xs[4], evaluator, relin_keys);
     } else {
-        square_rescale_inplace(xs[4], evaluator, relin_keys, target_scale);
+        square_rescale_inplace(context, xs[4], evaluator, relin_keys, target_scale);
     }
 
     for (int i : {1, 3, 5, 7}) {
@@ -652,10 +669,10 @@ seal::Ciphertext cipher_exp_5_euston(const seal::SEALContext& context,
         seal::Ciphertext x2 = xs[2];
         if (config.use_euston_scale_metadata_tricks) {
             multiply_rescale_natural_inplace(
-                xs[static_cast<std::size_t>(i)], x2,
+                context, xs[static_cast<std::size_t>(i)], x2,
                 evaluator, relin_keys);
         } else {
-            multiply_rescale_inplace(xs[static_cast<std::size_t>(i)], x2,
+            multiply_rescale_inplace(context, xs[static_cast<std::size_t>(i)], x2,
                                      evaluator, relin_keys, target_scale);
         }
     }
@@ -672,10 +689,10 @@ seal::Ciphertext cipher_exp_5_euston(const seal::SEALContext& context,
         seal::Ciphertext x4 = xs[4];
         if (config.use_euston_scale_metadata_tricks) {
             multiply_rescale_natural_inplace(
-                xs[static_cast<std::size_t>(i)], x4,
+                context, xs[static_cast<std::size_t>(i)], x4,
                 evaluator, relin_keys);
         } else {
-            multiply_rescale_inplace(xs[static_cast<std::size_t>(i)], x4,
+            multiply_rescale_inplace(context, xs[static_cast<std::size_t>(i)], x4,
                                      evaluator, relin_keys, target_scale);
         }
     }
@@ -709,9 +726,9 @@ seal::Ciphertext cipher_exp_5_euston(const seal::SEALContext& context,
     evaluator.add_plain_inplace(res, a0);
 
     if (config.use_euston_scale_metadata_tricks) {
-        square_rescale_natural_inplace(res, evaluator, relin_keys);
+        square_rescale_natural_inplace(context, res, evaluator, relin_keys);
     } else {
-        square_rescale_inplace(res, evaluator, relin_keys, target_scale);
+        square_rescale_inplace(context, res, evaluator, relin_keys, target_scale);
     }
     return res;
 }
@@ -738,9 +755,7 @@ seal::Ciphertext inverse_euston(const seal::SEALContext& context,
     seal::Ciphertext res = tmp;
 
     for (int i = 0; i < config.inverse_iters; ++i) {
-        evaluator.square_inplace(y);
-        evaluator.relinearize_inplace(y, relin_keys);
-        evaluator.rescale_to_next_inplace(y);
+        square_rescale_natural_inplace(context, y, evaluator, relin_keys);
         if (!config.use_euston_scale_metadata_tricks) {
             y.scale() = target_scale;
         }
@@ -750,9 +765,8 @@ seal::Ciphertext inverse_euston(const seal::SEALContext& context,
         if (!config.use_euston_scale_metadata_tricks) {
             res.scale() = tmp.scale();
         }
-        evaluator.multiply_inplace(res, tmp);
-        evaluator.relinearize_inplace(res, relin_keys);
-        evaluator.rescale_to_next_inplace(res);
+        multiply_rescale_natural_inplace(
+            context, res, tmp, evaluator, relin_keys);
         if (!config.use_euston_scale_metadata_tricks) {
             res.scale() = target_scale;
         }
@@ -806,6 +820,10 @@ std::vector<seal::Ciphertext> row_sum_by_rotations(
     const auto start = Clock::now();
     const std::vector<int> steps = rotation_steps(config);
     std::vector<seal::Ciphertext> sums = exp_ciphertexts;
+    if (try_gpu_rotate_add_sums_inplace(context, sums, steps, galois_keys)) {
+        stage.online_ms = elapsed_ms(start);
+        return sums;
+    }
     if (config.he_threads == 1) {
         auto evaluator_handle = ckks_matrix::make_evaluator(context);
         seal::Evaluator& evaluator = evaluator_handle.get();
@@ -896,9 +914,8 @@ void normalize_with_inverse_inplace(const seal::SEALContext& context,
                 exp_ct.scale() = scale;
                 inv_ct.scale() = scale;
             }
-            evaluator.multiply_inplace(exp_ct, inv_ct);
-            evaluator.relinearize_inplace(exp_ct, relin_keys);
-            evaluator.rescale_to_next_inplace(exp_ct);
+            multiply_rescale_natural_inplace(
+                context, exp_ct, inv_ct, evaluator, relin_keys);
             if (!config.use_euston_scale_metadata_tricks) {
                 exp_ct.scale() = scale;
             }
@@ -925,9 +942,8 @@ void normalize_with_inverse_inplace(const seal::SEALContext& context,
                 exp_ct.scale() = scale;
                 inv_ct.scale() = scale;
             }
-            evaluator.multiply_inplace(exp_ct, inv_ct);
-            evaluator.relinearize_inplace(exp_ct, relin_keys);
-            evaluator.rescale_to_next_inplace(exp_ct);
+            multiply_rescale_natural_inplace(
+                context, exp_ct, inv_ct, evaluator, relin_keys);
             if (!config.use_euston_scale_metadata_tricks) {
                 exp_ct.scale() = scale;
             }

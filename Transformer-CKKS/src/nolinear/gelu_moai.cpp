@@ -1,5 +1,6 @@
 #include "nolinear/gelu_moai.hpp"
 
+#include "nolinear/gpu_evaluator_bridge.hpp"
 #include "runtime/two_party_runtime.hpp"
 #include "seal_compat.hpp"
 
@@ -345,6 +346,45 @@ void multiply_plain_rescale_inplace(const seal::SEALContext& context,
     ct.scale() = target_scale;
 }
 
+void square_rescale_to(const seal::SEALContext& context,
+                       seal::Evaluator& evaluator,
+                       const seal::RelinKeys& relin_keys,
+                       const seal::Ciphertext& src,
+                       double target_scale,
+                       seal::Ciphertext& dst) {
+    dst = src;
+    if (try_gpu_square_rescale_inplace(
+            context, dst, relin_keys, target_scale, true))
+        return;
+    evaluator.square(src, dst);
+    evaluator.relinearize_inplace(dst, relin_keys);
+    evaluator.rescale_to_next_inplace(dst);
+    dst.scale() = target_scale;
+}
+
+void multiply_rescale_to(const seal::SEALContext& context,
+                         seal::Evaluator& evaluator,
+                         const seal::RelinKeys& relin_keys,
+                         seal::Ciphertext& lhs,
+                         seal::Ciphertext& rhs,
+                         double target_scale,
+                         seal::Ciphertext& dst) {
+    evaluator.mod_switch_to_inplace(lhs, rhs.parms_id());
+    seal::Ciphertext product_lhs = lhs;
+    if (try_gpu_multiply_rescale_inplace(
+            context, evaluator, product_lhs, rhs, relin_keys,
+            target_scale, true)) {
+        dst = std::move(product_lhs);
+        return;
+    }
+    lhs.scale() = target_scale;
+    rhs.scale() = target_scale;
+    evaluator.multiply(lhs, rhs, dst);
+    evaluator.relinearize_inplace(dst, relin_keys);
+    evaluator.rescale_to_next_inplace(dst);
+    dst.scale() = target_scale;
+}
+
 const std::array<double, 25>& moai_gelu_coeff_high_to_low() {
     static const std::array<double, 25> coeffs = {
         3.18006986e-24, 5.70792114e-22, 3.97205561e-20,
@@ -387,101 +427,70 @@ seal::Ciphertext eval_moai_gelu_v2_ciphertext(
                                    config.input_scale_factor,
                                    x_n[1].scale(), target_scale);
 
-    evaluator.square(x_n[1], x_n[2]);
-    evaluator.relinearize_inplace(x_n[2], relin_keys);
-    evaluator.rescale_to_next_inplace(x_n[2]);
-    x_n[2].scale() = target_scale;
+    square_rescale_to(
+        context, evaluator, relin_keys, x_n[1], target_scale, x_n[2]);
 
-    evaluator.square(x_n[2], x_n[4]);
-    evaluator.relinearize_inplace(x_n[4], relin_keys);
-    evaluator.rescale_to_next_inplace(x_n[4]);
-    x_n[4].scale() = target_scale;
+    square_rescale_to(
+        context, evaluator, relin_keys, x_n[2], target_scale, x_n[4]);
 
-    evaluator.square(x_n[4], x_n[8]);
-    evaluator.relinearize_inplace(x_n[8], relin_keys);
-    evaluator.rescale_to_next_inplace(x_n[8]);
-    x_n[8].scale() = target_scale;
+    square_rescale_to(
+        context, evaluator, relin_keys, x_n[4], target_scale, x_n[8]);
 
-    evaluator.square(x_n[8], x_n[16]);
-    evaluator.relinearize_inplace(x_n[16], relin_keys);
-    evaluator.rescale_to_next_inplace(x_n[16]);
-    x_n[16].scale() = target_scale;
+    square_rescale_to(
+        context, evaluator, relin_keys, x_n[8], target_scale, x_n[16]);
 
     for (int i = 2; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[1], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[1], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 1)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 1)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 1)]);
-        x_n[static_cast<std::size_t>(i + 1)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[1],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 1)]);
     }
 
     for (int i = 4; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[2], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[2], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 2)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 2)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 2)]);
-        x_n[static_cast<std::size_t>(i + 2)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[2],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 2)]);
     }
 
     for (int i = 4; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[3], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[3], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 3)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 3)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 3)]);
-        x_n[static_cast<std::size_t>(i + 3)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[3],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 3)]);
     }
 
     for (int i = 8; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[4], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[4], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 4)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 4)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 4)]);
-        x_n[static_cast<std::size_t>(i + 4)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[4],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 4)]);
     }
 
     for (int i = 8; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[5], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[5], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 5)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 5)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 5)]);
-        x_n[static_cast<std::size_t>(i + 5)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[5],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 5)]);
     }
 
     for (int i = 8; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[6], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[6], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 6)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 6)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 6)]);
-        x_n[static_cast<std::size_t>(i + 6)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[6],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 6)]);
     }
 
     for (int i = 8; i < 17; i *= 2) {
-        evaluator.mod_switch_to_inplace(x_n[7], x_n[static_cast<std::size_t>(i)].parms_id());
-        evaluator.multiply(x_n[7], x_n[static_cast<std::size_t>(i)],
-                           x_n[static_cast<std::size_t>(i + 7)]);
-        evaluator.relinearize_inplace(x_n[static_cast<std::size_t>(i + 7)],
-                                      relin_keys);
-        evaluator.rescale_to_next_inplace(x_n[static_cast<std::size_t>(i + 7)]);
-        x_n[static_cast<std::size_t>(i + 7)].scale() = target_scale;
+        multiply_rescale_to(
+            context, evaluator, relin_keys, x_n[7],
+            x_n[static_cast<std::size_t>(i)], target_scale,
+            x_n[static_cast<std::size_t>(i + 7)]);
     }
 
-    evaluator.mod_switch_to_inplace(x_n[8], x_n[16].parms_id());
-    evaluator.multiply(x_n[8], x_n[16], x_n[24]);
-    evaluator.relinearize_inplace(x_n[24], relin_keys);
-    evaluator.rescale_to_next_inplace(x_n[24]);
-    x_n[24].scale() = target_scale;
+    multiply_rescale_to(
+        context, evaluator, relin_keys, x_n[8], x_n[16], target_scale,
+        x_n[24]);
 
     seal::Ciphertext result;
     for (int i = 1; i < 25; ++i) {

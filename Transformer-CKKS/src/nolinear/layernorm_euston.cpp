@@ -1,5 +1,6 @@
 #include "nolinear/layernorm_euston.hpp"
 
+#include "nolinear/gpu_evaluator_bridge.hpp"
 #include "runtime/two_party_runtime.hpp"
 #include "seal_compat.hpp"
 
@@ -530,19 +531,27 @@ void multiply_const_scale_one_inplace(const seal::SEALContext& context,
     evaluator.multiply_plain_inplace(ct, plain);
 }
 
-void square_rescale_inplace(seal::Ciphertext& ct,
+void square_rescale_inplace(const seal::SEALContext& context,
+                            seal::Ciphertext& ct,
                             seal::Evaluator& evaluator,
                             const seal::RelinKeys& relin_keys,
                             double target_scale) {
+    if (try_gpu_square_rescale_inplace(
+            context, ct, relin_keys, target_scale, true))
+        return;
     evaluator.square_inplace(ct);
     evaluator.relinearize_inplace(ct, relin_keys);
     evaluator.rescale_to_next_inplace(ct);
     ct.scale() = target_scale;
 }
 
-void square_rescale_natural_inplace(seal::Ciphertext& ct,
+void square_rescale_natural_inplace(const seal::SEALContext& context,
+                                    seal::Ciphertext& ct,
                                     seal::Evaluator& evaluator,
                                     const seal::RelinKeys& relin_keys) {
+    if (try_gpu_square_rescale_inplace(
+            context, ct, relin_keys, 1.0, false))
+        return;
     evaluator.square_inplace(ct);
     evaluator.relinearize_inplace(ct, relin_keys);
     evaluator.rescale_to_next_inplace(ct);
@@ -555,6 +564,8 @@ std::vector<seal::Ciphertext> sum_by_hidden_rotations(
     const std::vector<seal::Ciphertext>& input) {
     const std::vector<int> steps = hidden_rotation_steps(config);
     std::vector<seal::Ciphertext> sums = input;
+    if (try_gpu_rotate_add_sums_inplace(context, sums, steps, galois_keys))
+        return sums;
 #if defined(_OPENMP)
 #pragma omp parallel num_threads(config.he_threads)
 #endif
@@ -657,18 +668,21 @@ std::vector<seal::Ciphertext> square_sum_columns(
     const auto start = Clock::now();
     const double target_scale = ckks_scale(config);
     std::vector<seal::Ciphertext> squares = centered;
+    if (!try_gpu_square_rescale_many_inplace(
+            context, squares, relin_keys, target_scale, true)) {
 #if defined(_OPENMP)
 #pragma omp parallel num_threads(config.he_threads)
 #endif
-    {
-        auto evaluator_handle = ckks_matrix::make_evaluator(context);
-        seal::Evaluator& evaluator = evaluator_handle.get();
+        {
+            auto evaluator_handle = ckks_matrix::make_evaluator(context);
+            seal::Evaluator& evaluator = evaluator_handle.get();
 #if defined(_OPENMP)
 #pragma omp for schedule(dynamic)
 #endif
-        for (std::int64_t i = 0; i < static_cast<std::int64_t>(squares.size()); ++i) {
-            square_rescale_inplace(squares[static_cast<std::size_t>(i)],
-                                   evaluator, relin_keys, target_scale);
+            for (std::int64_t i = 0; i < static_cast<std::int64_t>(squares.size()); ++i) {
+                square_rescale_inplace(context, squares[static_cast<std::size_t>(i)],
+                                       evaluator, relin_keys, target_scale);
+            }
         }
     }
     std::vector<seal::Ciphertext> sums =
@@ -689,7 +703,7 @@ seal::Ciphertext sqrt_one_plus_approx(const seal::SEALContext& context,
     seal::Ciphertext x2 = x;
 
     if (config.use_euston_scale_metadata_tricks) {
-        square_rescale_natural_inplace(x2, evaluator, relin_keys);
+        square_rescale_natural_inplace(context, x2, evaluator, relin_keys);
         evaluator.negate_inplace(x2);
         const double common_scale = 8.0 * x2.scale();
         x2.scale() = common_scale;
@@ -710,7 +724,7 @@ seal::Ciphertext sqrt_one_plus_approx(const seal::SEALContext& context,
         return half_x;
     }
 
-    square_rescale_inplace(x2, evaluator, relin_keys, target_scale);
+    square_rescale_inplace(context, x2, evaluator, relin_keys, target_scale);
     seal::Ciphertext x2_scaled;
     multiply_const_rescale(context, encoder, x2, -1.0 / 8.0,
                            target_scale, target_scale, x2_scaled);
@@ -811,15 +825,16 @@ seal::Ciphertext inverse_euston(const seal::SEALContext& context,
     evaluator.add_plain(y, one, tmp);
     seal::Ciphertext res = tmp;
     for (int i = 0; i < config.inverse_iters; ++i) {
-        evaluator.square_inplace(y);
-        evaluator.relinearize_inplace(y, relin_keys);
-        evaluator.rescale_to_next_inplace(y);
+        square_rescale_natural_inplace(context, y, evaluator, relin_keys);
         encoder.encode(1.0, y.parms_id(), y.scale(), one);
         evaluator.add_plain(y, one, tmp);
         evaluator.mod_switch_to_inplace(res, tmp.parms_id());
-        evaluator.multiply_inplace(res, tmp);
-        evaluator.relinearize_inplace(res, relin_keys);
-        evaluator.rescale_to_next_inplace(res);
+        if (!try_gpu_multiply_rescale_inplace(
+                context, evaluator, res, tmp, relin_keys, 1.0, false)) {
+            evaluator.multiply_inplace(res, tmp);
+            evaluator.relinearize_inplace(res, relin_keys);
+            evaluator.rescale_to_next_inplace(res);
+        }
     }
     res.scale() *= config.inverse_bound;
     return res;
@@ -885,10 +900,14 @@ void normalize_inplace(const seal::SEALContext& context,
                 centered[index] = std::move(scaled);
             }
             seal::Ciphertext inv = inverses[index];
-            evaluator.mod_switch_to_inplace(centered[index], inv.parms_id());
-            evaluator.multiply_inplace(centered[index], inv);
-            evaluator.relinearize_inplace(centered[index], relin_keys);
-            evaluator.rescale_to_next_inplace(centered[index]);
+            if (!try_gpu_multiply_rescale_inplace(
+                    context, evaluator, centered[index], inv, relin_keys,
+                    1.0, false)) {
+                evaluator.mod_switch_to_inplace(centered[index], inv.parms_id());
+                evaluator.multiply_inplace(centered[index], inv);
+                evaluator.relinearize_inplace(centered[index], relin_keys);
+                evaluator.rescale_to_next_inplace(centered[index]);
+            }
         }
     }
     stage.online_ms = elapsed_ms(start);
