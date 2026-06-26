@@ -138,6 +138,29 @@ __global__ void rlwe_negate_kernel(
     data[index] = value == 0 ? 0 : modulus - value;
 }
 
+__global__ void negacyclic_shift_kernel(
+    std::uint64_t* output,
+    const std::uint64_t* input,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t shift,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::size_t tower = index / degree;
+    const std::size_t coeff = index - tower * degree;
+    std::size_t shifted = coeff + shift;
+    const bool negate = shifted >= degree;
+    if (negate)
+        shifted -= degree;
+    const std::uint64_t modulus = moduli[tower];
+    const std::uint64_t value = input[index];
+    output[tower * degree + shifted] =
+        (negate && value != 0) ? modulus - value : value;
+}
+
 __global__ void rlwe_decrypt_size2_ntt_kernel(
     std::uint64_t* out,
     const std::uint64_t* c0,
@@ -2790,6 +2813,59 @@ void gpu_negate_rlwe_ciphertext_inplace(
     check_cuda(cudaGetLastError(), "device RLWE negate");
 }
 
+void gpu_negacyclic_shift_rlwe_ciphertext_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext,
+    std::size_t shift) {
+    if (ciphertext.empty() || ciphertext.component_count() == 0)
+        throw std::invalid_argument("device RLWE ciphertext is empty");
+    if (ciphertext.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE negacyclic shift shape mismatch");
+    shift %= context.poly_modulus_degree;
+    if (shift == 0)
+        return;
+
+    const bool was_ntt = ciphertext.is_ntt_form;
+    const std::size_t component_words = context.rns_word_count();
+    if (was_ntt) {
+        for (std::size_t component = 0; component < ciphertext.component_count();
+             ++component) {
+            gpu_inverse_seal_ntt_inplace(
+                context, ciphertext.component_data(component), component_words);
+        }
+        ciphertext.is_ntt_form = false;
+    }
+
+    const auto& tables = cached_gpu_tables(context);
+    DeviceBuffer<std::uint64_t> tmp(component_words);
+    constexpr int block_size = 256;
+    const int grid =
+        static_cast<int>((component_words + block_size - 1) / block_size);
+    for (std::size_t component = 0; component < ciphertext.component_count();
+         ++component) {
+        check_cuda(cudaMemcpy(
+                       tmp.get(), ciphertext.component_data(component),
+                       checked_mul(component_words, sizeof(std::uint64_t),
+                                   "device RLWE negacyclic shift copy"),
+                       cudaMemcpyDeviceToDevice),
+                   "device RLWE negacyclic shift copy");
+        negacyclic_shift_kernel<<<grid, block_size>>>(
+            ciphertext.component_data(component), tmp.get(), tables.moduli.get(),
+            context.poly_modulus_degree, shift, component_words);
+        check_cuda(cudaGetLastError(), "device RLWE negacyclic shift");
+    }
+
+    if (was_ntt) {
+        for (std::size_t component = 0; component < ciphertext.component_count();
+             ++component) {
+            gpu_forward_seal_ntt_inplace(
+                context, ciphertext.component_data(component), component_words);
+        }
+        ciphertext.is_ntt_form = true;
+    }
+}
+
 void gpu_add_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& lhs,
@@ -3001,6 +3077,36 @@ GpuDeviceRnsPolynomial gpu_decrypt_rlwe_ciphertext_to_coeff_poly(
         plain.data(), tables.moduli.get(), tables.inverse_roots.get(),
         tables.inverse_degree.get(), context.poly_modulus_degree,
         context.coeff_moduli.size(), 1, true);
+    return plain;
+}
+
+GpuDeviceRnsPolynomial gpu_decrypt_rlwe_ciphertext_to_ntt_poly(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceRnsPolynomial& secret_key_ntt) {
+    if (ciphertext_ntt.empty() || ciphertext_ntt.component_count() < 2)
+        throw std::invalid_argument("device RLWE ciphertext must have two components");
+    if (!ciphertext_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE decrypt expects NTT ciphertext");
+    if (secret_key_ntt.empty())
+        throw std::invalid_argument("device secret key polynomial is empty");
+    if (ciphertext_ntt.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext_ntt.tower_count() != context.coeff_moduli.size() ||
+        secret_key_ntt.poly_modulus_degree() != context.poly_modulus_degree ||
+        secret_key_ntt.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE decrypt shape mismatch");
+
+    GpuDeviceRnsPolynomial plain(
+        context.poly_modulus_degree, context.coeff_moduli.size());
+    const auto& tables = cached_gpu_tables(context);
+    const std::size_t total = context.rns_word_count();
+    constexpr int block_size = 256;
+    const int grid = static_cast<int>((total + block_size - 1) / block_size);
+    rlwe_decrypt_size2_ntt_kernel<<<grid, block_size>>>(
+        plain.data(), ciphertext_ntt.component_data(0),
+        ciphertext_ntt.component_data(1), secret_key_ntt.data(),
+        tables.moduli.get(), context.poly_modulus_degree, total);
+    check_cuda(cudaGetLastError(), "GPU RLWE decrypt NTT dot product");
     return plain;
 }
 

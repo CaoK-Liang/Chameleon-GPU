@@ -148,6 +148,17 @@ std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale);
 
+std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index);
+
+std::uint64_t gpu_rlwe_ciphertext_uncompressed_bytes(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index);
+
 GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& lhs,
@@ -156,6 +167,10 @@ GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
 GpuPackedRlweCiphertexts clone_gpu_rlwe_ciphertexts(
     const GpuPackedRlweCiphertexts& ciphertexts);
 
+GpuPackedRlweCiphertexts select_gpu_rlwe_ciphertext(
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t index);
+
 void set_gpu_rlwe_ciphertexts_scale(
     GpuPackedRlweCiphertexts& ciphertexts,
     double scale);
@@ -163,6 +178,11 @@ void set_gpu_rlwe_ciphertexts_scale(
 void negate_gpu_rlwe_ciphertexts_inplace(
     const seal::SEALContext& context,
     GpuPackedRlweCiphertexts& ciphertexts);
+
+void multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+    const seal::SEALContext& context,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t shift);
 
 void add_plain_to_gpu_rlwe_ciphertexts_inplace(
     const seal::SEALContext& context,

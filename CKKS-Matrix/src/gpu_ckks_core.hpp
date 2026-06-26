@@ -114,6 +114,11 @@ void gpu_negate_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& ciphertext);
 
+void gpu_negacyclic_shift_rlwe_ciphertext_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext,
+    std::size_t shift);
+
 void gpu_add_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& lhs,
@@ -143,6 +148,11 @@ void gpu_add_rns_poly_to_rlwe_c0_inplace(
     const GpuDeviceRnsPolynomial& poly);
 
 GpuDeviceRnsPolynomial gpu_decrypt_rlwe_ciphertext_to_coeff_poly(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceRnsPolynomial& secret_key_ntt);
+
+GpuDeviceRnsPolynomial gpu_decrypt_rlwe_ciphertext_to_ntt_poly(
     const GpuCkksContext& context,
     const GpuDeviceRlweCiphertext& ciphertext_ntt,
     const GpuDeviceRnsPolynomial& secret_key_ntt);
