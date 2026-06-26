@@ -890,6 +890,121 @@ gpu::GpuCkksContext make_gpu_context_for_parms(
         data.parms().poly_modulus_degree(), moduli);
 }
 
+struct GpuRkMatrix {
+    std::size_t dim = 0;
+    std::size_t subring_degree = 0;
+    seal::parms_id_type parms_id{};
+    std::vector<gpu::GpuDeviceUint64Buffer> towers;
+};
+
+void validate_gpu_rk_shape(const GpuRkMatrix &matrix) {
+    if (matrix.dim == 0 || matrix.subring_degree == 0 || matrix.towers.empty()) {
+        throw std::invalid_argument("device RK matrix is empty");
+    }
+    const std::size_t expected = matrix.dim * matrix.dim * matrix.subring_degree;
+    for (const auto &tower : matrix.towers) {
+        if (tower.word_count() != expected) {
+            throw std::invalid_argument("device RK matrix tower shape mismatch");
+        }
+    }
+}
+
+void validate_gpu_rk_pair(const GpuRkMatrix &lhs, const GpuRkMatrix &rhs) {
+    validate_gpu_rk_shape(lhs);
+    validate_gpu_rk_shape(rhs);
+    if (lhs.dim != rhs.dim ||
+        lhs.subring_degree != rhs.subring_degree ||
+        lhs.parms_id != rhs.parms_id ||
+        lhs.towers.size() != rhs.towers.size()) {
+        throw std::invalid_argument("device RK matrix shape mismatch");
+    }
+}
+
+GpuRkMatrix upload_rk_matrix_to_gpu(const RkMatrix &matrix) {
+    if (matrix.dim == 0 || matrix.subring_degree == 0 || matrix.towers.empty()) {
+        throw std::invalid_argument("RK matrix is empty");
+    }
+    GpuRkMatrix result;
+    result.dim = matrix.dim;
+    result.subring_degree = matrix.subring_degree;
+    result.parms_id = matrix.parms_id;
+    result.towers.reserve(matrix.towers.size());
+    for (const auto &tower : matrix.towers) {
+        result.towers.push_back(gpu::gpu_upload_u64_buffer(tower));
+    }
+    return result;
+}
+
+GpuRkMatrix transpose_gpu_rk_matrix(const GpuRkMatrix &input) {
+    validate_gpu_rk_shape(input);
+    GpuRkMatrix result;
+    result.dim = input.dim;
+    result.subring_degree = input.subring_degree;
+    result.parms_id = input.parms_id;
+    result.towers.reserve(input.towers.size());
+    for (const auto &tower : input.towers) {
+        result.towers.push_back(
+            gpu::gpu_transpose_rk_matrix_tower(
+                tower, input.dim, input.subring_degree));
+    }
+    return result;
+}
+
+GpuRkMatrix add_gpu_rk_matrix(
+    const seal::SEALContext &context,
+    const GpuRkMatrix &lhs,
+    const GpuRkMatrix &rhs) {
+    validate_gpu_rk_pair(lhs, rhs);
+    const auto &data = context_data_for(context, lhs.parms_id);
+    const auto &moduli = data.parms().coeff_modulus();
+    if (lhs.towers.size() != moduli.size()) {
+        throw std::invalid_argument("device RK matrix tower count mismatch");
+    }
+    GpuRkMatrix result;
+    result.dim = lhs.dim;
+    result.subring_degree = lhs.subring_degree;
+    result.parms_id = lhs.parms_id;
+    result.towers.reserve(lhs.towers.size());
+    for (std::size_t tower = 0; tower < lhs.towers.size(); ++tower) {
+        result.towers.push_back(
+            gpu::gpu_add_u64_buffers_mod(
+                lhs.towers[tower], rhs.towers[tower],
+                moduli[tower].value()));
+    }
+    return result;
+}
+
+gpu::GpuDeviceRlweCiphertext gpu_rk_matrices_column_to_rlwe_ntt(
+    const gpu::GpuCkksContext &gpu_context,
+    const GpuRkMatrix &c0,
+    const GpuRkMatrix &c1,
+    std::size_t col,
+    double scale) {
+    validate_gpu_rk_pair(c0, c1);
+    if (col >= c0.dim) {
+        throw std::out_of_range("device RK matrix column out of range");
+    }
+    const std::size_t ring_degree = c0.dim * c0.subring_degree;
+    if (ring_degree != gpu_context.poly_modulus_degree ||
+        c0.towers.size() != gpu_context.coeff_moduli.size()) {
+        throw std::invalid_argument("device RK matrix and GPU CKKS context shape mismatch");
+    }
+    gpu::GpuDeviceRlweCiphertext result(
+        2, ring_degree, gpu_context.coeff_moduli.size());
+    result.is_ntt_form = false;
+    result.scale = scale;
+    for (std::size_t tower = 0; tower < c0.towers.size(); ++tower) {
+        gpu::gpu_copy_rk_matrix_column_to_rlwe_component(
+            c0.towers[tower], result, 0, tower, c0.dim,
+            c0.subring_degree, col);
+        gpu::gpu_copy_rk_matrix_column_to_rlwe_component(
+            c1.towers[tower], result, 1, tower, c1.dim,
+            c1.subring_degree, col);
+    }
+    gpu::gpu_forward_seal_ntt_inplace(gpu_context, result);
+    return result;
+}
+
 std::vector<std::uint64_t> rk_matrix_column_to_ntt_poly(
     const seal::SEALContext &context,
     const RkMatrix &matrix,
@@ -925,8 +1040,14 @@ GpuPackedRlweCiphertexts combine_and_rescale_gpu(
     const RkMatrix &e0,
     const RkMatrix &e1,
     double scale) {
-    RkMatrix b = add_rk_matrix(context, d0, e0);
-    RkMatrix a = add_rk_matrix(context, add_rk_matrix(context, d1, d2), e1);
+    GpuRkMatrix d0_gpu = upload_rk_matrix_to_gpu(d0);
+    GpuRkMatrix d1_gpu = upload_rk_matrix_to_gpu(d1);
+    GpuRkMatrix d2_gpu = upload_rk_matrix_to_gpu(d2);
+    GpuRkMatrix e0_gpu = upload_rk_matrix_to_gpu(e0);
+    GpuRkMatrix e1_gpu = upload_rk_matrix_to_gpu(e1);
+    GpuRkMatrix b = add_gpu_rk_matrix(context, d0_gpu, e0_gpu);
+    GpuRkMatrix d1_plus_d2 = add_gpu_rk_matrix(context, d1_gpu, d2_gpu);
+    GpuRkMatrix a = add_gpu_rk_matrix(context, d1_plus_d2, e1_gpu);
     if (b.dim != a.dim || b.subring_degree != a.subring_degree ||
         b.parms_id != a.parms_id) {
         throw std::invalid_argument("GPU CCMM final component shape mismatch");
@@ -938,12 +1059,8 @@ GpuPackedRlweCiphertexts combine_and_rescale_gpu(
     packed.scale = scale;
     packed.ciphertexts.reserve(b.dim);
     for (std::size_t col = 0; col < b.dim; ++col) {
-        std::vector<std::vector<std::uint64_t>> components;
-        components.reserve(2);
-        components.push_back(rk_matrix_column_to_ntt_poly(context, b, col));
-        components.push_back(rk_matrix_column_to_ntt_poly(context, a, col));
-        auto device_ciphertext = gpu::gpu_upload_rlwe_ciphertext(
-            gpu_context, components, true, scale);
+        auto device_ciphertext = gpu_rk_matrices_column_to_rlwe_ntt(
+            gpu_context, b, a, col, scale);
         packed.ciphertexts.push_back(
             std::make_shared<gpu::GpuDeviceRlweCiphertext>(
                 std::move(device_ciphertext)));

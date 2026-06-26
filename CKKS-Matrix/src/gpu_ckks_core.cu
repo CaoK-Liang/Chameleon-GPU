@@ -219,6 +219,61 @@ __global__ void rns_mul_kernel(
     lhs[index] = mul_mod_device(lhs[index], rhs[index], modulus);
 }
 
+__global__ void u64_buffer_add_mod_kernel(
+    std::uint64_t* output,
+    const std::uint64_t* lhs,
+    const std::uint64_t* rhs,
+    std::uint64_t modulus,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    output[index] = add_mod_device(lhs[index], rhs[index], modulus);
+}
+
+__global__ void rk_matrix_transpose_tower_kernel(
+    const std::uint64_t* input,
+    std::uint64_t* output,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::size_t coeff = index % subring_degree;
+    const std::size_t matrix_index = index / subring_degree;
+    const std::size_t col = matrix_index % dim;
+    const std::size_t row = matrix_index / dim;
+    const std::size_t output_index =
+        (col * dim + row) * subring_degree + coeff;
+    output[output_index] = input[index];
+}
+
+__global__ void rk_matrix_column_to_rlwe_component_kernel(
+    const std::uint64_t* input,
+    std::uint64_t* output,
+    std::size_t component,
+    std::size_t tower,
+    std::size_t tower_count,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t column,
+    std::size_t total) {
+    const std::size_t coeff_index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (coeff_index >= total)
+        return;
+    const std::size_t row = coeff_index % dim;
+    const std::size_t coeff = coeff_index / dim;
+    const std::size_t input_index =
+        (row * dim + column) * subring_degree + coeff;
+    const std::size_t output_index =
+        (component * tower_count + tower) * total + coeff_index;
+    output[output_index] = input[input_index];
+}
+
 __global__ void multiply_by_table_kernel(
     std::uint64_t* poly,
     const std::uint64_t* table,
@@ -1257,6 +1312,15 @@ void validate_device_poly_shape(
         poly.tower_count() != context.coeff_moduli.size() ||
         poly.data() == nullptr)
         throw std::invalid_argument("unexpected GPU device RNS polynomial shape");
+}
+
+void validate_device_rlwe_shape(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext) {
+    if (ciphertext.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext.tower_count() != context.coeff_moduli.size() ||
+        ciphertext.data() == nullptr)
+        throw std::invalid_argument("unexpected GPU device RLWE ciphertext shape");
 }
 
 void run_rescale_ntt_to_next_device_into(
@@ -2473,6 +2537,93 @@ GpuDeviceUint64Buffer gpu_upload_u64_buffer(
     return device;
 }
 
+std::vector<std::uint64_t> gpu_download_u64_buffer(
+    const GpuDeviceUint64Buffer& buffer) {
+    std::vector<std::uint64_t> host(buffer.word_count());
+    if (!host.empty()) {
+        check_cuda(cudaMemcpy(
+                       host.data(), buffer.data(),
+                       checked_mul(host.size(), sizeof(std::uint64_t),
+                                   "download uint64 buffer"),
+                       cudaMemcpyDeviceToHost),
+                   "download uint64 buffer");
+    }
+    return host;
+}
+
+GpuDeviceUint64Buffer gpu_add_u64_buffers_mod(
+    const GpuDeviceUint64Buffer& lhs,
+    const GpuDeviceUint64Buffer& rhs,
+    std::uint64_t modulus) {
+    if (lhs.word_count() != rhs.word_count())
+        throw std::invalid_argument("device uint64 add shape mismatch");
+    GpuDeviceUint64Buffer output(lhs.word_count());
+    if (lhs.word_count() == 0)
+        return output;
+    constexpr int block_size = 256;
+    const int grid_size =
+        static_cast<int>((lhs.word_count() + block_size - 1) / block_size);
+    u64_buffer_add_mod_kernel<<<grid_size, block_size>>>(
+        output.data(), lhs.data(), rhs.data(), modulus, lhs.word_count());
+    check_cuda(cudaGetLastError(), "device uint64 add modulo");
+    return output;
+}
+
+GpuDeviceUint64Buffer gpu_transpose_rk_matrix_tower(
+    const GpuDeviceUint64Buffer& input,
+    std::size_t dim,
+    std::size_t subring_degree) {
+    if (dim == 0 || subring_degree == 0)
+        throw std::invalid_argument("invalid RK matrix dimensions");
+    const std::size_t expected =
+        checked_mul(checked_mul(dim, dim, "RK matrix dimension"),
+                    subring_degree, "RK matrix tower words");
+    if (input.word_count() != expected)
+        throw std::invalid_argument("device RK transpose shape mismatch");
+    GpuDeviceUint64Buffer output(expected);
+    if (expected == 0)
+        return output;
+    constexpr int block_size = 256;
+    const int grid_size =
+        static_cast<int>((expected + block_size - 1) / block_size);
+    rk_matrix_transpose_tower_kernel<<<grid_size, block_size>>>(
+        input.data(), output.data(), dim, subring_degree, expected);
+    check_cuda(cudaGetLastError(), "device RK matrix transpose");
+    return output;
+}
+
+void gpu_copy_rk_matrix_column_to_rlwe_component(
+    const GpuDeviceUint64Buffer& input,
+    GpuDeviceRlweCiphertext& output,
+    std::size_t component,
+    std::size_t tower,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t column) {
+    if (dim == 0 || subring_degree == 0)
+        throw std::invalid_argument("invalid RK matrix dimensions");
+    if (column >= dim)
+        throw std::out_of_range("RK matrix column out of range");
+    if (component >= output.component_count() || tower >= output.tower_count())
+        throw std::out_of_range("RLWE component or tower out of range");
+    const std::size_t degree =
+        checked_mul(dim, subring_degree, "RK column polynomial degree");
+    if (degree != output.poly_modulus_degree())
+        throw std::invalid_argument("RK column and RLWE degree mismatch");
+    const std::size_t expected =
+        checked_mul(checked_mul(dim, dim, "RK matrix dimension"),
+                    subring_degree, "RK matrix tower words");
+    if (input.word_count() != expected)
+        throw std::invalid_argument("device RK column shape mismatch");
+    constexpr int block_size = 256;
+    const int grid_size =
+        static_cast<int>((degree + block_size - 1) / block_size);
+    rk_matrix_column_to_rlwe_component_kernel<<<grid_size, block_size>>>(
+        input.data(), output.data(), component, tower, output.tower_count(),
+        dim, subring_degree, column, degree);
+    check_cuda(cudaGetLastError(), "device RK column to RLWE component");
+}
+
 GpuDeviceMlweMatrixCiphertext gpu_upload_mlwe_ciphertext(
     const GpuCkksContext& context,
     std::size_t rows,
@@ -3455,6 +3606,34 @@ void gpu_inverse_seal_ntt_inplace(
         poly.data(), tables.moduli.get(), tables.inverse_roots.get(),
         tables.inverse_degree.get(), context.poly_modulus_degree,
         context.coeff_moduli.size(), true);
+}
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext) {
+    validate_device_rlwe_shape(context, ciphertext);
+    if (ciphertext.is_ntt_form)
+        return;
+    const auto& tables = cached_gpu_tables(context);
+    run_seal_ntt_repeated_tables_device(
+        ciphertext.data(), tables.moduli.get(), tables.forward_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), ciphertext.component_count(), false);
+    ciphertext.is_ntt_form = true;
+}
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext) {
+    validate_device_rlwe_shape(context, ciphertext);
+    if (!ciphertext.is_ntt_form)
+        return;
+    const auto& tables = cached_gpu_tables(context);
+    run_seal_ntt_repeated_tables_device(
+        ciphertext.data(), tables.moduli.get(), tables.inverse_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), ciphertext.component_count(), true);
+    ciphertext.is_ntt_form = false;
 }
 
 GpuDeviceRnsPolynomial gpu_rescale_ntt_poly_to_next_device(

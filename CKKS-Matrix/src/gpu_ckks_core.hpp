@@ -62,6 +62,28 @@ std::vector<std::uint64_t> gpu_download_rns_poly(
 GpuDeviceUint64Buffer gpu_upload_u64_buffer(
     const std::vector<std::uint64_t>& data);
 
+std::vector<std::uint64_t> gpu_download_u64_buffer(
+    const GpuDeviceUint64Buffer& buffer);
+
+GpuDeviceUint64Buffer gpu_add_u64_buffers_mod(
+    const GpuDeviceUint64Buffer& lhs,
+    const GpuDeviceUint64Buffer& rhs,
+    std::uint64_t modulus);
+
+GpuDeviceUint64Buffer gpu_transpose_rk_matrix_tower(
+    const GpuDeviceUint64Buffer& input,
+    std::size_t dim,
+    std::size_t subring_degree);
+
+void gpu_copy_rk_matrix_column_to_rlwe_component(
+    const GpuDeviceUint64Buffer& input,
+    GpuDeviceRlweCiphertext& output,
+    std::size_t component,
+    std::size_t tower,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t column);
+
 GpuDeviceMlweMatrixCiphertext gpu_upload_mlwe_ciphertext(
     const GpuCkksContext& context,
     std::size_t rows,
@@ -233,6 +255,14 @@ void gpu_forward_seal_ntt_inplace(
 void gpu_inverse_seal_ntt_inplace(
     const GpuCkksContext& context,
     GpuDeviceRnsPolynomial& poly);
+
+void gpu_forward_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext);
+
+void gpu_inverse_seal_ntt_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext);
 
 GpuDeviceRnsPolynomial gpu_rescale_ntt_poly_to_next_device(
     const GpuCkksContext& context,
