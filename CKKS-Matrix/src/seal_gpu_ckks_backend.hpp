@@ -17,7 +17,8 @@ class SealGpuCkksBackend final : public GpuCkksBackend {
 public:
     SealGpuCkksBackend(
         const seal::SEALContext& context,
-        const seal::SecretKey* secret_key = nullptr);
+        const seal::SecretKey* secret_key = nullptr,
+        const seal::PublicKey* public_key = nullptr);
 
     const char* backend_name() const noexcept override;
 
@@ -38,6 +39,10 @@ public:
     GpuCkksPlaintext encode_slots(
         GpuBackendParmsId parms_id,
         const std::vector<std::complex<double>>& values,
+        double scale) const override;
+
+    std::vector<std::vector<std::uint64_t>> encrypt_zero_rlwe(
+        GpuBackendParmsId parms_id,
         double scale) const override;
 
     std::vector<std::uint64_t> decrypt_rlwe_to_coeffs(
@@ -65,6 +70,7 @@ private:
 
     const seal::SEALContext* context_;
     const seal::SecretKey* secret_key_;
+    const seal::PublicKey* public_key_;
     mutable std::map<std::string, std::shared_ptr<gpu::GpuCkksContext>> gpu_context_cache_;
 };
 

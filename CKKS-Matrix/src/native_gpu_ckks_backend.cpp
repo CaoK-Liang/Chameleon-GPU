@@ -143,6 +143,15 @@ GpuCkksPlaintext NativeGpuCkksBackend::encode_slots(
         "native GPU CKKS slot encoder is not implemented yet");
 }
 
+std::vector<std::vector<std::uint64_t>> NativeGpuCkksBackend::encrypt_zero_rlwe(
+    GpuBackendParmsId parms_id,
+    double scale) const {
+    (void)parms_id;
+    (void)scale;
+    throw std::logic_error(
+        "native GPU CKKS encrypt_zero is not implemented yet");
+}
+
 void NativeGpuCkksBackend::validate_components(
     const GpuCkksLevelInfo& level,
     const std::vector<std::vector<std::uint64_t>>& components_ntt) const {

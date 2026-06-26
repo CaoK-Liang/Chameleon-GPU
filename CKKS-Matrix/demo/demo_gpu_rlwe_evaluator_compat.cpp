@@ -149,7 +149,17 @@ int main() {
                   static_cast<std::ptrdiff_t>(secret_key_words),
               secret_key_ntt.begin());
     native_backend.set_secret_key_ntt(backend_parms_id, secret_key_ntt);
-    ckks_matrix::SealGpuCkksBackend seal_backend(context, &secret_key);
+    ckks_matrix::SealGpuCkksBackend seal_backend(
+        context, &secret_key, &public_key);
+    const auto zero_components =
+        seal_backend.encrypt_zero_rlwe(backend_parms_id, scale);
+    if (zero_components.size() < 2 ||
+        zero_components.front().size() != secret_key_words) {
+        throw std::runtime_error("seal GPU backend encrypt_zero shape mismatch");
+    }
+    std::cout << "seal_gpu_backend_encrypt_zero ok, components="
+              << zero_components.size() << ", words_per_component="
+              << zero_components.front().size() << '\n';
     const auto seal_decrypted_ntt =
         ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
             seal_backend, backend_parms_id, *gpu_lhs.ciphertexts.front());

@@ -4,7 +4,7 @@
 #include "seal_low_level.hpp"
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-#include "gpu_ckks_backend.hpp"
+#include "seal_gpu_ckks_backend.hpp"
 #endif
 
 #include <seal/seal.h>
@@ -43,7 +43,7 @@ struct PtCtTimingStats {
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 struct GpuPackedRlweCiphertexts {
-    seal::parms_id_type parms_id;
+    GpuBackendParmsId parms_id{};
     double scale = 1.0;
     std::vector<std::shared_ptr<gpu::GpuDeviceRlweCiphertext>> ciphertexts;
 };

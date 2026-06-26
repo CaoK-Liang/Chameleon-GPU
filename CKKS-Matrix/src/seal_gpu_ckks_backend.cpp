@@ -64,8 +64,9 @@ seal::parms_id_type to_seal_parms_id(GpuBackendParmsId parms_id) {
 
 SealGpuCkksBackend::SealGpuCkksBackend(
     const seal::SEALContext& context,
-    const seal::SecretKey* secret_key)
-    : context_(&context), secret_key_(secret_key) {}
+    const seal::SecretKey* secret_key,
+    const seal::PublicKey* public_key)
+    : context_(&context), secret_key_(secret_key), public_key_(public_key) {}
 
 const char* SealGpuCkksBackend::backend_name() const noexcept {
     return "seal-gpu-adapter";
@@ -205,6 +206,38 @@ GpuCkksPlaintext SealGpuCkksBackend::encode_slots(
               plain_seal.data() + static_cast<std::ptrdiff_t>(copy_count),
               plain.coeffs.begin());
     return plain;
+}
+
+std::vector<std::vector<std::uint64_t>> SealGpuCkksBackend::encrypt_zero_rlwe(
+    GpuBackendParmsId parms_id,
+    double scale) const {
+    if (public_key_ == nullptr) {
+        throw std::logic_error("GPU CKKS backend has no public key");
+    }
+    const auto& level = level_info(parms_id);
+    seal::Encryptor encryptor(*context_, *public_key_);
+    seal::Ciphertext encrypted;
+    encryptor.encrypt_zero(to_seal_parms_id(parms_id), encrypted);
+    encrypted.scale() = scale;
+    if (!encrypted.is_ntt_form()) {
+        throw std::logic_error("SEAL encrypt_zero produced a non-NTT CKKS ciphertext");
+    }
+    if (encrypted.size() < 2 ||
+        encrypted.poly_modulus_degree() != level.poly_modulus_degree ||
+        encrypted.coeff_modulus_size() != level.coeff_moduli.size()) {
+        throw std::logic_error("SEAL encrypt_zero produced an invalid ciphertext shape");
+    }
+
+    const std::size_t word_count =
+        level.poly_modulus_degree * level.coeff_moduli.size();
+    std::vector<std::vector<std::uint64_t>> components(
+        encrypted.size(), std::vector<std::uint64_t>(word_count, 0));
+    for (std::size_t component = 0; component < encrypted.size(); ++component) {
+        const std::uint64_t* src = encrypted.data(component);
+        std::copy(src, src + static_cast<std::ptrdiff_t>(word_count),
+                  components[component].begin());
+    }
+    return components;
 }
 
 std::vector<std::uint64_t> SealGpuCkksBackend::decrypt_rlwe_to_coeffs(

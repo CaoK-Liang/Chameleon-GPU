@@ -52,6 +52,10 @@ public:
         const std::vector<std::complex<double>>& values,
         double scale) const = 0;
 
+    virtual std::vector<std::vector<std::uint64_t>> encrypt_zero_rlwe(
+        GpuBackendParmsId parms_id,
+        double scale) const = 0;
+
     virtual std::vector<std::uint64_t> decrypt_rlwe_to_coeffs(
         GpuBackendParmsId parms_id,
         const std::vector<std::vector<std::uint64_t>>& components_ntt,
