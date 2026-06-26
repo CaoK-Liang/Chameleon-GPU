@@ -95,6 +95,78 @@ void require_vector_equal(
     std::cout << name << " ok, words=" << actual.size() << '\n';
 }
 
+std::uint64_t centered_abs(std::uint64_t value, std::uint64_t modulus) {
+    if (value > modulus / 2) {
+        return modulus - value;
+    }
+    return value;
+}
+
+std::uint64_t modular_distance(
+    std::uint64_t lhs,
+    std::uint64_t rhs,
+    std::uint64_t modulus) {
+    const std::uint64_t diff =
+        lhs >= rhs ? lhs - rhs : modulus - (rhs - lhs);
+    return centered_abs(diff, modulus);
+}
+
+void require_small_native_zero_noise(
+    const std::string& name,
+    const std::vector<std::uint64_t>& coeffs,
+    const std::vector<std::uint64_t>& moduli,
+    std::size_t degree,
+    std::uint64_t bound) {
+    if (coeffs.size() != degree * moduli.size()) {
+        throw std::runtime_error(name + " shape mismatch");
+    }
+    std::uint64_t max_abs = 0;
+    for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+        const std::uint64_t modulus = moduli[tower];
+        const std::size_t base = tower * degree;
+        for (std::size_t coeff = 0; coeff < degree; ++coeff) {
+            max_abs = std::max(
+                max_abs, centered_abs(coeffs[base + coeff], modulus));
+        }
+    }
+    if (max_abs > bound) {
+        std::cerr << name << " max_abs_noise=" << max_abs
+                  << " bound=" << bound << '\n';
+        throw std::runtime_error(name + " noise bound exceeded");
+    }
+    std::cout << name << " ok, max_abs_noise=" << max_abs << '\n';
+}
+
+void require_plaintext_plus_native_zero(
+    const std::string& name,
+    const std::vector<std::uint64_t>& actual_coeffs,
+    const std::vector<std::uint64_t>& expected_coeffs,
+    const std::vector<std::uint64_t>& moduli,
+    std::size_t degree,
+    std::uint64_t bound) {
+    if (actual_coeffs.size() != expected_coeffs.size() ||
+        actual_coeffs.size() != degree * moduli.size()) {
+        throw std::runtime_error(name + " shape mismatch");
+    }
+    std::uint64_t max_error = 0;
+    for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+        const std::uint64_t modulus = moduli[tower];
+        const std::size_t base = tower * degree;
+        for (std::size_t coeff = 0; coeff < degree; ++coeff) {
+            max_error = std::max(
+                max_error,
+                modular_distance(actual_coeffs[base + coeff],
+                                 expected_coeffs[base + coeff], modulus));
+        }
+    }
+    if (max_error > bound) {
+        std::cerr << name << " max_error=" << max_error
+                  << " bound=" << bound << '\n';
+        throw std::runtime_error(name + " error bound exceeded");
+    }
+    std::cout << name << " ok, max_error=" << max_error << '\n';
+}
+
 }  // namespace
 
 int main() {
@@ -160,6 +232,61 @@ int main() {
     std::cout << "seal_gpu_backend_encrypt_zero ok, components="
               << zero_components.size() << ", words_per_component="
               << zero_components.front().size() << '\n';
+    const auto native_zero_components =
+        native_backend.encrypt_zero_rlwe(backend_parms_id, scale);
+    if (native_zero_components.size() != 2 ||
+        native_zero_components.front().size() != secret_key_words ||
+        native_zero_components.back().size() != secret_key_words) {
+        throw std::runtime_error(
+            "native GPU backend encrypt_zero shape mismatch");
+    }
+    const auto native_zero_coeffs =
+        native_backend.decrypt_rlwe_to_coeffs(
+            backend_parms_id, native_zero_components, scale);
+    require_small_native_zero_noise(
+        "native_gpu_backend_encrypt_zero", native_zero_coeffs,
+        native_level.coeff_moduli, native_level.poly_modulus_degree, 8);
+    std::vector<std::uint64_t> message_coeffs(secret_key_words, 0);
+    for (std::size_t coeff = 0; coeff < native_level.poly_modulus_degree;
+         ++coeff) {
+        const int signed_value =
+            static_cast<int>(coeff % 17) - 8;
+        for (std::size_t tower = 0; tower < native_level.coeff_moduli.size();
+             ++tower) {
+            const auto modulus = native_level.coeff_moduli[tower];
+            const auto magnitude = static_cast<std::uint64_t>(
+                std::abs(signed_value)) % modulus;
+            message_coeffs[tower * native_level.poly_modulus_degree + coeff] =
+                signed_value >= 0 || magnitude == 0 ? magnitude
+                                                    : modulus - magnitude;
+        }
+    }
+    const auto message_ntt =
+        native_backend.encode_coefficients(
+            backend_parms_id, message_coeffs, scale, true).coeffs;
+    auto native_message_components = native_zero_components;
+    for (std::size_t tower = 0; tower < native_level.coeff_moduli.size();
+         ++tower) {
+        const auto modulus = native_level.coeff_moduli[tower];
+        const std::size_t base = tower * native_level.poly_modulus_degree;
+        for (std::size_t coeff = 0; coeff < native_level.poly_modulus_degree;
+             ++coeff) {
+            const std::size_t index = base + coeff;
+            native_message_components[0][index] += message_ntt[index];
+            if (native_message_components[0][index] >= modulus ||
+                native_message_components[0][index] < message_ntt[index]) {
+                native_message_components[0][index] -= modulus;
+            }
+        }
+    }
+    const auto native_message_coeffs =
+        native_backend.decrypt_rlwe_to_coeffs(
+            backend_parms_id, native_message_components, scale);
+    require_plaintext_plus_native_zero(
+        "native_gpu_backend_encrypt_zero_plus_plain", native_message_coeffs,
+        message_coeffs, native_level.coeff_moduli,
+        native_level.poly_modulus_degree, 8);
+
     const auto seal_decrypted_ntt =
         ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
             seal_backend, backend_parms_id, *gpu_lhs.ciphertexts.front());

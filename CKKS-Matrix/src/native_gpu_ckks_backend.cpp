@@ -3,11 +3,60 @@
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 #include "gpu_ckks_core.hpp"
 
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 
 namespace ckks_matrix {
+namespace {
+
+std::uint64_t uniform_mod(std::mt19937_64& rng, std::uint64_t modulus) {
+    if (modulus == 0) {
+        throw std::invalid_argument("cannot sample modulo zero");
+    }
+    const std::uint64_t threshold = (0ULL - modulus) % modulus;
+    for (;;) {
+        const std::uint64_t value = rng();
+        if (value >= threshold) {
+            return value % modulus;
+        }
+    }
+}
+
+int popcount8(std::uint64_t value) {
+    value &= 0xffULL;
+    int count = 0;
+    while (value != 0) {
+        count += static_cast<int>(value & 1ULL);
+        value >>= 1U;
+    }
+    return count;
+}
+
+int sample_centered_binomial_8(std::mt19937_64& rng) {
+    const std::uint64_t bits = rng();
+    return popcount8(bits) - popcount8(bits >> 8U);
+}
+
+std::uint64_t signed_to_mod(int value, std::uint64_t modulus) {
+    if (value >= 0) {
+        return static_cast<std::uint64_t>(value) % modulus;
+    }
+    const std::uint64_t magnitude =
+        static_cast<std::uint64_t>(-static_cast<std::int64_t>(value)) %
+        modulus;
+    return magnitude == 0 ? 0 : modulus - magnitude;
+}
+
+std::mt19937_64 make_encrypt_zero_rng() {
+    std::random_device rd;
+    std::seed_seq seed{
+        rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd()};
+    return std::mt19937_64(seed);
+}
+
+}  // namespace
 
 NativeGpuCkksBackend::NativeGpuCkksBackend(
     std::vector<NativeGpuCkksLevelSpec> levels,
@@ -146,10 +195,50 @@ GpuCkksPlaintext NativeGpuCkksBackend::encode_slots(
 std::vector<std::vector<std::uint64_t>> NativeGpuCkksBackend::encrypt_zero_rlwe(
     GpuBackendParmsId parms_id,
     double scale) const {
-    (void)parms_id;
     (void)scale;
-    throw std::logic_error(
-        "native GPU CKKS encrypt_zero is not implemented yet");
+    const auto& level = require_level(parms_id);
+    const auto found = secret_keys_ntt_.find(parms_id);
+    if (found == secret_keys_ntt_.end()) {
+        throw std::logic_error(
+            "native GPU CKKS encrypt_zero needs a secret key for symmetric encryption");
+    }
+
+    const std::size_t degree = level.poly_modulus_degree;
+    const std::size_t tower_count = level.coeff_moduli.size();
+    const std::size_t word_count = degree * tower_count;
+    if (found->second.size() != word_count) {
+        throw std::invalid_argument(
+            "native GPU CKKS encrypt_zero secret key shape mismatch");
+    }
+
+    std::mt19937_64 rng = make_encrypt_zero_rng();
+    std::vector<std::uint64_t> c1_ntt(word_count, 0);
+    std::vector<std::uint64_t> error_coeff(word_count, 0);
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        const std::uint64_t modulus = level.coeff_moduli[tower];
+        const std::size_t base = tower * degree;
+        for (std::size_t coeff = 0; coeff < degree; ++coeff) {
+            c1_ntt[base + coeff] = uniform_mod(rng, modulus);
+        }
+    }
+    for (std::size_t coeff = 0; coeff < degree; ++coeff) {
+        const int noise = sample_centered_binomial_8(rng);
+        for (std::size_t tower = 0; tower < tower_count; ++tower) {
+            const std::uint64_t modulus = level.coeff_moduli[tower];
+            error_coeff[tower * degree + coeff] =
+                signed_to_mod(noise, modulus);
+        }
+    }
+
+    const auto& context = gpu_context(parms_id);
+    gpu::gpu_forward_seal_ntt_inplace(context, error_coeff);
+
+    std::vector<std::uint64_t> a_times_secret_ntt = c1_ntt;
+    gpu::gpu_rns_multiply_inplace(
+        context, a_times_secret_ntt, found->second);
+    gpu::gpu_rns_sub_inplace(context, error_coeff, a_times_secret_ntt);
+
+    return {std::move(error_coeff), std::move(c1_ntt)};
 }
 
 void NativeGpuCkksBackend::validate_components(
