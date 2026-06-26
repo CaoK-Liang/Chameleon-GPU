@@ -1,5 +1,6 @@
 #pragma once
 
+#include "algorithm2.hpp"
 #include "linear/linear_QKV.hpp"
 #include "rlwe_batch_ccmm.hpp"
 
@@ -39,6 +40,9 @@ struct LinearScoreChunkProfile {
 struct LinearScoreResult {
     MpcScoreShares scores;
     std::vector<seal::Ciphertext> score_sinc_columns;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    ckks_matrix::GpuPackedRlweCiphertexts score_gpu_sinc_columns;
+#endif
     ConversionProfile mpc_to_sinc;
     ConversionProfile sinc_to_mpc;
     std::vector<LinearScoreChunkProfile> chunks;

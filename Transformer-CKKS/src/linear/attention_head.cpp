@@ -1,7 +1,9 @@
 #include "linear/attention_head.hpp"
 
+#include "linear/gpu_rlwe_bridge.hpp"
 #include "modular_arith.hpp"
 #include "options.hpp"
+#include "runtime/coefficient_bridge.hpp"
 #include "runtime/two_party_runtime.hpp"
 #include "seal_helpers.hpp"
 #include "seal_low_level.hpp"
@@ -527,6 +529,184 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares(
     return shares;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+bool gpu_sinc_to_mpc_enabled() {
+    return env_enabled_or_default("HIPPO_CUDA_SINC_TO_MPC", true);
+}
+
+bool should_use_gpu_sinc_to_mpc(
+    const std::vector<seal::Ciphertext>& columns) {
+    if (!gpu_sinc_to_mpc_enabled()) {
+        return false;
+    }
+    two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
+    if (runtime && runtime->is_alice()) {
+        return true;
+    }
+    return !columns.empty();
+}
+
+void append_gpu_sinc_columns(
+    ckks_matrix::GpuPackedRlweCiphertexts& dst,
+    ckks_matrix::GpuPackedRlweCiphertexts&& src) {
+    if (src.ciphertexts.empty()) {
+        return;
+    }
+    if (dst.ciphertexts.empty()) {
+        dst.parms_id = src.parms_id;
+        dst.scale = src.scale;
+    } else if (dst.parms_id != src.parms_id || dst.scale != src.scale) {
+        throw std::invalid_argument("GPU SinC column batch metadata mismatch");
+    }
+    dst.ciphertexts.reserve(dst.ciphertexts.size() + src.ciphertexts.size());
+    std::move(src.ciphertexts.begin(), src.ciphertexts.end(),
+              std::back_inserter(dst.ciphertexts));
+}
+
+MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& columns,
+    std::size_t matrix_dim,
+    std::size_t batch_count,
+    const SincPackingPrecompute& precompute,
+    std::uint64_t seed) {
+    two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
+    if ((!runtime || !runtime->is_alice()) &&
+        (columns.ciphertexts.empty() || columns.ciphertexts.size() != matrix_dim)) {
+        throw std::invalid_argument("GPU complex SinC ciphertext column shape mismatch");
+    }
+    const auto total_start = Clock::now();
+    seal::parms_id_type parms_id =
+        (runtime && runtime->is_alice()) ? context.first_parms_id() : columns.parms_id;
+    const auto data = context.get_context_data(parms_id);
+    if (!data) {
+        throw std::invalid_argument("invalid parms_id for GPU SinC->MPC bridge");
+    }
+    const std::size_t ring_degree = data->parms().poly_modulus_degree();
+    if (precompute.matrix_dim != matrix_dim ||
+        precompute.ring_degree != ring_degree ||
+        batch_count > precompute.slot_count) {
+        throw std::invalid_argument("GPU SinC->MPC precompute or batch count mismatch");
+    }
+
+    const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+    double active_scale = 0.0;
+    if (!runtime || !runtime->is_alice()) {
+        active_scale = columns.scale;
+    }
+
+    MpcComplexSincShares shares;
+    shares.p0.assign(
+        batch_count,
+        ComplexMatrix(matrix_dim, std::vector<std::complex<double>>(matrix_dim, {0.0, 0.0})));
+    shares.p1.assign(
+        batch_count,
+        ComplexMatrix(matrix_dim, std::vector<std::complex<double>>(matrix_dim, {0.0, 0.0})));
+    if (!runtime || !runtime->is_alice()) {
+        for (std::size_t batch = 0; batch < batch_count; ++batch) {
+            for (std::size_t row = 0; row < matrix_dim; ++row) {
+                for (std::size_t col = 0; col < matrix_dim; ++col) {
+                    shares.p1[batch][row][col] = {
+                        sample_mask_share(seed),
+                        sample_mask_share(seed)};
+                }
+            }
+        }
+    }
+
+    const SincRealDftPlan& plan = precompute.dft_plan;
+    std::vector<std::complex<double>> p1_slots(batch_count, {0.0, 0.0});
+    std::vector<double> p1_coeffs;
+
+    for (std::size_t col = 0; col < matrix_dim; ++col) {
+        two_party::detail::RawRlweCiphertext masked;
+        if (runtime && runtime->is_alice()) {
+            masked = two_party::detail::recv_raw_rlwe_ciphertext(*runtime);
+            active_scale = masked.scale;
+        } else {
+            std::vector<std::uint64_t> neg_p1_plain_ntt(
+                moduli.size() * ring_degree, 0);
+            for (std::size_t row = 0; row < matrix_dim; ++row) {
+                for (std::size_t batch = 0; batch < batch_count; ++batch) {
+                    p1_slots[batch] = shares.p1[batch][row][col];
+                }
+                sinc_complex_slots_encode_with_plan(plan, p1_slots, p1_coeffs);
+                for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+                    const std::uint64_t modulus = moduli[tower];
+                    const std::size_t base = tower * ring_degree;
+                    for (std::size_t h = 0; h < precompute.subring_degree; ++h) {
+                        const std::size_t coeff_index =
+                            precompute.coeff_index_map[row * precompute.subring_degree + h];
+                        neg_p1_plain_ntt[base + coeff_index] =
+                            ckks_matrix::encode_scaled_to_mod(
+                                p1_coeffs[h], active_scale, modulus);
+                    }
+                }
+            }
+            ckks_matrix::transform_poly_to_ntt_inplace(
+                context, parms_id, neg_p1_plain_ntt.data());
+            for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+                const std::uint64_t modulus = moduli[tower];
+                const std::size_t base = tower * ring_degree;
+                for (std::size_t i = 0; i < ring_degree; ++i) {
+                    const std::uint64_t value = neg_p1_plain_ntt[base + i];
+                    neg_p1_plain_ntt[base + i] =
+                        value == 0 ? 0 : modulus - value;
+                }
+            }
+
+            masked.parms_id = parms_id;
+            masked.scale = active_scale;
+            masked.degree = ring_degree;
+            masked.tower_count = moduli.size();
+            masked.components =
+                ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+                    context, columns, col, neg_p1_plain_ntt);
+            const std::uint64_t masked_bytes =
+                two_party::detail::raw_rlwe_wire_bytes(masked);
+            if (runtime) {
+                two_party::detail::send_raw_rlwe_ciphertext(*runtime, masked);
+            }
+            shares.profile.online_comm_bytes += masked_bytes;
+        }
+
+        if (!runtime || runtime->is_alice()) {
+            const auto decode_data = context.get_context_data(masked.parms_id);
+            if (!decode_data ||
+                decode_data->parms().poly_modulus_degree() != precompute.ring_degree) {
+                throw std::invalid_argument("GPU SinC->MPC masked ciphertext parms mismatch");
+            }
+            std::vector<std::uint64_t> coeffs =
+                ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
+                    context, secret_key, masked.parms_id, masked.components,
+                    masked.scale);
+            const auto decode_moduli =
+                ckks_matrix::coeff_moduli(context, masked.parms_id);
+            const std::uint64_t decode_modulus = decode_moduli.front();
+            for (std::size_t row = 0; row < matrix_dim; ++row) {
+                std::vector<double> local_coeffs(precompute.subring_degree, 0.0);
+                for (std::size_t h = 0; h < precompute.subring_degree; ++h) {
+                    const std::size_t coeff_index =
+                        precompute.coeff_index_map[row * precompute.subring_degree + h];
+                    local_coeffs[h] =
+                        static_cast<double>(ckks_matrix::centered_from_mod(
+                            coeffs[coeff_index], decode_modulus)) /
+                        active_scale;
+                }
+                const auto slots = sinc_complex_slots_decode_with_plan(plan, local_coeffs);
+                for (std::size_t batch = 0; batch < batch_count; ++batch) {
+                    shares.p0[batch][row][col] = slots[batch];
+                }
+            }
+        }
+    }
+    shares.profile.online_ms = elapsed_ms(total_start);
+    finish_profile(shares.profile);
+    return shares;
+}
+#endif
+
 std::size_t token_block_count(const AttentionHeadConfig& config) {
     if (config.sequence_length == 0 ||
         config.sequence_length % config.block_dim != 0) {
@@ -903,6 +1083,29 @@ AttentionHeadResult run_attention_head(
         }
 
         MpcComplexSincShares product_shares =
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+            should_use_gpu_sinc_to_mpc(product_ct)
+                ? [&]() {
+                      ckks_matrix::GpuPackedRlweCiphertexts product_gpu_ct;
+                      two_party::TwoPartyRuntime* runtime =
+                          two_party::active_runtime();
+                      if (!runtime || !runtime->is_alice()) {
+                          product_gpu_ct =
+                              ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(
+                                  context, product_ct);
+                      }
+                      MpcComplexSincShares shares =
+                          secure_complex_sinc_columns_to_mpc_shares_gpu(
+                              context, secret_key, product_gpu_ct,
+                              config.block_dim, chunk_count, precompute,
+                              config.mask_seed ^ (0x9e37ULL + offset));
+                      append_gpu_sinc_columns(
+                          result.output_gpu_sinc_columns,
+                          std::move(product_gpu_ct));
+                      return shares;
+                  }()
+                :
+#endif
             secure_complex_sinc_columns_to_mpc_shares(
                 context, secret_key, product_ct, config.block_dim, chunk_count,
                 precompute, config.mask_seed ^ (0x9e37ULL + offset));
@@ -915,9 +1118,15 @@ AttentionHeadResult run_attention_head(
         product_complex_p1.insert(product_complex_p1.end(),
                                   std::make_move_iterator(product_shares.p1.begin()),
                                   std::make_move_iterator(product_shares.p1.end()));
-        result.output_sinc_columns.insert(result.output_sinc_columns.end(),
-                                          std::make_move_iterator(product_ct.begin()),
-                                          std::make_move_iterator(product_ct.end()));
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        if (result.output_gpu_sinc_columns.ciphertexts.empty())
+#endif
+        {
+            result.output_sinc_columns.insert(
+                result.output_sinc_columns.end(),
+                std::make_move_iterator(product_ct.begin()),
+                std::make_move_iterator(product_ct.end()));
+        }
 
         chunk.chunk_total_ms = elapsed_ms(chunk_start);
         result.chunks.push_back(std::move(chunk));

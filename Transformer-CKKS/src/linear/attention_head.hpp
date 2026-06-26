@@ -1,5 +1,6 @@
 #pragma once
 
+#include "algorithm2.hpp"
 #include "linear/linear_score.hpp"
 
 #include <seal/seal.h>
@@ -38,6 +39,9 @@ struct AttentionHeadChunkProfile {
 struct AttentionHeadResult {
     MpcMatrixShares output_transposed;
     std::vector<seal::Ciphertext> output_sinc_columns;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    ckks_matrix::GpuPackedRlweCiphertexts output_gpu_sinc_columns;
+#endif
     ConversionProfile mpc_to_sinc;
     ConversionProfile sinc_to_mpc;
     std::vector<AttentionHeadChunkProfile> chunks;
