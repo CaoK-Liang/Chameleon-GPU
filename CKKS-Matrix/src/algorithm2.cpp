@@ -2205,6 +2205,44 @@ std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
     return gpu::gpu_download_rns_poly(device_plain);
 }
 
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    seal::parms_id_type parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale) {
+    auto context_data = context.get_context_data(parms_id);
+    if (!context_data)
+        throw std::invalid_argument("invalid RLWE decrypt parms_id");
+    const std::size_t degree = context_data->parms().poly_modulus_degree();
+    const std::size_t tower_count = context_data->parms().coeff_modulus().size();
+    if (components_ntt.size() < 2)
+        throw std::invalid_argument("GPU RLWE decrypt needs two components");
+    for (const auto& component : components_ntt) {
+        if (component.size() != degree * tower_count)
+            throw std::invalid_argument("GPU RLWE decrypt component shape mismatch");
+    }
+    const auto& key_context_data = *context.key_context_data();
+    if (key_context_data.parms().poly_modulus_degree() != degree ||
+        key_context_data.parms().coeff_modulus().size() < tower_count)
+        throw std::invalid_argument("GPU RLWE decrypt secret key shape mismatch");
+    if (secret_key.data().coeff_count() < degree * tower_count)
+        throw std::invalid_argument("GPU RLWE decrypt secret key is too small");
+
+    std::vector<std::uint64_t> secret_key_ntt(degree * tower_count, 0);
+    const std::uint64_t* sk = secret_key.data().data();
+    std::copy(sk, sk + static_cast<std::ptrdiff_t>(degree * tower_count),
+              secret_key_ntt.begin());
+
+    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    auto device_ciphertext =
+        gpu::gpu_upload_rlwe_ciphertext(gpu_context, components_ntt, true, scale);
+    auto device_secret_key = gpu::gpu_upload_rns_poly(gpu_context, secret_key_ntt);
+    auto device_plain = gpu::gpu_decrypt_rlwe_ciphertext_to_ntt_poly(
+        gpu_context, device_ciphertext, device_secret_key);
+    return gpu::gpu_download_rns_poly(device_plain);
+}
+
 std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key,

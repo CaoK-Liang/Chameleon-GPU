@@ -148,6 +148,13 @@ std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale);
 
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    seal::parms_id_type parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale);
+
 std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key,

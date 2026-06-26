@@ -1,6 +1,7 @@
 #include "nolinear/gelu_moai.hpp"
 
 #include "nolinear/gpu_evaluator_bridge.hpp"
+#include "runtime/coefficient_bridge.hpp"
 #include "runtime/two_party_runtime.hpp"
 #include "seal_compat.hpp"
 
@@ -855,17 +856,13 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     MoaiGeluStage& stage) {
     two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
-    if (runtime) {
-        auto materialized =
-            ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, ciphertexts);
-        return slot_rlwe_to_mpc_shares(
-            context, secret_key, config, materialized, stage);
-    }
-
     const auto start = Clock::now();
     seal::CKKSEncoder encoder(context);
     const std::size_t slots = encoder.slot_count();
-    const std::size_t ct_count = ciphertexts.ciphertexts.size();
+    const std::size_t ct_count =
+        (runtime && runtime->is_alice())
+            ? slot_ciphertext_count(config)
+            : ciphertexts.ciphertexts.size();
     std::uint64_t seed = config.mask_seed;
     std::vector<std::vector<double>> p0_slots(
         ct_count, std::vector<double>(slots, 0.0));
@@ -896,44 +893,89 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
         const std::size_t imag_index = ct_index + 1;
         const bool has_imag = imag_index < ct_count;
 
-        auto packed = ckks_matrix::select_gpu_rlwe_ciphertext(
-            ciphertexts, ct_index);
-        seal::Plaintext mask_plain;
-        encoder.encode(real_masks[ct_index], packed.parms_id, packed.scale,
-                       mask_plain);
-        ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
-            context, packed, mask_plain);
-
-        if (has_imag) {
-            auto masked_imag = ckks_matrix::select_gpu_rlwe_ciphertext(
-                ciphertexts, imag_index);
-            seal::Plaintext imag_mask_plain;
-            encoder.encode(imag_masks[imag_index], masked_imag.parms_id,
-                           masked_imag.scale, imag_mask_plain);
+        ckks_matrix::GpuPackedRlweCiphertexts packed;
+        two_party::detail::RawRlweCiphertext raw_packed;
+        if (runtime && runtime->is_alice()) {
+            raw_packed = two_party::detail::recv_raw_rlwe_ciphertext(*runtime);
+        } else {
+            packed = ckks_matrix::select_gpu_rlwe_ciphertext(
+                ciphertexts, ct_index);
+            seal::Plaintext mask_plain;
+            encoder.encode(real_masks[ct_index], packed.parms_id, packed.scale,
+                           mask_plain);
             ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
-                context, masked_imag, imag_mask_plain);
-            ckks_matrix::multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
-                context, masked_imag, config.poly_modulus_degree / 2);
-            packed = ckks_matrix::add_gpu_rlwe_ciphertexts(
-                context, packed, masked_imag);
+                context, packed, mask_plain);
+
+            if (has_imag) {
+                auto masked_imag = ckks_matrix::select_gpu_rlwe_ciphertext(
+                    ciphertexts, imag_index);
+                seal::Plaintext imag_mask_plain;
+                encoder.encode(imag_masks[imag_index], masked_imag.parms_id,
+                               masked_imag.scale, imag_mask_plain);
+                ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+                    context, masked_imag, imag_mask_plain);
+                ckks_matrix::multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+                    context, masked_imag, config.poly_modulus_degree / 2);
+                packed = ckks_matrix::add_gpu_rlwe_ciphertexts(
+                    context, packed, masked_imag);
+            }
+
+            if (runtime) {
+                const auto data = context.get_context_data(packed.parms_id);
+                if (!data) {
+                    throw std::invalid_argument(
+                        "invalid parms_id in GPU slot RLWE bridge");
+                }
+                const std::size_t degree =
+                    data->parms().poly_modulus_degree();
+                const std::size_t tower_count =
+                    data->parms().coeff_modulus().size();
+                raw_packed.parms_id = packed.parms_id;
+                raw_packed.scale = packed.scale;
+                raw_packed.degree = degree;
+                raw_packed.tower_count = tower_count;
+                const std::vector<std::uint64_t> zero_mask(
+                    degree * tower_count, 0);
+                raw_packed.components =
+                    ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+                        context, packed, 0, zero_mask);
+                two_party::detail::send_raw_rlwe_ciphertext(*runtime, raw_packed);
+                pair_comm_bytes[pair] =
+                    two_party::detail::raw_rlwe_wire_bytes(raw_packed);
+            } else {
+                pair_comm_bytes[pair] =
+                    ckks_matrix::gpu_rlwe_ciphertext_uncompressed_bytes(
+                        context, packed, 0);
+            }
         }
 
-        pair_comm_bytes[pair] =
-            ckks_matrix::gpu_rlwe_ciphertext_uncompressed_bytes(
-                context, packed, 0);
-
-        const auto plain_ntt =
-            ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
-                context, secret_key, packed, 0);
-        const auto decoded =
-            decode_gpu_ntt_plain(
-                encoder, packed.parms_id, packed.scale, plain_ntt);
-        for (std::size_t i = 0; i < slots; ++i) {
-            p0_slots[ct_index][i] = decoded[i].real();
-            p1_slots[ct_index][i] = -real_masks[ct_index][i];
-            if (has_imag) {
-                p0_slots[imag_index][i] = imag_signs[i] * decoded[i].imag();
-                p1_slots[imag_index][i] = -imag_masks[imag_index][i];
+        if (!runtime || runtime->is_alice()) {
+            std::vector<std::uint64_t> plain_ntt =
+                runtime
+                    ? ckks_matrix::decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
+                          context, secret_key, raw_packed.parms_id,
+                          raw_packed.components, raw_packed.scale)
+                    : ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+                          context, secret_key, packed, 0);
+            const auto decoded =
+                decode_gpu_ntt_plain(
+                    encoder,
+                    runtime ? raw_packed.parms_id : packed.parms_id,
+                    runtime ? raw_packed.scale : packed.scale, plain_ntt);
+            for (std::size_t i = 0; i < slots; ++i) {
+                p0_slots[ct_index][i] = decoded[i].real();
+                if (has_imag) {
+                    p0_slots[imag_index][i] =
+                        imag_signs[i] * decoded[i].imag();
+                }
+            }
+        }
+        if (!runtime || !runtime->is_alice()) {
+            for (std::size_t i = 0; i < slots; ++i) {
+                p1_slots[ct_index][i] = -real_masks[ct_index][i];
+                if (has_imag) {
+                    p1_slots[imag_index][i] = -imag_masks[imag_index][i];
+                }
             }
         }
     }
