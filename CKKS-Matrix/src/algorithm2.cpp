@@ -26,6 +26,7 @@
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 #include "gpu_ckks_context.hpp"
 #include "gpu_ckks_core.hpp"
+#include "seal_gpu_ckks_backend.hpp"
 #endif
 
 #if defined(_OPENMP)
@@ -2167,42 +2168,30 @@ seal::Ciphertext materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
 }
 
 std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale) {
+    return backend.decrypt_rlwe_to_coeffs(parms_id, components_ntt, scale);
+}
+
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key,
     seal::parms_id_type parms_id,
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale) {
-    (void)scale;
-    auto context_data = context.get_context_data(parms_id);
-    if (!context_data)
-        throw std::invalid_argument("invalid RLWE decrypt parms_id");
-    const std::size_t degree = context_data->parms().poly_modulus_degree();
-    const std::size_t tower_count = context_data->parms().coeff_modulus().size();
-    if (components_ntt.size() < 2)
-        throw std::invalid_argument("GPU RLWE decrypt needs two components");
-    for (const auto& component : components_ntt) {
-        if (component.size() != degree * tower_count)
-            throw std::invalid_argument("GPU RLWE decrypt component shape mismatch");
-    }
-    const auto& key_context_data = *context.key_context_data();
-    if (key_context_data.parms().poly_modulus_degree() != degree ||
-        key_context_data.parms().coeff_modulus().size() < tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt secret key shape mismatch");
-    if (secret_key.data().coeff_count() < degree * tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt secret key is too small");
+    SealGpuCkksBackend backend(context, &secret_key);
+    return decrypt_rlwe_ciphertext_to_coeffs_gpu(
+        backend, to_gpu_backend_parms_id(parms_id), components_ntt, scale);
+}
 
-    std::vector<std::uint64_t> secret_key_ntt(degree * tower_count, 0);
-    const std::uint64_t* sk = secret_key.data().data();
-    std::copy(sk, sk + static_cast<std::ptrdiff_t>(degree * tower_count),
-              secret_key_ntt.begin());
-
-    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
-    auto device_ciphertext =
-        gpu::gpu_upload_rlwe_ciphertext(gpu_context, components_ntt, true, scale);
-    auto device_secret_key = gpu::gpu_upload_rns_poly(gpu_context, secret_key_ntt);
-    auto device_plain = gpu::gpu_decrypt_rlwe_ciphertext_to_coeff_poly(
-        gpu_context, device_ciphertext, device_secret_key);
-    return gpu::gpu_download_rns_poly(device_plain);
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale) {
+    return backend.decrypt_rlwe_to_ntt_poly(parms_id, components_ntt, scale);
 }
 
 std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
@@ -2211,36 +2200,16 @@ std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
     seal::parms_id_type parms_id,
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale) {
-    auto context_data = context.get_context_data(parms_id);
-    if (!context_data)
-        throw std::invalid_argument("invalid RLWE decrypt parms_id");
-    const std::size_t degree = context_data->parms().poly_modulus_degree();
-    const std::size_t tower_count = context_data->parms().coeff_modulus().size();
-    if (components_ntt.size() < 2)
-        throw std::invalid_argument("GPU RLWE decrypt needs two components");
-    for (const auto& component : components_ntt) {
-        if (component.size() != degree * tower_count)
-            throw std::invalid_argument("GPU RLWE decrypt component shape mismatch");
-    }
-    const auto& key_context_data = *context.key_context_data();
-    if (key_context_data.parms().poly_modulus_degree() != degree ||
-        key_context_data.parms().coeff_modulus().size() < tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt secret key shape mismatch");
-    if (secret_key.data().coeff_count() < degree * tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt secret key is too small");
+    SealGpuCkksBackend backend(context, &secret_key);
+    return decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
+        backend, to_gpu_backend_parms_id(parms_id), components_ntt, scale);
+}
 
-    std::vector<std::uint64_t> secret_key_ntt(degree * tower_count, 0);
-    const std::uint64_t* sk = secret_key.data().data();
-    std::copy(sk, sk + static_cast<std::ptrdiff_t>(degree * tower_count),
-              secret_key_ntt.begin());
-
-    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
-    auto device_ciphertext =
-        gpu::gpu_upload_rlwe_ciphertext(gpu_context, components_ntt, true, scale);
-    auto device_secret_key = gpu::gpu_upload_rns_poly(gpu_context, secret_key_ntt);
-    auto device_plain = gpu::gpu_decrypt_rlwe_ciphertext_to_ntt_poly(
-        gpu_context, device_ciphertext, device_secret_key);
-    return gpu::gpu_download_rns_poly(device_plain);
+std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
+    const gpu::GpuDeviceRlweCiphertext& ciphertext_ntt) {
+    return backend.decrypt_device_rlwe_to_ntt_poly(parms_id, ciphertext_ntt);
 }
 
 std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
@@ -2252,36 +2221,10 @@ std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
         throw std::out_of_range("GPU RLWE ciphertext index out of range");
     if (!packed.ciphertexts[index])
         throw std::invalid_argument("GPU RLWE ciphertext output is empty");
-    auto context_data = context.get_context_data(packed.parms_id);
-    if (!context_data)
-        throw std::invalid_argument("invalid GPU RLWE decrypt parms_id");
-    const std::size_t degree = context_data->parms().poly_modulus_degree();
-    const std::size_t tower_count = context_data->parms().coeff_modulus().size();
-    const auto& device_ciphertext = *packed.ciphertexts[index];
-    if (!device_ciphertext.is_ntt_form)
-        throw std::invalid_argument("GPU RLWE decrypt expects NTT ciphertext");
-    if (device_ciphertext.component_count() < 2 ||
-        device_ciphertext.poly_modulus_degree() != degree ||
-        device_ciphertext.tower_count() != tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt ciphertext shape mismatch");
-
-    const auto& key_context_data = *context.key_context_data();
-    if (key_context_data.parms().poly_modulus_degree() != degree ||
-        key_context_data.parms().coeff_modulus().size() < tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt secret key shape mismatch");
-    if (secret_key.data().coeff_count() < degree * tower_count)
-        throw std::invalid_argument("GPU RLWE decrypt secret key is too small");
-
-    std::vector<std::uint64_t> secret_key_ntt(degree * tower_count, 0);
-    const std::uint64_t* sk = secret_key.data().data();
-    std::copy(sk, sk + static_cast<std::ptrdiff_t>(degree * tower_count),
-              secret_key_ntt.begin());
-
-    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
-    auto device_secret_key = gpu::gpu_upload_rns_poly(gpu_context, secret_key_ntt);
-    auto device_plain = gpu::gpu_decrypt_rlwe_ciphertext_to_ntt_poly(
-        gpu_context, device_ciphertext, device_secret_key);
-    return gpu::gpu_download_rns_poly(device_plain);
+    SealGpuCkksBackend backend(context, &secret_key);
+    return decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+        backend, to_gpu_backend_parms_id(packed.parms_id),
+        *packed.ciphertexts[index]);
 }
 
 std::uint64_t gpu_rlwe_ciphertext_uncompressed_bytes(

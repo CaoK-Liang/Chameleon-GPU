@@ -27,7 +27,8 @@ if(HIPPO_ENABLE_CUDA)
         src/cuda_ppmm.cu
         src/gpu_ckks_core.cu)
     set(CKKS_MATRIX_CUDA_CPP_SOURCES
-        src/gpu_ckks_context.cpp)
+        src/gpu_ckks_context.cpp
+        src/seal_gpu_ckks_backend.cpp)
     message(STATUS "Hippo CUDA PP-MM enabled, architectures=${HIPPO_CUDA_ARCHITECTURES}")
 endif()
 

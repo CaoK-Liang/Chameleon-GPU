@@ -3,6 +3,10 @@
 #include "matrix.hpp"
 #include "seal_low_level.hpp"
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+#include "gpu_ckks_backend.hpp"
+#endif
+
 #include <seal/seal.h>
 
 #include <cstddef>
@@ -142,9 +146,21 @@ std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt
     const std::vector<std::uint64_t>& c0_ntt_mask);
 
 std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale);
+
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key,
     seal::parms_id_type parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale);
+
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale);
 
@@ -154,6 +170,11 @@ std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_ntt_poly_gpu(
     seal::parms_id_type parms_id,
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale);
+
+std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
+    const gpu::GpuDeviceRlweCiphertext& ciphertext_ntt);
 
 std::vector<std::uint64_t> decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
     const seal::SEALContext& context,

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "algorithm2.hpp"
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+#include "seal_gpu_ckks_backend.hpp"
+#endif
 #include "linear/linear_QKV.hpp"
 #include "modular_arith.hpp"
 #include "runtime/sci_bridge.hpp"
@@ -556,6 +559,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
     if (!runtime->is_alice() && ciphertexts.ciphertexts.size() != expected_count) {
         throw std::invalid_argument("P1 GPU CKKScoeff->MPC ciphertext count mismatch");
     }
+    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
 
     struct PendingFieldToRing {
         double active_scale = 0.0;
@@ -608,7 +612,8 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
 
             std::vector<std::uint64_t> coeffs =
                 ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
-                    context, secret_key, parms_id, masked.components,
+                    gpu_backend, ckks_matrix::to_gpu_backend_parms_id(parms_id),
+                    masked.components,
                     masked.scale);
             for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {
                 const std::size_t row = strip * rows_per_ct + row_in_strip;
@@ -773,6 +778,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
     std::uint64_t active_modulus = 0;
     double active_scale = 0.0;
     std::uint64_t masked_ciphertext_comm_bytes = 0;
+    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
 
     for (std::size_t strip = 0; strip < expected_count; ++strip) {
         const auto parms_id = ciphertexts.parms_id;
@@ -822,7 +828,8 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
 
         std::vector<std::uint64_t> masked_coeffs =
             ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
-                context, secret_key, parms_id, masked.components,
+                gpu_backend, ckks_matrix::to_gpu_backend_parms_id(parms_id),
+                masked.components,
                 masked.scale);
 
         const std::uint64_t modulus = moduli.front();

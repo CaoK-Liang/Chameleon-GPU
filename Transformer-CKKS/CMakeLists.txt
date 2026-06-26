@@ -128,7 +128,8 @@ if(HIPPO_ENABLE_CUDA)
         "${CKKS_MATRIX_SRC_DIR}/cuda_ppmm.cu"
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_core.cu")
     set(CKKS_MATRIX_CUDA_CPP_SOURCES
-        "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_context.cpp")
+        "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_context.cpp"
+        "${CKKS_MATRIX_SRC_DIR}/seal_gpu_ckks_backend.cpp")
 endif()
 set(CKKS_MATRIX_LIGHT_SOURCES
     "${CKKS_MATRIX_SRC_DIR}/matrix.cpp"
