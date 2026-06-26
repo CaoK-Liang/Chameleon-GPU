@@ -222,6 +222,29 @@ GpuCkksPlaintext SealGpuCkksBackend::encode_slots(
     return plain;
 }
 
+std::vector<std::complex<double>> SealGpuCkksBackend::decode_slots_from_ntt_poly(
+    GpuBackendParmsId parms_id,
+    const std::vector<std::uint64_t>& plain_ntt,
+    double scale) const {
+    const auto& level = level_info(parms_id);
+    const std::size_t word_count =
+        level.poly_modulus_degree * level.coeff_moduli.size();
+    if (plain_ntt.size() != word_count) {
+        throw std::invalid_argument("GPU CKKS slot decoder shape mismatch");
+    }
+
+    seal::Plaintext plain;
+    plain.resize(plain_ntt.size());
+    std::copy(plain_ntt.begin(), plain_ntt.end(), plain.data());
+    plain.parms_id() = to_seal_parms_id(parms_id);
+    plain.scale() = scale;
+
+    seal::CKKSEncoder encoder(*context_);
+    std::vector<std::complex<double>> decoded;
+    encoder.decode(plain, decoded);
+    return decoded;
+}
+
 std::vector<std::vector<std::uint64_t>> SealGpuCkksBackend::encrypt_zero_rlwe(
     GpuBackendParmsId parms_id,
     double scale) const {

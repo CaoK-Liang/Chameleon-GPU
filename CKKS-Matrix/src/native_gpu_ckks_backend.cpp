@@ -153,6 +153,191 @@ std::vector<std::complex<double>> make_inverse_root_powers(
     return roots;
 }
 
+std::vector<std::complex<double>> make_root_powers(std::size_t degree) {
+    const int log_degree = get_power_of_two(degree);
+    if (log_degree < 0) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot decoder requires power-of-two degree");
+    }
+    std::vector<std::complex<double>> roots(degree);
+    const std::size_t m = degree << 1U;
+    if (m >= 8) {
+        for (std::size_t i = 1; i < degree; ++i) {
+            roots[i] = complex_root(
+                m, static_cast<std::size_t>(reverse_bits(i, log_degree)));
+        }
+    } else if (m == 4) {
+        roots[1] = {0.0, 1.0};
+    }
+    return roots;
+}
+
+long double centered_residue_to_long_double(
+    std::uint64_t value,
+    std::uint64_t modulus) {
+    const std::uint64_t half = modulus >> 1U;
+    if (value <= half) {
+        return static_cast<long double>(value);
+    }
+    return -static_cast<long double>(modulus - value);
+}
+
+std::uint64_t sub_mod_u64(
+    std::uint64_t lhs,
+    std::uint64_t rhs,
+    std::uint64_t modulus) {
+    return lhs >= rhs ? lhs - rhs : modulus - (rhs - lhs);
+}
+
+std::uint64_t multiply_mod_u64_local(
+    std::uint64_t lhs,
+    std::uint64_t rhs,
+    std::uint64_t modulus) {
+    return static_cast<std::uint64_t>(
+        (static_cast<unsigned __int128>(lhs) * rhs) % modulus);
+}
+
+std::uint64_t inverse_mod_u64(std::uint64_t value, std::uint64_t modulus) {
+    if (modulus == 0) {
+        throw std::invalid_argument("cannot invert modulo zero");
+    }
+    __int128 t = 0;
+    __int128 new_t = 1;
+    __int128 r = static_cast<__int128>(modulus);
+    __int128 new_r = static_cast<__int128>(value % modulus);
+    while (new_r != 0) {
+        const __int128 quotient = r / new_r;
+        const __int128 next_t = t - quotient * new_t;
+        t = new_t;
+        new_t = next_t;
+        const __int128 next_r = r - quotient * new_r;
+        r = new_r;
+        new_r = next_r;
+    }
+    if (r != 1) {
+        throw std::invalid_argument("value is not invertible modulo modulus");
+    }
+    if (t < 0) {
+        t += static_cast<__int128>(modulus);
+    }
+    return static_cast<std::uint64_t>(t);
+}
+
+long double compose_nonnegative_rns_to_long_double(
+    const std::vector<std::uint64_t>& residues,
+    const std::vector<std::uint64_t>& moduli,
+    const std::vector<std::vector<std::uint64_t>>& inverse_table) {
+    if (residues.size() != moduli.size() || residues.empty()) {
+        throw std::invalid_argument("RNS compose shape mismatch");
+    }
+    if (inverse_table.size() != moduli.size()) {
+        throw std::invalid_argument("RNS compose inverse table mismatch");
+    }
+
+    std::vector<std::uint64_t> mixed_radix(residues.size(), 0);
+    for (std::size_t k = 0; k < residues.size(); ++k) {
+        const std::uint64_t modulus = moduli[k];
+        std::uint64_t value = residues[k] % modulus;
+        for (std::size_t i = 0; i < k; ++i) {
+            value = sub_mod_u64(value, mixed_radix[i] % modulus, modulus);
+            const std::uint64_t inv = inverse_table[k][i];
+            value = multiply_mod_u64_local(value, inv, modulus);
+        }
+        mixed_radix[k] = value;
+    }
+
+    long double composed = 0.0L;
+    long double radix = 1.0L;
+    for (std::size_t i = 0; i < mixed_radix.size(); ++i) {
+        composed += static_cast<long double>(mixed_radix[i]) * radix;
+        radix *= static_cast<long double>(moduli[i]);
+    }
+    return composed;
+}
+
+std::vector<std::vector<std::uint64_t>> make_garner_inverse_table(
+    const std::vector<std::uint64_t>& moduli) {
+    std::vector<std::vector<std::uint64_t>> table(moduli.size());
+    for (std::size_t k = 0; k < moduli.size(); ++k) {
+        table[k].assign(k, 0);
+        for (std::size_t i = 0; i < k; ++i) {
+            table[k][i] = inverse_mod_u64(moduli[i] % moduli[k], moduli[k]);
+        }
+    }
+    return table;
+}
+
+long double product_as_long_double(const std::vector<std::uint64_t>& moduli) {
+    long double product = 1.0L;
+    for (const std::uint64_t modulus : moduli) {
+        product *= static_cast<long double>(modulus);
+    }
+    return product;
+}
+
+long double centered_rns_to_long_double(
+    const std::vector<std::uint64_t>& residues,
+    const std::vector<std::uint64_t>& moduli,
+    const std::vector<std::vector<std::uint64_t>>& inverse_table,
+    long double modulus_product) {
+    if (residues.size() == 1) {
+        return centered_residue_to_long_double(residues.front(), moduli.front());
+    }
+
+    const long double nonnegative =
+        compose_nonnegative_rns_to_long_double(residues, moduli, inverse_table);
+    if (nonnegative < modulus_product / 2.0L) {
+        return nonnegative;
+    }
+
+    std::vector<std::uint64_t> negated(residues.size(), 0);
+    for (std::size_t i = 0; i < residues.size(); ++i) {
+        negated[i] = residues[i] == 0 ? 0 : moduli[i] - residues[i];
+    }
+    return -compose_nonnegative_rns_to_long_double(
+        negated, moduli, inverse_table);
+}
+
+void transform_to_rev(
+    std::vector<std::complex<double>>& values,
+    const std::vector<std::complex<double>>& roots) {
+    const int log_degree = get_power_of_two(values.size());
+    if (log_degree < 0) {
+        throw std::invalid_argument("invalid DWT decode size");
+    }
+    const std::size_t n = values.size();
+    std::size_t root_index = 0;
+    std::size_t gap = n >> 1U;
+    std::size_t m = 1;
+
+    for (; m < (n >> 1U); m <<= 1U) {
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < m; ++i) {
+            const auto r = roots[++root_index];
+            for (std::size_t j = 0; j < gap; ++j) {
+                auto& x = values[offset + j];
+                auto& y = values[offset + gap + j];
+                const auto u = x;
+                const auto v = y * r;
+                x = u + v;
+                y = u - v;
+            }
+            offset += gap << 1U;
+        }
+        gap >>= 1U;
+    }
+
+    for (std::size_t i = 0; i < m; ++i) {
+        const auto r = roots[++root_index];
+        auto& x = values[2 * i];
+        auto& y = values[2 * i + 1];
+        const auto u = x;
+        const auto v = y * r;
+        x = u + v;
+        y = u - v;
+    }
+}
+
 void transform_from_rev(
     std::vector<std::complex<double>>& values,
     const std::vector<std::complex<double>>& roots,
@@ -419,6 +604,59 @@ GpuCkksPlaintext NativeGpuCkksBackend::encode_slots(
     }
     gpu::gpu_forward_seal_ntt_inplace(gpu_context(parms_id), plain.coeffs);
     return plain;
+}
+
+std::vector<std::complex<double>>
+NativeGpuCkksBackend::decode_slots_from_ntt_poly(
+    GpuBackendParmsId parms_id,
+    const std::vector<std::uint64_t>& plain_ntt,
+    double scale) const {
+    const auto& level = require_level(parms_id);
+    if (scale <= 0.0) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot decoder needs a positive scale");
+    }
+    const std::size_t degree = level.poly_modulus_degree;
+    const std::size_t tower_count = level.coeff_moduli.size();
+    const std::size_t word_count = degree * tower_count;
+    if (plain_ntt.size() != word_count) {
+        throw std::invalid_argument("native GPU CKKS slot decoder shape mismatch");
+    }
+    if (tower_count == 0) {
+        throw std::invalid_argument("native GPU CKKS slot decoder needs moduli");
+    }
+
+    std::vector<std::uint64_t> coeffs = plain_ntt;
+    gpu::gpu_inverse_seal_ntt_inplace(gpu_context(parms_id), coeffs);
+
+    const long double inv_scale = 1.0L / static_cast<long double>(scale);
+    const auto inverse_table = make_garner_inverse_table(level.coeff_moduli);
+    const long double modulus_product =
+        product_as_long_double(level.coeff_moduli);
+    std::vector<std::uint64_t> residues(tower_count, 0);
+    std::vector<std::complex<double>> values(degree, {0.0, 0.0});
+    for (std::size_t coeff = 0; coeff < degree; ++coeff) {
+        for (std::size_t tower = 0; tower < tower_count; ++tower) {
+            residues[tower] = coeffs[tower * degree + coeff];
+        }
+        const long double centered =
+            centered_rns_to_long_double(
+                residues, level.coeff_moduli, inverse_table, modulus_product);
+        values[coeff] = {
+            static_cast<double>(centered * inv_scale), 0.0};
+    }
+
+    const auto roots = make_root_powers(degree);
+    transform_to_rev(values, roots);
+
+    const std::size_t slots = degree / 2;
+    const auto index_map =
+        make_ckks_matrix_reps_index_map(degree, level.slot_generator);
+    std::vector<std::complex<double>> decoded(slots);
+    for (std::size_t i = 0; i < slots; ++i) {
+        decoded[i] = values[index_map[i]];
+    }
+    return decoded;
 }
 
 std::vector<std::vector<std::uint64_t>> NativeGpuCkksBackend::encrypt_zero_rlwe(

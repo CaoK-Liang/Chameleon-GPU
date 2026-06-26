@@ -834,21 +834,6 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares(
 }
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-std::vector<std::complex<double>> decode_gpu_ntt_plain(
-    seal::CKKSEncoder& encoder,
-    seal::parms_id_type parms_id,
-    double scale,
-    const std::vector<std::uint64_t>& plain_ntt) {
-    seal::Plaintext plain;
-    plain.resize(plain_ntt.size());
-    std::copy(plain_ntt.begin(), plain_ntt.end(), plain.data());
-    plain.parms_id() = parms_id;
-    plain.scale() = scale;
-    std::vector<std::complex<double>> decoded;
-    encoder.decode(plain, decoded);
-    return decoded;
-}
-
 linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
     const seal::SEALContext& context,
     const ckks_matrix::GpuCkksBackend& gpu_backend,
@@ -857,7 +842,7 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
     MoaiGeluStage& stage) {
     two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
     const auto start = Clock::now();
-    seal::CKKSEncoder encoder(context);
+    (void)context;
     const std::size_t slots = config.poly_modulus_degree / 2;
     const std::size_t ct_count =
         (runtime && runtime->is_alice())
@@ -960,11 +945,9 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
                           gpu_backend, packed.parms_id,
                           *packed.ciphertexts.front());
             const auto decoded =
-                decode_gpu_ntt_plain(
-                    encoder,
-                    ckks_matrix::to_seal_parms_id(
-                        runtime ? raw_packed.parms_id : packed.parms_id),
-                    runtime ? raw_packed.scale : packed.scale, plain_ntt);
+                gpu_backend.decode_slots_from_ntt_poly(
+                    runtime ? raw_packed.parms_id : packed.parms_id,
+                    plain_ntt, runtime ? raw_packed.scale : packed.scale);
             for (std::size_t i = 0; i < slots; ++i) {
                 p0_slots[ct_index][i] = decoded[i].real();
                 if (has_imag) {

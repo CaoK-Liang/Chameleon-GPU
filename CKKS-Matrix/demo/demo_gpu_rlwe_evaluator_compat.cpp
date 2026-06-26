@@ -33,6 +33,14 @@ seal::SEALContext make_softmax_like_context() {
     return seal::SEALContext(parms, true, seal::sec_level_type::none);
 }
 
+seal::SEALContext make_layernorm_like_context() {
+    seal::EncryptionParameters parms(seal::scheme_type::ckks);
+    parms.set_poly_modulus_degree(16384);
+    parms.set_coeff_modulus(seal::CoeffModulus::Create(
+        16384, {58, 42, 42, 42, 42, 42, 42, 53, 53, 40, 58}));
+    return seal::SEALContext(parms, true, seal::sec_level_type::none);
+}
+
 seal::Ciphertext encrypt_test_vector(
     const seal::SEALContext& context,
     const seal::PublicKey& public_key,
@@ -221,6 +229,36 @@ void require_decoded_slots_close(
                       << " expected=" << expected[i] << '\n';
         }
         throw std::runtime_error(name + " decoded error too large");
+    }
+    std::cout << name << " ok, max_error=" << max_error << '\n';
+}
+
+void require_backend_decoded_slots_close(
+    const std::string& name,
+    const ckks_matrix::GpuCkksBackend& backend,
+    ckks_matrix::GpuBackendParmsId parms_id,
+    const ckks_matrix::GpuCkksPlaintext& plain,
+    const std::vector<std::complex<double>>& expected,
+    double tolerance) {
+    const auto decoded = backend.decode_slots_from_ntt_poly(
+        parms_id, plain.coeffs, plain.scale);
+    if (decoded.size() < expected.size()) {
+        throw std::runtime_error(name + " backend decoded slot count mismatch");
+    }
+
+    double max_error = 0.0;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        max_error = std::max(max_error, std::abs(decoded[i] - expected[i]));
+    }
+    if (max_error > tolerance) {
+        std::cerr << name << " max_error=" << max_error
+                  << " tolerance=" << tolerance << '\n';
+        for (std::size_t i = 0; i < std::min<std::size_t>(4, expected.size());
+             ++i) {
+            std::cerr << "  slot[" << i << "] decoded=" << decoded[i]
+                      << " expected=" << expected[i] << '\n';
+        }
+        throw std::runtime_error(name + " backend decoded error too large");
     }
     std::cout << name << " ok, max_error=" << max_error << '\n';
 }
@@ -663,6 +701,13 @@ int main() {
             require_decoded_slots_close(
                 "native_gpu_backend_encode_slots_softmax_like",
                 softmax_context, parms_id, native_plain, softmax_slots, 1e-6);
+            require_backend_decoded_slots_close(
+                "seal_gpu_backend_decode_slots_softmax_like",
+                softmax_seal_backend, parms_id, seal_plain, softmax_slots, 1e-6);
+            require_backend_decoded_slots_close(
+                "native_gpu_backend_decode_slots_softmax_like",
+                softmax_native_backend, parms_id, native_plain, softmax_slots,
+                1e-6);
             seal::Ciphertext switched_probe = decrypt_probe_ct;
             softmax_evaluator.mod_switch_to_inplace(
                 switched_probe, context_data->parms_id());
@@ -749,6 +794,49 @@ int main() {
             softmax_native_backend, softmax_public_key, last_parms_id,
             real_values, imag_values, real_masks, imag_masks,
             half_pack_scale, 1e-5);
+    }
+    {
+        auto layernorm_context = make_layernorm_like_context();
+        seal::KeyGenerator layernorm_keygen(layernorm_context);
+        const seal::SecretKey layernorm_secret_key =
+            layernorm_keygen.secret_key();
+        ckks_matrix::SealGpuCkksBackend layernorm_seal_backend(
+            layernorm_context, &layernorm_secret_key, nullptr);
+        auto layernorm_native_backend = make_native_backend_from_context(
+            layernorm_context, layernorm_secret_key);
+        auto high_scale_context_data = layernorm_context.first_context_data();
+        for (int i = 0; i < 7 && high_scale_context_data; ++i) {
+            high_scale_context_data = high_scale_context_data->next_context_data();
+        }
+        if (!high_scale_context_data) {
+            throw std::runtime_error(
+                "layernorm-like context has no high-scale decode level");
+        }
+        const auto parms_id =
+            ckks_matrix::to_gpu_backend_parms_id(
+                high_scale_context_data->parms_id());
+        const std::size_t slots =
+            high_scale_context_data->parms().poly_modulus_degree() / 2;
+        std::vector<std::complex<double>> layernorm_slots(
+            slots, {0.0, 0.0});
+        for (std::size_t i = 0; i < slots; ++i) {
+            const double x = static_cast<double>(i);
+            layernorm_slots[i] = {
+                std::sin(x * 0.005 + 0.2) * 1.5,
+                std::cos(x * 0.007 - 0.1) * 1.25};
+        }
+        const double layernorm_scale = std::ldexp(1.0, 114);
+        const auto seal_plain = layernorm_seal_backend.encode_slots(
+            parms_id, layernorm_slots, layernorm_scale);
+        const auto native_plain = layernorm_native_backend.encode_slots(
+            parms_id, layernorm_slots, layernorm_scale);
+        require_backend_decoded_slots_close(
+            "seal_gpu_backend_decode_slots_layernorm_high_scale",
+            layernorm_seal_backend, parms_id, seal_plain, layernorm_slots, 1e-6);
+        require_backend_decoded_slots_close(
+            "native_gpu_backend_decode_slots_layernorm_high_scale",
+            layernorm_native_backend, parms_id, native_plain, layernorm_slots,
+            1e-6);
     }
 
     std::cout << "GPU RLWE evaluator compatibility checks passed.\n";

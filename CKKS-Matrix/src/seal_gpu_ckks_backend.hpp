@@ -42,6 +42,11 @@ public:
         const std::vector<std::complex<double>>& values,
         double scale) const override;
 
+    std::vector<std::complex<double>> decode_slots_from_ntt_poly(
+        GpuBackendParmsId parms_id,
+        const std::vector<std::uint64_t>& plain_ntt,
+        double scale) const override;
+
     std::vector<std::vector<std::uint64_t>> encrypt_zero_rlwe(
         GpuBackendParmsId parms_id,
         double scale) const override;
