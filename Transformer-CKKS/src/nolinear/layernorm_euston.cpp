@@ -658,6 +658,332 @@ std::vector<seal::Ciphertext> center_columns(
     return centered;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+void debug_gpu_ciphertext_meta(const char* label,
+                               const seal::SEALContext& context,
+                               const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
+    if (ciphertexts.ciphertexts.empty()) {
+        return;
+    }
+    std::cerr << "[layernorm] " << label
+              << " scale_log2=" << std::log2(ciphertexts.scale)
+              << " chain_index=" << debug_chain_index(context, ciphertexts.parms_id)
+              << " count=" << ciphertexts.ciphertexts.size()
+              << "\n";
+}
+
+void debug_gpu_ciphertext_plain_stats(
+    const char* label,
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
+    if (!layernorm_debug_enabled()) {
+        return;
+    }
+    auto materialized =
+        ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, ciphertexts);
+    debug_ciphertext_plain_stats(label, context, secret_key, materialized);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts_with_level_match(
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
+    const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
+    auto rhs_switched = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+        context, rhs, lhs.parms_id);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(rhs_switched, lhs.scale);
+    return ckks_matrix::add_gpu_rlwe_ciphertexts(context, lhs, rhs_switched);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts sub_gpu_rlwe_ciphertexts_with_level_match(
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
+    const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
+    auto neg_rhs = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+        context, rhs, lhs.parms_id);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(neg_rhs, lhs.scale);
+    ckks_matrix::negate_gpu_rlwe_ciphertexts_inplace(context, neg_rhs);
+    return ckks_matrix::add_gpu_rlwe_ciphertexts(context, lhs, neg_rhs);
+}
+
+void add_const_gpu_inplace(const seal::SEALContext& context,
+                           seal::CKKSEncoder& encoder,
+                           ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+                           double value) {
+    seal::Plaintext plain;
+    encoder.encode(value, ciphertexts.parms_id, ciphertexts.scale, plain);
+    ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+        context, ciphertexts, plain);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts multiply_const_rescale_gpu(
+    const seal::SEALContext& context,
+    seal::CKKSEncoder& encoder,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    double constant,
+    double plain_scale,
+    double target_scale) {
+    seal::Plaintext plain;
+    encoder.encode(constant, ciphertexts.parms_id, plain_scale, plain);
+    return gpu_multiply_plain_rescale_packed(
+        context, ciphertexts, plain, target_scale, true);
+}
+
+void multiply_const_scale_one_gpu_inplace(
+    const seal::SEALContext& context,
+    seal::CKKSEncoder& encoder,
+    ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    double constant) {
+    seal::Plaintext plain;
+    encoder.encode(constant, ciphertexts.parms_id, 1.0, plain);
+    ciphertexts = ckks_matrix::multiply_plain_gpu_rlwe_ciphertexts_ntt(
+        context, ciphertexts, plain);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts sum_by_hidden_rotations_gpu(
+    const seal::SEALContext& context,
+    const seal::GaloisKeys& galois_keys,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& input) {
+    return gpu_rotate_add_sums_packed(
+        context, input, hidden_rotation_steps(config), galois_keys);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts replicate_feature_block_totals_gpu(
+    const seal::SEALContext& context,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& partial_sums) {
+    const std::size_t blocks = feature_block_count(config);
+    if (blocks <= 1) {
+        return ckks_matrix::clone_gpu_rlwe_ciphertexts(partial_sums);
+    }
+    if (partial_sums.ciphertexts.size() != slot_ciphertext_count(config)) {
+        throw std::invalid_argument("LayerNorm GPU feature-block sum count mismatch");
+    }
+
+    ckks_matrix::GpuPackedRlweCiphertexts totals;
+    totals.parms_id = partial_sums.parms_id;
+    totals.scale = partial_sums.scale;
+    totals.ciphertexts.reserve(partial_sums.ciphertexts.size());
+    for (std::size_t token_block = 0;
+         token_block < partial_sums.ciphertexts.size() / blocks;
+         ++token_block) {
+        const std::size_t base = token_block * blocks;
+        auto total = ckks_matrix::select_gpu_rlwe_ciphertext(partial_sums, base);
+        for (std::size_t block = 1; block < blocks; ++block) {
+            auto addend = ckks_matrix::select_gpu_rlwe_ciphertext(
+                partial_sums, base + block);
+            total = add_gpu_rlwe_ciphertexts_with_level_match(
+                context, total, addend);
+        }
+        for (std::size_t block = 0; block < blocks; ++block) {
+            auto cloned = ckks_matrix::clone_gpu_rlwe_ciphertexts(total);
+            totals.ciphertexts.push_back(cloned.ciphertexts.front());
+        }
+    }
+    return totals;
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts center_columns_gpu(
+    const seal::SEALContext& context,
+    const seal::GaloisKeys& galois_keys,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& input,
+    EustonLayerNormStage& stage) {
+    const auto start = Clock::now();
+    auto sums = sum_by_hidden_rotations_gpu(context, galois_keys, config, input);
+    sums = replicate_feature_block_totals_gpu(context, config, sums);
+
+    seal::CKKSEncoder encoder(context);
+    seal::Plaintext hidden_plain;
+    encoder.encode(static_cast<double>(config.hidden_size),
+                   input.parms_id, 1.0, hidden_plain);
+    auto centered = ckks_matrix::multiply_plain_gpu_rlwe_ciphertexts_ntt(
+        context, input, hidden_plain);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(
+        centered, input_ckks_scale(config));
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(
+        sums, input_ckks_scale(config));
+    centered = sub_gpu_rlwe_ciphertexts_with_level_match(
+        context, centered, sums);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(centered, ckks_scale(config));
+    stage.online_ms = elapsed_ms(start);
+    return centered;
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts square_sum_columns_gpu(
+    const seal::SEALContext& context,
+    const seal::GaloisKeys& galois_keys,
+    const seal::RelinKeys& relin_keys,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& centered,
+    EustonLayerNormStage& stage) {
+    const auto start = Clock::now();
+    auto squares = gpu_square_rescale_packed(
+        context, centered, relin_keys, ckks_scale(config), true);
+    auto sums = sum_by_hidden_rotations_gpu(context, galois_keys, config, squares);
+    sums = replicate_feature_block_totals_gpu(context, config, sums);
+    stage.online_ms = elapsed_ms(start);
+    return sums;
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts sqrt_one_plus_approx_gpu(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    seal::CKKSEncoder& encoder,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& x,
+    double target_scale) {
+    if (config.use_euston_scale_metadata_tricks) {
+        auto x2 = gpu_square_rescale_packed(
+            context, x, relin_keys, target_scale, false);
+        ckks_matrix::negate_gpu_rlwe_ciphertexts_inplace(context, x2);
+        const double common_scale = 8.0 * x2.scale;
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(x2, common_scale);
+
+        auto half_x = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+            context, x, x2.parms_id);
+        const double half_raw_factor =
+            common_scale / (2.0 * half_x.scale);
+        multiply_const_scale_one_gpu_inplace(
+            context, encoder, half_x, half_raw_factor);
+        const double sum_scale = 2.0 * common_scale;
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(half_x, sum_scale);
+        multiply_const_scale_one_gpu_inplace(context, encoder, x2, 2.0);
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(x2, sum_scale);
+
+        add_const_gpu_inplace(context, encoder, half_x, 1.0);
+        return ckks_matrix::add_gpu_rlwe_ciphertexts(context, half_x, x2);
+    }
+
+    auto x2 = gpu_square_rescale_packed(
+        context, x, relin_keys, target_scale, true);
+    auto x2_scaled = multiply_const_rescale_gpu(
+        context, encoder, x2, -1.0 / 8.0, target_scale, target_scale);
+    auto half_x = multiply_const_rescale_gpu(
+        context, encoder, x, 0.5, target_scale, target_scale);
+    half_x = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+        context, half_x, x2_scaled.parms_id);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(half_x, target_scale);
+    add_const_gpu_inplace(context, encoder, half_x, 1.0);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(x2_scaled, half_x.scale);
+    half_x = ckks_matrix::add_gpu_rlwe_ciphertexts(context, half_x, x2_scaled);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(half_x, target_scale);
+    return half_x;
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts sqrt_denominator_gpu(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& square_sums,
+    EustonLayerNormStage& stage) {
+    const auto start = Clock::now();
+    const double target_scale = ckks_scale(config);
+    seal::CKKSEncoder encoder(context);
+    auto normalized = ckks_matrix::clone_gpu_rlwe_ciphertexts(square_sums);
+    const double variance_magnify = effective_variance_magnify(config);
+    const bool metadata_magnify =
+        config.use_euston_scale_metadata_tricks && variance_magnify >= 1.0;
+    const double epsilon_sum =
+        static_cast<double>(config.hidden_size) * config.epsilon;
+    if (epsilon_sum != 0.0) {
+        add_const_gpu_inplace(context, encoder, normalized, epsilon_sum);
+    }
+    if (metadata_magnify) {
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(
+            normalized, normalized.scale * variance_magnify);
+    } else {
+        const double desired_scale = target_scale;
+        const double raw_factor =
+            desired_scale / (normalized.scale * variance_magnify);
+        multiply_const_scale_one_gpu_inplace(
+            context, encoder, normalized, raw_factor);
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(normalized, desired_scale);
+    }
+    add_const_gpu_inplace(context, encoder, normalized, -1.0);
+    auto roots = sqrt_one_plus_approx_gpu(
+        context, relin_keys, encoder, config, normalized, target_scale);
+    const double inverse_input_scale =
+        target_scale * config.variance_magnify;
+    if (roots.scale < inverse_input_scale / 4.0) {
+        const double raw_factor = inverse_input_scale / roots.scale;
+        multiply_const_scale_one_gpu_inplace(
+            context, encoder, roots, raw_factor);
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(
+            roots, inverse_input_scale);
+    }
+    stage.online_ms = elapsed_ms(start);
+    return roots;
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts inverse_denominator_gpu(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& roots,
+    EustonLayerNormStage& stage) {
+    const auto start = Clock::now();
+    seal::CKKSEncoder encoder(context);
+    auto x = ckks_matrix::clone_gpu_rlwe_ciphertexts(roots);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(
+        x, x.scale * config.inverse_bound);
+
+    auto y = ckks_matrix::clone_gpu_rlwe_ciphertexts(x);
+    seal::Plaintext one;
+    encoder.encode(1.0, y.parms_id, y.scale, one);
+    ckks_matrix::sub_plain_from_gpu_rlwe_ciphertexts_inplace(
+        context, y, one);
+    ckks_matrix::negate_gpu_rlwe_ciphertexts_inplace(context, y);
+
+    auto tmp = ckks_matrix::clone_gpu_rlwe_ciphertexts(y);
+    ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+        context, tmp, one);
+    auto res = ckks_matrix::clone_gpu_rlwe_ciphertexts(tmp);
+    for (int i = 0; i < config.inverse_iters; ++i) {
+        y = gpu_square_rescale_packed(
+            context, y, relin_keys, 1.0, false);
+        seal::Plaintext iter_one;
+        encoder.encode(1.0, y.parms_id, y.scale, iter_one);
+        tmp = ckks_matrix::clone_gpu_rlwe_ciphertexts(y);
+        ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+            context, tmp, iter_one);
+        res = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+            context, res, tmp.parms_id);
+        res = gpu_multiply_rescale_packed(
+            context, res, tmp, relin_keys, 1.0, false);
+    }
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(
+        res, res.scale * config.inverse_bound);
+    stage.online_ms = elapsed_ms(start);
+    return res;
+}
+
+void normalize_gpu_inplace(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& inverses,
+    ckks_matrix::GpuPackedRlweCiphertexts& centered,
+    EustonLayerNormStage& stage) {
+    const auto start = Clock::now();
+    const double target_scale = ckks_scale(config);
+    const double variance_magnify = effective_variance_magnify(config);
+    const double final_factor =
+        std::sqrt(static_cast<double>(config.hidden_size) /
+                  variance_magnify);
+    seal::CKKSEncoder encoder(context);
+    if (std::abs(final_factor - 1.0) > 1e-12) {
+        centered = multiply_const_rescale_gpu(
+            context, encoder, centered, final_factor, target_scale,
+            target_scale);
+    }
+    centered = gpu_multiply_rescale_packed(
+        context, centered, inverses, relin_keys, 1.0, false);
+    stage.online_ms = elapsed_ms(start);
+}
+#endif
+
 std::vector<seal::Ciphertext> square_sum_columns(
     const seal::SEALContext& context,
     const seal::GaloisKeys& galois_keys,
@@ -1082,6 +1408,123 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares(
     return shares;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+std::vector<std::complex<double>> decode_gpu_ntt_plain(
+    seal::CKKSEncoder& encoder,
+    seal::parms_id_type parms_id,
+    double scale,
+    const std::vector<std::uint64_t>& plain_ntt) {
+    seal::Plaintext plain;
+    plain.resize(plain_ntt.size());
+    std::copy(plain_ntt.begin(), plain_ntt.end(), plain.data());
+    plain.parms_id() = parms_id;
+    plain.scale() = scale;
+    std::vector<std::complex<double>> decoded;
+    encoder.decode(plain, decoded);
+    return decoded;
+}
+
+linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    EustonLayerNormStage& stage) {
+    two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
+    if (runtime) {
+        auto materialized =
+            ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, ciphertexts);
+        return slot_rlwe_to_mpc_shares(
+            context, secret_key, config, materialized, stage);
+    }
+
+    const auto start = Clock::now();
+    seal::CKKSEncoder encoder(context);
+    const std::size_t slots = encoder.slot_count();
+    const std::size_t ct_count = ciphertexts.ciphertexts.size();
+    std::uint64_t seed = config.mask_seed;
+    std::vector<std::vector<double>> p0_slots(
+        ct_count, std::vector<double>(slots, 0.0));
+    std::vector<std::vector<double>> p1_slots(
+        ct_count, std::vector<double>(slots, 0.0));
+    std::vector<std::vector<double>> real_masks(
+        ct_count, std::vector<double>(slots, 0.0));
+    std::vector<std::vector<double>> imag_masks(
+        ct_count, std::vector<double>(slots, 0.0));
+    const std::vector<double> imag_signs =
+        make_x_n_over_2_imag_signs(config.poly_modulus_degree);
+
+    for (std::size_t ct_index = 0; ct_index < ct_count; ct_index += 2) {
+        const std::size_t imag_index = ct_index + 1;
+        const bool has_imag = imag_index < ct_count;
+        for (std::size_t i = 0; i < slots; ++i) {
+            real_masks[ct_index][i] = sample_mask(seed);
+            if (has_imag) {
+                imag_masks[imag_index][i] = sample_mask(seed);
+            }
+        }
+    }
+
+    const std::size_t pair_count = (ct_count + 1) / 2;
+    std::vector<std::uint64_t> pair_comm_bytes(pair_count, 0);
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
+        const std::size_t ct_index = pair * 2;
+        const std::size_t imag_index = ct_index + 1;
+        const bool has_imag = imag_index < ct_count;
+
+        auto packed = ckks_matrix::select_gpu_rlwe_ciphertext(
+            ciphertexts, ct_index);
+        seal::Plaintext mask_plain;
+        encoder.encode(real_masks[ct_index], packed.parms_id, packed.scale,
+                       mask_plain);
+        ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+            context, packed, mask_plain);
+
+        if (has_imag) {
+            auto masked_imag = ckks_matrix::select_gpu_rlwe_ciphertext(
+                ciphertexts, imag_index);
+            seal::Plaintext imag_mask_plain;
+            encoder.encode(imag_masks[imag_index], masked_imag.parms_id,
+                           masked_imag.scale, imag_mask_plain);
+            ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+                context, masked_imag, imag_mask_plain);
+            ckks_matrix::multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+                context, masked_imag, config.poly_modulus_degree / 2);
+            packed = ckks_matrix::add_gpu_rlwe_ciphertexts(
+                context, packed, masked_imag);
+        }
+
+        pair_comm_bytes[pair] =
+            ckks_matrix::gpu_rlwe_ciphertext_uncompressed_bytes(
+                context, packed, 0);
+
+        const auto plain_ntt =
+            ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+                context, secret_key, packed, 0);
+        const auto decoded =
+            decode_gpu_ntt_plain(
+                encoder, packed.parms_id, packed.scale, plain_ntt);
+        for (std::size_t i = 0; i < slots; ++i) {
+            p0_slots[ct_index][i] = decoded[i].real();
+            p1_slots[ct_index][i] = -real_masks[ct_index][i];
+            if (has_imag) {
+                p0_slots[imag_index][i] = imag_signs[i] * decoded[i].imag();
+                p1_slots[imag_index][i] = -imag_masks[imag_index][i];
+            }
+        }
+    }
+    for (std::uint64_t bytes : pair_comm_bytes) {
+        stage.online_comm_bytes += bytes;
+    }
+
+    linear::MpcMatrixShares shares;
+    shares.p0 = unpack_layernorm_slots(p0_slots, config);
+    shares.p1 = unpack_layernorm_slots(p1_slots, config);
+    stage.online_ms = elapsed_ms(start);
+    return shares;
+}
+#endif
+
 void apply_public_affine_inplace(linear::MpcMatrixShares& shares,
                                  const EustonLayerNormConfig& config) {
     if (config.gamma.empty() && config.beta.empty()) {
@@ -1206,6 +1649,65 @@ EustonLayerNormResult run_euston_layernorm(
         result.total_ms = elapsed_ms(total_start);
         return result;
     }
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    if (gpu_nonlinear_eval_enabled()) {
+        auto input_gpu = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(
+            context, input_cts);
+        auto centered_gpu =
+            center_columns_gpu(context, galois_keys, config, input_gpu,
+                               result.he_center);
+        const bool debug = layernorm_debug_enabled();
+        if (debug) {
+            debug_gpu_ciphertext_meta("centered", context, centered_gpu);
+            debug_gpu_ciphertext_plain_stats(
+                "centered", context, secret_key, centered_gpu);
+        }
+
+        auto square_sums_gpu =
+            square_sum_columns_gpu(context, galois_keys, relin_keys, config,
+                                   centered_gpu, result.he_square_sum);
+        if (debug) {
+            debug_gpu_ciphertext_meta("square_sums", context, square_sums_gpu);
+            debug_gpu_ciphertext_plain_stats(
+                "square_sums", context, secret_key, square_sums_gpu);
+        }
+
+        auto roots_gpu =
+            sqrt_denominator_gpu(context, relin_keys, config, square_sums_gpu,
+                                 result.he_sqrt);
+        if (debug) {
+            debug_gpu_ciphertext_meta("roots", context, roots_gpu);
+            debug_gpu_ciphertext_plain_stats(
+                "roots", context, secret_key, roots_gpu);
+        }
+
+        auto inverses_gpu =
+            inverse_denominator_gpu(context, relin_keys, config, roots_gpu,
+                                    result.he_inverse);
+        if (debug) {
+            debug_gpu_ciphertext_meta("inverses", context, inverses_gpu);
+            debug_gpu_ciphertext_plain_stats(
+                "inverses", context, secret_key, inverses_gpu);
+        }
+
+        normalize_gpu_inplace(context, relin_keys, config, inverses_gpu,
+                              centered_gpu, result.he_normalize);
+        if (debug) {
+            debug_gpu_ciphertext_meta("normalized_ct", context, centered_gpu);
+            debug_gpu_ciphertext_plain_stats(
+                "normalized_ct", context, secret_key, centered_gpu);
+        }
+
+        result.normalized_mpc =
+            slot_rlwe_to_mpc_shares_gpu(context, secret_key, config,
+                                        centered_gpu, result.slot_rlwe_to_mpc);
+        apply_public_affine_inplace(result.normalized_mpc, config);
+        result.normalized = open_layernorm_shares(result.normalized_mpc);
+        result.total_ms = elapsed_ms(total_start);
+        return result;
+    }
+#endif
 
     std::vector<seal::Ciphertext> centered =
         center_columns(context, galois_keys, config, input_cts,
