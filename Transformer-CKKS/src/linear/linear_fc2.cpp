@@ -502,10 +502,25 @@ LinearFc2Result run_linear_fc2(
     ckks_matrix::validate_panel_matmul_shape(shape, config.poly_modulus_degree);
 
     LinearFc2Result output;
-    const MpcToCoeffRlweResult input_rlwe = mpc_to_coeff_rlwe(
-        context, public_key, gelu_transposed_shares, rows_per_ct,
-        ckks_scale(config));
-    output.input_mpc_to_coeff_rlwe = input_rlwe.profile;
+    MpcToCoeffRlweResult input_rlwe;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    two_party::GpuCoeffRlweBridgeResult input_gpu_rlwe;
+    const bool use_gpu_input_rlwe = gpu_modpack_rlwe_enabled();
+    if (use_gpu_input_rlwe) {
+        ckks_matrix::SealGpuCkksBackend gpu_backend(
+            context, nullptr, &public_key);
+        input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
+            gpu_backend, gelu_transposed_shares, rows_per_ct,
+            ckks_scale(config));
+        output.input_mpc_to_coeff_rlwe = input_gpu_rlwe.profile;
+    } else
+#endif
+    {
+        input_rlwe = mpc_to_coeff_rlwe(
+            context, public_key, gelu_transposed_shares, rows_per_ct,
+            ckks_scale(config));
+        output.input_mpc_to_coeff_rlwe = input_rlwe.profile;
+    }
 
     if (two_party::active_runtime() &&
         two_party::active_runtime()->is_alice()) {
@@ -528,9 +543,16 @@ LinearFc2Result run_linear_fc2(
     }
 
     ckks_matrix::MlweMatrixCiphertext input_mlwe =
-        ckks_matrix::decompose_rlwe_to_mlwe_timed(
-            context, input_rlwe.ciphertexts, shape, rows_per_ct,
-            &output.input_decomp);
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        use_gpu_input_rlwe
+            ? ckks_matrix::decompose_gpu_rlwe_to_mlwe_timed(
+                  context, input_gpu_rlwe.ciphertexts, shape, rows_per_ct,
+                  &output.input_decomp)
+            :
+#endif
+            ckks_matrix::decompose_rlwe_to_mlwe_timed(
+                context, input_rlwe.ciphertexts, shape, rows_per_ct,
+                &output.input_decomp);
 
     output.projection.ptct.rlwe_to_mlwe_micros =
         output.input_decomp.rlwe_to_mlwe_micros;

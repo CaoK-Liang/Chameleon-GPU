@@ -794,9 +794,38 @@ LinearQkvResult run_linear_qkv(
 
     LinearQkvResult output;
 
-    const MpcToCoeffRlweResult input_rlwe = mpc_to_coeff_rlwe(
-        context, public_key, input_transposed_shares, rows_per_ct, ckks_scale(config));
-    output.input_mpc_to_coeff_rlwe = input_rlwe.profile;
+    MpcToCoeffRlweResult input_rlwe;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    two_party::GpuCoeffRlweBridgeResult input_gpu_rlwe;
+    const bool use_gpu_input_rlwe = gpu_modpack_rlwe_enabled();
+    if (use_gpu_input_rlwe) {
+        ckks_matrix::SealGpuCkksBackend gpu_backend(
+            context, nullptr, &public_key);
+        input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
+            gpu_backend, input_transposed_shares, rows_per_ct,
+            ckks_scale(config));
+        output.input_mpc_to_coeff_rlwe = input_gpu_rlwe.profile;
+    } else
+#endif
+    {
+        input_rlwe = mpc_to_coeff_rlwe(
+            context, public_key, input_transposed_shares, rows_per_ct,
+            ckks_scale(config));
+        output.input_mpc_to_coeff_rlwe = input_rlwe.profile;
+    }
+
+    auto decompose_input = [&](const ckks_matrix::MatmulShape& decomp_shape) {
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        if (use_gpu_input_rlwe) {
+            return ckks_matrix::decompose_gpu_rlwe_to_mlwe_timed(
+                context, input_gpu_rlwe.ciphertexts, decomp_shape,
+                rows_per_ct, &output.shared_input_decomp);
+        }
+#endif
+        return ckks_matrix::decompose_rlwe_to_mlwe_timed(
+            context, input_rlwe.ciphertexts, decomp_shape, rows_per_ct,
+            &output.shared_input_decomp);
+    };
 
     const bool client_receive_only =
         two_party::active_runtime() && two_party::active_runtime()->is_alice();
@@ -809,9 +838,7 @@ LinearQkvResult run_linear_qkv(
                 config.mask_seed ^ 0x51564bULL);
         } else {
             ckks_matrix::MlweMatrixCiphertext input_mlwe =
-                ckks_matrix::decompose_rlwe_to_mlwe_timed(
-                    context, input_rlwe.ciphertexts, stacked_shape, rows_per_ct,
-                    &output.shared_input_decomp);
+                decompose_input(stacked_shape);
             const HostMatrix stacked_weights =
                 stack_qkv_weights(weights, config.hidden_size);
             stack_work = run_projection(
@@ -882,9 +909,7 @@ LinearQkvResult run_linear_qkv(
             config.mask_seed ^ 0x3003ULL);
     } else if (allow_parallel_projections) {
         ckks_matrix::MlweMatrixCiphertext input_mlwe =
-            ckks_matrix::decompose_rlwe_to_mlwe_timed(
-                context, input_rlwe.ciphertexts, shape, rows_per_ct,
-                &output.shared_input_decomp);
+            decompose_input(shape);
         std::exception_ptr q_eptr;
         std::exception_ptr k_eptr;
         std::exception_ptr v_eptr;
@@ -926,9 +951,7 @@ LinearQkvResult run_linear_qkv(
         if (v_eptr) std::rethrow_exception(v_eptr);
     } else {
         ckks_matrix::MlweMatrixCiphertext input_mlwe =
-            ckks_matrix::decompose_rlwe_to_mlwe_timed(
-                context, input_rlwe.ciphertexts, shape, rows_per_ct,
-                &output.shared_input_decomp);
+            decompose_input(shape);
         q_work = run_projection("Q", weights.q_transposed, context, secret_key,
                                 input_mlwe, modpack_switching_keys, shape,
                                 rows_per_ct, config, output.shared_input_decomp,
