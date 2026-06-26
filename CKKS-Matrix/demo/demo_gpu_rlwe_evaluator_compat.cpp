@@ -3,6 +3,7 @@
 #include "seal_gpu_ckks_backend.hpp"
 
 #include <seal/seal.h>
+#include <seal/util/ntt.h>
 
 #include <algorithm>
 #include <cmath>
@@ -167,6 +168,55 @@ void require_plaintext_plus_native_zero(
     std::cout << name << " ok, max_error=" << max_error << '\n';
 }
 
+void require_decoded_slots_close(
+    const std::string& name,
+    const seal::SEALContext& context,
+    ckks_matrix::GpuBackendParmsId parms_id,
+    const ckks_matrix::GpuCkksPlaintext& plain,
+    const std::vector<std::complex<double>>& expected,
+    double tolerance) {
+    seal::Plaintext seal_plain;
+    seal_plain.resize(plain.coeffs.size());
+    std::copy(plain.coeffs.begin(), plain.coeffs.end(), seal_plain.data());
+    seal_plain.parms_id() = ckks_matrix::to_seal_parms_id(parms_id);
+    seal_plain.scale() = plain.scale;
+
+    seal::CKKSEncoder encoder(context);
+    std::vector<std::complex<double>> decoded;
+    encoder.decode(seal_plain, decoded);
+    if (decoded.size() < expected.size()) {
+        throw std::runtime_error(name + " decoded slot count mismatch");
+    }
+
+    double max_error = 0.0;
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        max_error = std::max(max_error, std::abs(decoded[i] - expected[i]));
+    }
+    if (max_error > tolerance) {
+        std::cerr << name << " max_error=" << max_error
+                  << " tolerance=" << tolerance << '\n';
+        std::size_t max_decoded_index = 0;
+        double max_decoded_abs = 0.0;
+        for (std::size_t i = 0; i < decoded.size(); ++i) {
+            const double magnitude = std::abs(decoded[i]);
+            if (magnitude > max_decoded_abs) {
+                max_decoded_abs = magnitude;
+                max_decoded_index = i;
+            }
+        }
+        std::cerr << "  max_decoded slot[" << max_decoded_index
+                  << "]=" << decoded[max_decoded_index]
+                  << " abs=" << max_decoded_abs << '\n';
+        for (std::size_t i = 0; i < std::min<std::size_t>(4, expected.size());
+             ++i) {
+            std::cerr << "  slot[" << i << "] decoded=" << decoded[i]
+                      << " expected=" << expected[i] << '\n';
+        }
+        throw std::runtime_error(name + " decoded error too large");
+    }
+    std::cout << name << " ok, max_error=" << max_error << '\n';
+}
+
 }  // namespace
 
 int main() {
@@ -232,6 +282,50 @@ int main() {
     std::cout << "seal_gpu_backend_encrypt_zero ok, components="
               << zero_components.size() << ", words_per_component="
               << zero_components.front().size() << '\n';
+    std::vector<std::uint64_t> ntt_probe(secret_key_words, 0);
+    for (std::size_t tower = 0; tower < native_level.coeff_moduli.size();
+         ++tower) {
+        const auto modulus = native_level.coeff_moduli[tower];
+        const std::size_t base = tower * native_level.poly_modulus_degree;
+        for (std::size_t coeff = 0; coeff < native_level.poly_modulus_degree;
+             ++coeff) {
+            ntt_probe[base + coeff] =
+                (static_cast<std::uint64_t>(coeff * 17 + tower * 29 + 3) %
+                 modulus);
+        }
+    }
+    const auto native_ntt_probe =
+        native_backend.encode_coefficients(
+            backend_parms_id, ntt_probe, scale, true).coeffs;
+    auto cpu_ntt_probe = ntt_probe;
+    seal::util::ntt_negacyclic_harvey(
+        seal::util::RNSIter(
+            cpu_ntt_probe.data(), native_level.poly_modulus_degree),
+        native_level.coeff_moduli.size(),
+        context_data->small_ntt_tables());
+    require_vector_equal(
+        "native_gpu_backend_encode_coefficients_ntt", native_ntt_probe,
+        cpu_ntt_probe);
+    std::vector<std::complex<double>> slot_values(
+        native_level.poly_modulus_degree / 2, {0.0, 0.0});
+    for (std::size_t i = 0; i < slot_values.size(); ++i) {
+        const double x = static_cast<double>(i);
+        slot_values[i] = {
+            std::sin(x * 0.017 + 0.2) * 0.25,
+            std::cos(x * 0.013 - 0.4) * 0.125};
+    }
+    const auto seal_slots =
+        seal_backend.encode_slots(backend_parms_id, slot_values, scale);
+    const auto native_slots =
+        native_backend.encode_slots(backend_parms_id, slot_values, scale);
+    if (native_slots.parms_id != seal_slots.parms_id ||
+        native_slots.scale != seal_slots.scale ||
+        native_slots.is_ntt_form != seal_slots.is_ntt_form) {
+        throw std::runtime_error("native GPU slot encoder metadata mismatch");
+    }
+    require_decoded_slots_close(
+        "native_gpu_backend_encode_slots", context, backend_parms_id,
+        native_slots, slot_values, 1e-6);
     const auto native_zero_components =
         native_backend.encrypt_zero_rlwe(backend_parms_id, scale);
     if (native_zero_components.size() != 2 ||

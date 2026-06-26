@@ -3,6 +3,11 @@
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 #include "gpu_ckks_core.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -54,6 +59,151 @@ std::mt19937_64 make_encrypt_zero_rng() {
     std::seed_seq seed{
         rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd()};
     return std::mt19937_64(seed);
+}
+
+int get_power_of_two(std::size_t value) {
+    if (value == 0 || (value & (value - 1)) != 0) {
+        return -1;
+    }
+    int result = 0;
+    while (value > 1) {
+        value >>= 1U;
+        ++result;
+    }
+    return result;
+}
+
+std::uint64_t reverse_bits(std::uint64_t value, int bit_count) {
+    std::uint64_t result = 0;
+    for (int i = 0; i < bit_count; ++i) {
+        result <<= 1U;
+        result |= value & 1ULL;
+        value >>= 1U;
+    }
+    return result;
+}
+
+std::complex<double> complex_root(std::size_t degree, std::size_t index) {
+    constexpr double kPi =
+        3.1415926535897932384626433832795028842;
+    index &= degree - 1;
+    auto mirror = [](std::complex<double> value) {
+        return std::complex<double>{value.imag(), value.real()};
+    };
+    if (index <= degree / 8) {
+        return std::polar(
+            1.0, 2.0 * kPi * static_cast<double>(index) /
+                     static_cast<double>(degree));
+    }
+    if (index <= degree / 4) {
+        return mirror(complex_root(degree, degree / 4 - index));
+    }
+    if (index <= degree / 2) {
+        return -std::conj(complex_root(degree, degree / 2 - index));
+    }
+    if (index <= 3 * degree / 4) {
+        return -complex_root(degree, index - degree / 2);
+    }
+    return std::conj(complex_root(degree, degree - index));
+}
+
+std::vector<std::size_t> make_ckks_matrix_reps_index_map(
+    std::size_t degree) {
+    const std::size_t slots = degree / 2;
+    const int log_degree = get_power_of_two(degree);
+    if (log_degree < 0) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot encoder requires power-of-two degree");
+    }
+    std::vector<std::size_t> index_map(degree, 0);
+    std::uint64_t pos = 1;
+    constexpr std::uint64_t generator = 3;
+    const std::uint64_t m = static_cast<std::uint64_t>(degree) << 1U;
+    for (std::size_t i = 0; i < slots; ++i) {
+        const std::uint64_t index1 = (pos - 1) >> 1U;
+        const std::uint64_t index2 = (m - pos - 1) >> 1U;
+        index_map[i] = static_cast<std::size_t>(
+            reverse_bits(index1, log_degree));
+        index_map[slots | i] = static_cast<std::size_t>(
+            reverse_bits(index2, log_degree));
+        pos *= generator;
+        pos &= m - 1;
+    }
+    return index_map;
+}
+
+std::vector<std::complex<double>> make_inverse_root_powers(
+    std::size_t degree) {
+    const int log_degree = get_power_of_two(degree);
+    if (log_degree < 0) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot encoder requires power-of-two degree");
+    }
+    std::vector<std::complex<double>> roots(degree);
+    const std::size_t m = degree << 1U;
+    if (m >= 8) {
+        for (std::size_t i = 1; i < degree; ++i) {
+            roots[i] = std::conj(complex_root(
+                m, static_cast<std::size_t>(
+                       reverse_bits(i - 1, log_degree)) + 1));
+        }
+    } else if (m == 4) {
+        roots[1] = {0.0, -1.0};
+    }
+    return roots;
+}
+
+void transform_from_rev(
+    std::vector<std::complex<double>>& values,
+    const std::vector<std::complex<double>>& roots,
+    double scalar) {
+    const int log_degree = get_power_of_two(values.size());
+    if (log_degree < 0) {
+        throw std::invalid_argument("invalid inverse DWT size");
+    }
+    const std::size_t n = values.size();
+    std::size_t root_index = 0;
+    std::size_t gap = 1;
+    std::size_t m = n >> 1U;
+
+    for (; m > 1; m >>= 1U) {
+        std::size_t offset = 0;
+        for (std::size_t i = 0; i < m; ++i) {
+            const auto r = roots[++root_index];
+            for (std::size_t j = 0; j < gap; ++j) {
+                auto& x = values[offset + j];
+                auto& y = values[offset + gap + j];
+                const auto u = x;
+                const auto v = y;
+                x = u + v;
+                y = (u - v) * r;
+            }
+            offset += gap << 1U;
+        }
+        gap <<= 1U;
+    }
+
+    const auto r = roots[++root_index];
+    const auto scaled_r = r * scalar;
+    for (std::size_t j = 0; j < gap; ++j) {
+        auto& x = values[j];
+        auto& y = values[gap + j];
+        const auto u = x;
+        const auto v = y;
+        x = (u + v) * scalar;
+        y = (u - v) * scaled_r;
+    }
+}
+
+std::uint64_t rounded_magnitude_mod(double magnitude, std::uint64_t modulus) {
+    if (magnitude <= static_cast<double>(
+            std::numeric_limits<std::uint64_t>::max())) {
+        return static_cast<std::uint64_t>(magnitude) % modulus;
+    }
+    const long double reduced = std::fmod(
+        static_cast<long double>(magnitude),
+        static_cast<long double>(modulus));
+    return static_cast<std::uint64_t>(reduced);
 }
 
 }  // namespace
@@ -185,11 +335,68 @@ GpuCkksPlaintext NativeGpuCkksBackend::encode_slots(
     GpuBackendParmsId parms_id,
     const std::vector<std::complex<double>>& values,
     double scale) const {
-    (void)parms_id;
-    (void)values;
-    (void)scale;
-    throw std::logic_error(
-        "native GPU CKKS slot encoder is not implemented yet");
+    const auto& level = require_level(parms_id);
+    if (scale <= 0.0) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot encoder needs a positive scale");
+    }
+    const std::size_t degree = level.poly_modulus_degree;
+    const std::size_t slots = degree / 2;
+    if (values.size() > slots) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot encoder input is too large");
+    }
+
+    std::vector<std::complex<double>> conj_values(degree, {0.0, 0.0});
+    const auto index_map = make_ckks_matrix_reps_index_map(degree);
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        conj_values[index_map[i]] = values[i];
+        conj_values[index_map[i + slots]] = std::conj(values[i]);
+    }
+
+    const double scalar = scale / static_cast<double>(degree);
+    const auto inv_roots = make_inverse_root_powers(degree);
+    transform_from_rev(conj_values, inv_roots, scalar);
+
+    double max_coeff = 0.0;
+    for (const auto& value : conj_values) {
+        max_coeff = std::max(max_coeff, std::fabs(value.real()));
+    }
+    int total_modulus_bits = 0;
+    for (const auto modulus : level.coeff_moduli) {
+        total_modulus_bits +=
+            static_cast<int>(std::floor(std::log2(
+                static_cast<long double>(modulus)))) + 1;
+    }
+    const int max_coeff_bits =
+        static_cast<int>(std::ceil(std::log2(std::max(max_coeff, 1.0)))) + 1;
+    if (max_coeff_bits >= total_modulus_bits) {
+        throw std::invalid_argument(
+            "native GPU CKKS slot encoder values are too large");
+    }
+
+    GpuCkksPlaintext plain;
+    plain.parms_id = parms_id;
+    plain.scale = scale;
+    plain.is_ntt_form = true;
+    plain.coeffs.assign(degree * level.coeff_moduli.size(), 0);
+    for (std::size_t coeff = 0; coeff < degree; ++coeff) {
+        const double rounded = std::round(conj_values[coeff].real());
+        const bool is_negative = std::signbit(rounded);
+        const double magnitude = std::fabs(rounded);
+        for (std::size_t tower = 0; tower < level.coeff_moduli.size();
+             ++tower) {
+            const std::uint64_t modulus = level.coeff_moduli[tower];
+            std::uint64_t residue =
+                rounded_magnitude_mod(magnitude, modulus);
+            if (is_negative && residue != 0) {
+                residue = modulus - residue;
+            }
+            plain.coeffs[tower * degree + coeff] = residue;
+        }
+    }
+    gpu::gpu_forward_seal_ntt_inplace(gpu_context(parms_id), plain.coeffs);
+    return plain;
 }
 
 std::vector<std::vector<std::uint64_t>> NativeGpuCkksBackend::encrypt_zero_rlwe(
