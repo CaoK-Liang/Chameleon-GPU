@@ -1,5 +1,8 @@
 #pragma once
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+#include "algorithm2.hpp"
+#endif
 #include "matrix.hpp"
 
 #include <cstddef>
@@ -71,6 +74,26 @@ std::vector<seal::Ciphertext> rlwe_batch_ccmm_right_transposed(
     const std::vector<seal::Ciphertext> &right_transposed_columns,
     std::size_t matrix_dim,
     RlweBatchCcmmStats *stats = nullptr);
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const seal::RelinKeys &relin_keys,
+    const std::vector<seal::Ciphertext> &left_columns,
+    const std::vector<seal::Ciphertext> &right_columns,
+    std::size_t matrix_dim,
+    RlweBatchCcmmStats *stats = nullptr);
+
+GpuPackedRlweCiphertexts rlwe_batch_ccmm_right_transposed_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const seal::RelinKeys &relin_keys,
+    const std::vector<seal::Ciphertext> &left_columns,
+    const std::vector<seal::Ciphertext> &right_transposed_columns,
+    std::size_t matrix_dim,
+    RlweBatchCcmmStats *stats = nullptr);
+#endif
 
 std::vector<std::vector<std::vector<double>>> rlwe_decrypt_rk_matrix_columns(
     const seal::SEALContext &context,

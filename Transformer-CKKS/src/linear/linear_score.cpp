@@ -534,6 +534,10 @@ bool gpu_sinc_to_mpc_enabled() {
     return env_enabled_or_default("HIPPO_CUDA_SINC_TO_MPC", true);
 }
 
+bool gpu_rlwe_batch_ccmm_enabled() {
+    return env_enabled_or_default("HIPPO_CUDA_RLWE_BATCH_CCMM", true);
+}
+
 bool should_use_gpu_sinc_to_mpc(
     const std::vector<seal::Ciphertext>& columns) {
     if (!gpu_sinc_to_mpc_enabled()) {
@@ -1117,29 +1121,49 @@ LinearScoreResult run_linear_score(
         add_profile(result.mpc_to_sinc, right_ct.profile);
 
         std::vector<seal::Ciphertext> product_ct;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        ckks_matrix::GpuPackedRlweCiphertexts product_gpu_ct;
+#endif
         if (!(two_party::active_runtime() &&
               two_party::active_runtime()->is_alice())) {
             const auto ccmm_start = Clock::now();
-            product_ct =
-                config.pretranspose_right_mpc
-                    ? ckks_matrix::rlwe_batch_ccmm_right_transposed(
-                          context, galois_keys, relin_keys, left_ct.columns,
-                          right_ct.columns, config.block_dim, &chunk.ccmm_stats)
-                    : ckks_matrix::rlwe_batch_ccmm(
-                          context, galois_keys, relin_keys, left_ct.columns,
-                          right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+            bool used_gpu_ccmm = false;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+            if (gpu_rlwe_batch_ccmm_enabled()) {
+                product_gpu_ct =
+                    config.pretranspose_right_mpc
+                        ? ckks_matrix::rlwe_batch_ccmm_right_transposed_gpu(
+                              context, galois_keys, relin_keys, left_ct.columns,
+                              right_ct.columns, config.block_dim, &chunk.ccmm_stats)
+                        : ckks_matrix::rlwe_batch_ccmm_gpu(
+                              context, galois_keys, relin_keys, left_ct.columns,
+                              right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+                used_gpu_ccmm = true;
+            }
+#endif
+            if (!used_gpu_ccmm) {
+                product_ct =
+                    config.pretranspose_right_mpc
+                        ? ckks_matrix::rlwe_batch_ccmm_right_transposed(
+                              context, galois_keys, relin_keys, left_ct.columns,
+                              right_ct.columns, config.block_dim, &chunk.ccmm_stats)
+                        : ckks_matrix::rlwe_batch_ccmm(
+                              context, galois_keys, relin_keys, left_ct.columns,
+                              right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+            }
             chunk.ccmm_ms = elapsed_ms(ccmm_start);
             result.total_ccmm_ms += chunk.ccmm_ms;
         }
 
         MpcComplexSincShares product_shares =
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-            should_use_gpu_sinc_to_mpc(product_ct)
+            (should_use_gpu_sinc_to_mpc(product_ct) ||
+             !product_gpu_ct.ciphertexts.empty())
                 ? [&]() {
-                      ckks_matrix::GpuPackedRlweCiphertexts product_gpu_ct;
                       two_party::TwoPartyRuntime* runtime =
                           two_party::active_runtime();
-                      if (!runtime || !runtime->is_alice()) {
+                      if (product_gpu_ct.ciphertexts.empty() &&
+                          (!runtime || !runtime->is_alice())) {
                           product_gpu_ct =
                               ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(
                                   context, product_ct);

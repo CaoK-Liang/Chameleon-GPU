@@ -4,6 +4,10 @@
 #if defined(CKKS_MATRIX_USE_CUDA_PPMM)
 #include "cuda_ppmm.hpp"
 #endif
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+#include "gpu_ckks_context.hpp"
+#include "gpu_ckks_core.hpp"
+#endif
 #include "modular_arith.hpp"
 #include "seal_compat.hpp"
 #include "seal_helpers.hpp"
@@ -17,6 +21,7 @@
 #include <cmath>
 #include <complex>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -871,6 +876,82 @@ std::vector<seal::Ciphertext> combine_and_rescale(
     return columns;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+gpu::GpuCkksContext make_gpu_context_for_parms(
+    const seal::SEALContext &context,
+    seal::parms_id_type parms_id) {
+    const auto &data = context_data_for(context, parms_id);
+    std::vector<std::uint64_t> moduli;
+    moduli.reserve(data.parms().coeff_modulus().size());
+    for (const auto &modulus : data.parms().coeff_modulus()) {
+        moduli.push_back(modulus.value());
+    }
+    return gpu::make_gpu_ckks_context_from_moduli(
+        data.parms().poly_modulus_degree(), moduli);
+}
+
+std::vector<std::uint64_t> rk_matrix_column_to_ntt_poly(
+    const seal::SEALContext &context,
+    const RkMatrix &matrix,
+    std::size_t col) {
+    if (col >= matrix.dim) {
+        throw std::out_of_range("RkMatrix column out of range");
+    }
+    const auto &data = context_data_for(context, matrix.parms_id);
+    const std::size_t ring_degree = data.parms().poly_modulus_degree();
+    const std::size_t tower_count = data.parms().coeff_modulus().size();
+    if (matrix.towers.size() != tower_count) {
+        throw std::invalid_argument("RkMatrix tower count mismatch");
+    }
+    std::vector<std::uint64_t> poly(tower_count * ring_degree, 0);
+    for (std::size_t tower = 0; tower < tower_count; ++tower) {
+        const std::size_t tower_base = tower * ring_degree;
+        for (std::size_t row = 0; row < matrix.dim; ++row) {
+            for (std::size_t h = 0; h < matrix.subring_degree; ++h) {
+                poly[tower_base + row + h * matrix.dim] =
+                    matrix.towers[tower][rk_index(matrix, row, col, h)];
+            }
+        }
+    }
+    transform_poly_to_ntt_inplace(context, matrix.parms_id, poly.data());
+    return poly;
+}
+
+GpuPackedRlweCiphertexts combine_and_rescale_gpu(
+    const seal::SEALContext &context,
+    const RkMatrix &d0,
+    const RkMatrix &d1,
+    const RkMatrix &d2,
+    const RkMatrix &e0,
+    const RkMatrix &e1,
+    double scale) {
+    RkMatrix b = add_rk_matrix(context, d0, e0);
+    RkMatrix a = add_rk_matrix(context, add_rk_matrix(context, d1, d2), e1);
+    if (b.dim != a.dim || b.subring_degree != a.subring_degree ||
+        b.parms_id != a.parms_id) {
+        throw std::invalid_argument("GPU CCMM final component shape mismatch");
+    }
+
+    auto gpu_context = make_gpu_context_for_parms(context, b.parms_id);
+    GpuPackedRlweCiphertexts packed;
+    packed.parms_id = b.parms_id;
+    packed.scale = scale;
+    packed.ciphertexts.reserve(b.dim);
+    for (std::size_t col = 0; col < b.dim; ++col) {
+        std::vector<std::vector<std::uint64_t>> components;
+        components.reserve(2);
+        components.push_back(rk_matrix_column_to_ntt_poly(context, b, col));
+        components.push_back(rk_matrix_column_to_ntt_poly(context, a, col));
+        auto device_ciphertext = gpu::gpu_upload_rlwe_ciphertext(
+            gpu_context, components, true, scale);
+        packed.ciphertexts.push_back(
+            std::make_shared<gpu::GpuDeviceRlweCiphertext>(
+                std::move(device_ciphertext)));
+    }
+    return rescale_gpu_rlwe_ciphertexts_to_next(context, packed);
+}
+#endif
+
 RlweBatchCcmmPrecision compare_batch_matrices(
     const std::vector<HostMatrix> &reference,
     const std::vector<HostMatrix> &actual) {
@@ -1452,6 +1533,130 @@ std::vector<seal::Ciphertext> rlwe_batch_ccmm_right_transposed(
     }
     return result;
 }
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const seal::RelinKeys &relin_keys,
+    const std::vector<seal::Ciphertext> &left_columns,
+    const std::vector<seal::Ciphertext> &right_columns,
+    std::size_t matrix_dim,
+    RlweBatchCcmmStats *stats) {
+    validate_columns(context, left_columns, matrix_dim);
+    validate_columns(context, right_columns, matrix_dim);
+    if (left_columns.front().parms_id() != right_columns.front().parms_id()) {
+        throw std::invalid_argument("left and right ciphertext matrices must have same level");
+    }
+    const double product_scale =
+        left_columns.front().scale() * right_columns.front().scale();
+
+    RlweBatchCcmmStats local_stats;
+    RkMatrix b_left = component_to_rk_matrix(context, left_columns, matrix_dim, 0);
+    RkMatrix a_left = component_to_rk_matrix(context, left_columns, matrix_dim, 1);
+    RkMatrix b_right = component_to_rk_matrix(context, right_columns, matrix_dim, 0);
+    RkMatrix a_right = component_to_rk_matrix(context, right_columns, matrix_dim, 1);
+
+    auto start = Clock::now();
+    auto [b_right_row, a_right_row] =
+        cmt_column_to_row(context, galois_keys, b_right, a_right,
+                          right_columns.front().scale());
+    auto after_right_cmt = Clock::now();
+
+    RkMatrix c00 = multiply_rk_matrix(context, b_left, b_right_row);
+    RkMatrix c01 = multiply_rk_matrix(context, b_left, a_right_row);
+    RkMatrix c10 = multiply_rk_matrix(context, a_left, b_right_row);
+    RkMatrix c11 = multiply_rk_matrix(context, a_left, a_right_row);
+    auto after_ppmm = Clock::now();
+
+    auto [d0, d1] =
+        cmt_row_to_column(context, galois_keys, c00, c01, product_scale);
+    auto after_first_cmt = Clock::now();
+    auto [d2, d3] =
+        cmt_row_to_column(context, galois_keys, c10, c11, product_scale);
+    auto after_second_cmt = Clock::now();
+
+    auto [e0, e1] = relinearize_d3(context, relin_keys, d3, product_scale);
+    auto after_relin = Clock::now();
+
+    auto result = combine_and_rescale_gpu(
+        context, d0, d1, d2, e0, e1, product_scale);
+    auto after_rescale = Clock::now();
+
+    local_stats.right_cmt_ms = elapsed_ms(start, after_right_cmt);
+    local_stats.ppmm_ms = elapsed_ms(after_right_cmt, after_ppmm);
+    local_stats.first_result_cmt_ms = elapsed_ms(after_ppmm, after_first_cmt);
+    local_stats.second_result_cmt_ms = elapsed_ms(after_first_cmt, after_second_cmt);
+    local_stats.relin_ms = elapsed_ms(after_second_cmt, after_relin);
+    local_stats.combine_rescale_ms = elapsed_ms(after_relin, after_rescale);
+    if (stats) {
+        *stats = local_stats;
+    }
+    return result;
+}
+
+GpuPackedRlweCiphertexts rlwe_batch_ccmm_right_transposed_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const seal::RelinKeys &relin_keys,
+    const std::vector<seal::Ciphertext> &left_columns,
+    const std::vector<seal::Ciphertext> &right_transposed_columns,
+    std::size_t matrix_dim,
+    RlweBatchCcmmStats *stats) {
+    validate_columns(context, left_columns, matrix_dim);
+    validate_columns(context, right_transposed_columns, matrix_dim);
+    if (left_columns.front().parms_id() != right_transposed_columns.front().parms_id()) {
+        throw std::invalid_argument(
+            "left and right-transposed ciphertext matrices must have same level");
+    }
+    const double product_scale =
+        left_columns.front().scale() * right_transposed_columns.front().scale();
+
+    RlweBatchCcmmStats local_stats;
+    RkMatrix b_left = component_to_rk_matrix(context, left_columns, matrix_dim, 0);
+    RkMatrix a_left = component_to_rk_matrix(context, left_columns, matrix_dim, 1);
+    RkMatrix b_right_transposed =
+        component_to_rk_matrix(context, right_transposed_columns, matrix_dim, 0);
+    RkMatrix a_right_transposed =
+        component_to_rk_matrix(context, right_transposed_columns, matrix_dim, 1);
+
+    auto start = Clock::now();
+    RkMatrix b_right_row = transpose_rk_matrix(b_right_transposed);
+    RkMatrix a_right_row = transpose_rk_matrix(a_right_transposed);
+    auto after_right_layout = Clock::now();
+
+    RkMatrix c00 = multiply_rk_matrix(context, b_left, b_right_row);
+    RkMatrix c01 = multiply_rk_matrix(context, b_left, a_right_row);
+    RkMatrix c10 = multiply_rk_matrix(context, a_left, b_right_row);
+    RkMatrix c11 = multiply_rk_matrix(context, a_left, a_right_row);
+    auto after_ppmm = Clock::now();
+
+    auto [d0, d1] =
+        cmt_row_to_column(context, galois_keys, c00, c01, product_scale);
+    auto after_first_cmt = Clock::now();
+    auto [d2, d3] =
+        cmt_row_to_column(context, galois_keys, c10, c11, product_scale);
+    auto after_second_cmt = Clock::now();
+
+    auto [e0, e1] = relinearize_d3(context, relin_keys, d3, product_scale);
+    auto after_relin = Clock::now();
+
+    auto result = combine_and_rescale_gpu(
+        context, d0, d1, d2, e0, e1, product_scale);
+    auto after_rescale = Clock::now();
+
+    local_stats.right_cmt_ms = elapsed_ms(start, after_right_layout);
+    local_stats.ppmm_ms = elapsed_ms(after_right_layout, after_ppmm);
+    local_stats.first_result_cmt_ms = elapsed_ms(after_ppmm, after_first_cmt);
+    local_stats.second_result_cmt_ms = elapsed_ms(after_first_cmt, after_second_cmt);
+    local_stats.relin_ms = elapsed_ms(after_second_cmt, after_relin);
+    local_stats.combine_rescale_ms = elapsed_ms(after_relin, after_rescale);
+    if (stats) {
+        *stats = local_stats;
+    }
+    return result;
+}
+#endif
 
 RlweBatchCcmmProbeReport rlwe_batch_ccmm_precision_probe(
     const seal::SEALContext &context,
