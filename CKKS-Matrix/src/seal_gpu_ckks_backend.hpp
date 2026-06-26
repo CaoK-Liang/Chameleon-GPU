@@ -12,6 +12,7 @@ namespace ckks_matrix {
 
 GpuBackendParmsId to_gpu_backend_parms_id(seal::parms_id_type parms_id);
 seal::parms_id_type to_seal_parms_id(GpuBackendParmsId parms_id);
+std::uint64_t seal_ckks_slot_generator() noexcept;
 
 class SealGpuCkksBackend final : public GpuCkksBackend {
 public:

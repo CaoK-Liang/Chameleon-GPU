@@ -13,6 +13,7 @@ struct NativeGpuCkksLevelSpec {
     std::size_t poly_modulus_degree = 0;
     std::vector<std::uint64_t> coeff_moduli;
     std::size_t chain_index = 0;
+    std::uint64_t slot_generator = 3;
 };
 
 class NativeGpuCkksBackend final : public GpuCkksBackend {

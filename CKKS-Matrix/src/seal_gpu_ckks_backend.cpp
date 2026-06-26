@@ -3,6 +3,8 @@
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 #include "gpu_ckks_core.hpp"
 
+#include <seal/version.h>
+
 #include <algorithm>
 #include <sstream>
 #include <stdexcept>
@@ -62,6 +64,17 @@ seal::parms_id_type to_seal_parms_id(GpuBackendParmsId parms_id) {
     return result;
 }
 
+std::uint64_t seal_ckks_slot_generator() noexcept {
+#if defined(TRANSFORMER_CKKS_USE_EUSTON_SEAL_BS)
+    return 5;
+#elif defined(SEAL_VERSION_MAJOR) && defined(SEAL_VERSION_MINOR) && \
+    (SEAL_VERSION_MAJOR == 4) && (SEAL_VERSION_MINOR <= 1)
+    return 5;
+#else
+    return 3;
+#endif
+}
+
 SealGpuCkksBackend::SealGpuCkksBackend(
     const seal::SEALContext& context,
     const seal::SecretKey* secret_key,
@@ -96,6 +109,7 @@ GpuCkksLevelInfo SealGpuCkksBackend::level_info(GpuBackendParmsId parms_id) cons
     info.poly_modulus_degree = data.parms().poly_modulus_degree();
     info.coeff_moduli = coeff_moduli_for(data);
     info.chain_index = data.chain_index();
+    info.slot_generator = seal_ckks_slot_generator();
     return info;
 }
 

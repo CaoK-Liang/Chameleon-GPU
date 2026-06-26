@@ -225,6 +225,133 @@ void require_decoded_slots_close(
     std::cout << name << " ok, max_error=" << max_error << '\n';
 }
 
+std::vector<std::complex<double>> decode_ntt_plain(
+    const seal::SEALContext& context,
+    ckks_matrix::GpuBackendParmsId parms_id,
+    double scale,
+    const std::vector<std::uint64_t>& plain_ntt) {
+    seal::Plaintext plain;
+    plain.resize(plain_ntt.size());
+    std::copy(plain_ntt.begin(), plain_ntt.end(), plain.data());
+    plain.parms_id() = ckks_matrix::to_seal_parms_id(parms_id);
+    plain.scale() = scale;
+    seal::CKKSEncoder encoder(context);
+    std::vector<std::complex<double>> decoded;
+    encoder.decode(plain, decoded);
+    return decoded;
+}
+
+std::vector<double> make_half_pack_imag_signs(std::size_t ring_degree) {
+    const std::size_t slots = ring_degree / 2;
+    const std::uint64_t m = static_cast<std::uint64_t>(ring_degree) << 1U;
+    const std::uint64_t generator = ckks_matrix::seal_ckks_slot_generator();
+    std::uint64_t pos = 1;
+    std::vector<double> signs(slots, 1.0);
+    for (std::size_t i = 0; i < slots; ++i) {
+        signs[i] = (pos % 4 == 1) ? 1.0 : -1.0;
+        pos = (pos * generator) % m;
+    }
+    return signs;
+}
+
+std::uint64_t splitmix64_for_test(std::uint64_t& state) {
+    std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+double sample_unit_mask_for_test(std::uint64_t& state) {
+    const std::uint64_t bits = splitmix64_for_test(state);
+    const int centered = static_cast<int>(bits % 2000001ULL) - 1000000;
+    return static_cast<double>(centered) / 1000000.0;
+}
+
+void require_half_packed_bridge_close(
+    const std::string& name,
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuCkksBackend& backend,
+    const seal::PublicKey& public_key,
+    ckks_matrix::GpuBackendParmsId parms_id,
+    const std::vector<double>& real_values,
+    const std::vector<double>& imag_values,
+    const std::vector<double>& real_masks,
+    const std::vector<double>& imag_masks,
+    double scale,
+    double tolerance) {
+    if (real_values.size() != imag_values.size() ||
+        real_values.size() != real_masks.size() ||
+        real_values.size() != imag_masks.size()) {
+        throw std::invalid_argument("half-packed test vector size mismatch");
+    }
+    const auto level = backend.level_info(parms_id);
+    const std::size_t slots = level.poly_modulus_degree / 2;
+    if (real_values.size() != slots) {
+        throw std::invalid_argument("half-packed test slot count mismatch");
+    }
+
+    seal::CKKSEncoder encoder(context);
+    seal::Encryptor encryptor(context, public_key);
+    seal::Plaintext real_plain;
+    seal::Plaintext imag_plain;
+    encoder.encode(real_values, ckks_matrix::to_seal_parms_id(parms_id),
+                   scale, real_plain);
+    encoder.encode(imag_values, ckks_matrix::to_seal_parms_id(parms_id),
+                   scale, imag_plain);
+    seal::Ciphertext real_ct;
+    seal::Ciphertext imag_ct;
+    encryptor.encrypt(real_plain, real_ct);
+    encryptor.encrypt(imag_plain, imag_ct);
+    auto gpu_pair = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(
+        context, {real_ct, imag_ct});
+
+    auto packed = ckks_matrix::select_gpu_rlwe_ciphertext(gpu_pair, 0);
+    std::vector<std::complex<double>> real_mask_slots(slots);
+    std::vector<std::complex<double>> imag_mask_slots(slots);
+    for (std::size_t i = 0; i < slots; ++i) {
+        real_mask_slots[i] = {real_masks[i], 0.0};
+        imag_mask_slots[i] = {imag_masks[i], 0.0};
+    }
+    const auto real_mask_plain =
+        backend.encode_slots(parms_id, real_mask_slots, scale);
+    ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+        backend, packed, real_mask_plain);
+
+    auto masked_imag = ckks_matrix::select_gpu_rlwe_ciphertext(gpu_pair, 1);
+    const auto imag_mask_plain =
+        backend.encode_slots(parms_id, imag_mask_slots, scale);
+    ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+        backend, masked_imag, imag_mask_plain);
+    ckks_matrix::multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+        backend, masked_imag, level.poly_modulus_degree / 2);
+    packed = ckks_matrix::add_gpu_rlwe_ciphertexts(
+        backend, packed, masked_imag);
+
+    const auto plain_ntt = ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+        backend, parms_id, *packed.ciphertexts.front());
+    const auto decoded = decode_ntt_plain(context, parms_id, scale, plain_ntt);
+    const auto imag_signs =
+        make_half_pack_imag_signs(level.poly_modulus_degree);
+
+    double max_error = 0.0;
+    for (std::size_t i = 0; i < slots; ++i) {
+        const double opened_real = decoded[i].real() - real_masks[i];
+        const double opened_imag =
+            imag_signs[i] * decoded[i].imag() - imag_masks[i];
+        max_error = std::max(
+            max_error, std::abs(opened_real - real_values[i]));
+        max_error = std::max(
+            max_error, std::abs(opened_imag - imag_values[i]));
+    }
+    if (max_error > tolerance) {
+        std::cerr << name << " max_error=" << max_error
+                  << " tolerance=" << tolerance
+                  << " first_decoded=" << decoded.front() << '\n';
+        throw std::runtime_error(name + " half-packed bridge mismatch");
+    }
+    std::cout << name << " ok, max_error=" << max_error << '\n';
+}
+
 ckks_matrix::NativeGpuCkksBackend make_native_backend_from_context(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key) {
@@ -242,6 +369,7 @@ ckks_matrix::NativeGpuCkksBackend make_native_backend_from_context(
         level.poly_modulus_degree =
             context_data->parms().poly_modulus_degree();
         level.chain_index = context_data->chain_index();
+        level.slot_generator = ckks_matrix::seal_ckks_slot_generator();
         for (const auto& modulus : context_data->parms().coeff_modulus()) {
             level.coeff_moduli.push_back(modulus.value());
         }
@@ -305,6 +433,7 @@ int main() {
     native_level.coeff_moduli =
         ckks_matrix::coeff_moduli(context, gpu_lhs.parms_id);
     native_level.chain_index = context_data->chain_index();
+    native_level.slot_generator = ckks_matrix::seal_ckks_slot_generator();
     ckks_matrix::NativeGpuCkksBackend native_backend(
         {native_level}, backend_parms_id);
     const std::size_t secret_key_words =
@@ -552,6 +681,74 @@ int main() {
                 "native_gpu_backend_decrypt_ntt_softmax_like",
                 native_decrypted, seal_decrypted);
         }
+        auto last_context_data = softmax_context.first_context_data();
+        while (last_context_data && last_context_data->next_context_data()) {
+            last_context_data = last_context_data->next_context_data();
+        }
+        if (!last_context_data) {
+            throw std::runtime_error("softmax-like context has no last level");
+        }
+        const auto last_parms_id =
+            ckks_matrix::to_gpu_backend_parms_id(
+                last_context_data->parms_id());
+        const std::size_t half_pack_slots =
+            last_context_data->parms().poly_modulus_degree() / 2;
+        std::vector<double> real_values(half_pack_slots, 0.0);
+        std::vector<double> imag_values(half_pack_slots, 0.0);
+        std::vector<double> real_masks(half_pack_slots, 0.0);
+        std::vector<double> imag_masks(half_pack_slots, 0.0);
+        std::uint64_t mask_seed = 0x455553544f4e4d50ULL;
+        for (std::size_t i = 0; i < half_pack_slots; ++i) {
+            const double x = static_cast<double>(i);
+            real_values[i] = std::sin(x * 0.003 + 0.2) * 0.025;
+            imag_values[i] = std::cos(x * 0.004 - 0.1) * 0.02;
+            real_masks[i] = sample_unit_mask_for_test(mask_seed);
+            imag_masks[i] = sample_unit_mask_for_test(mask_seed);
+        }
+        const double half_pack_scale = std::pow(2.0, 42.0011);
+        std::vector<std::complex<double>> real_mask_slots(
+            half_pack_slots, {0.0, 0.0});
+        std::vector<std::complex<double>> imag_mask_slots(
+            half_pack_slots, {0.0, 0.0});
+        for (std::size_t i = 0; i < half_pack_slots; ++i) {
+            real_mask_slots[i] = {real_masks[i], 0.0};
+            imag_mask_slots[i] = {imag_masks[i], 0.0};
+        }
+        require_decoded_slots_close(
+            "native_gpu_backend_encode_softmax_real_mask_2p42",
+            softmax_context, last_parms_id,
+            softmax_native_backend.encode_slots(
+                last_parms_id, real_mask_slots, half_pack_scale),
+            real_mask_slots, 1e-6);
+        require_decoded_slots_close(
+            "native_gpu_backend_encode_softmax_imag_mask_2p42",
+            softmax_context, last_parms_id,
+            softmax_native_backend.encode_slots(
+                last_parms_id, imag_mask_slots, half_pack_scale),
+            imag_mask_slots, 1e-6);
+        const double observed_softmax_scale = 4.40144586655144238e+12;
+        require_decoded_slots_close(
+            "native_gpu_backend_encode_softmax_real_mask_observed_scale",
+            softmax_context, last_parms_id,
+            softmax_native_backend.encode_slots(
+                last_parms_id, real_mask_slots, observed_softmax_scale),
+            real_mask_slots, 1e-6);
+        require_decoded_slots_close(
+            "native_gpu_backend_encode_softmax_imag_mask_observed_scale",
+            softmax_context, last_parms_id,
+            softmax_native_backend.encode_slots(
+                last_parms_id, imag_mask_slots, observed_softmax_scale),
+            imag_mask_slots, 1e-6);
+        require_half_packed_bridge_close(
+            "seal_gpu_backend_half_packed_bridge", softmax_context,
+            softmax_seal_backend, softmax_public_key, last_parms_id,
+            real_values, imag_values, real_masks, imag_masks,
+            half_pack_scale, 1e-5);
+        require_half_packed_bridge_close(
+            "native_gpu_backend_half_packed_bridge", softmax_context,
+            softmax_native_backend, softmax_public_key, last_parms_id,
+            real_values, imag_values, real_masks, imag_masks,
+            half_pack_scale, 1e-5);
     }
 
     std::cout << "GPU RLWE evaluator compatibility checks passed.\n";

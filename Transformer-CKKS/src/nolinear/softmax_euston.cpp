@@ -270,6 +270,33 @@ std::vector<HostMatrix> open_mpc_scores(
     return out;
 }
 
+double max_abs_score_diff(const linear::MpcScoreShares& lhs,
+                          const linear::MpcScoreShares& rhs) {
+    const std::vector<HostMatrix> lhs_open = open_mpc_scores(lhs);
+    const std::vector<HostMatrix> rhs_open = open_mpc_scores(rhs);
+    if (lhs_open.size() != rhs_open.size()) {
+        throw std::invalid_argument("score diff head count mismatch");
+    }
+    double max_diff = 0.0;
+    for (std::size_t head = 0; head < lhs_open.size(); ++head) {
+        if (lhs_open[head].size() != rhs_open[head].size()) {
+            throw std::invalid_argument("score diff row count mismatch");
+        }
+        for (std::size_t row = 0; row < lhs_open[head].size(); ++row) {
+            if (lhs_open[head][row].size() != rhs_open[head][row].size()) {
+                throw std::invalid_argument("score diff column count mismatch");
+            }
+            for (std::size_t col = 0; col < lhs_open[head][row].size(); ++col) {
+                max_diff = std::max(
+                    max_diff,
+                    std::abs(lhs_open[head][row][col] -
+                             rhs_open[head][row][col]));
+            }
+        }
+    }
+    return max_diff;
+}
+
 bool softmax_debug_enabled() {
     return std::getenv("TRANSFORMER_CKKS_SOFTMAX_DEBUG") != nullptr;
 }
@@ -1625,13 +1652,27 @@ EustonSoftmaxResult run_euston_softmax(
             result.he_normalize);
         debug_gpu_ciphertext_sample("after normalize", context, secret_key,
                                     exp_gpu);
-        result.probabilities_mpc = gpu_backend
-            ? slot_rlwe_to_mpc_shares_gpu(
-                  context, *gpu_backend, config, exp_gpu,
-                  result.slot_rlwe_to_mpc)
-            : slot_rlwe_to_mpc_shares_gpu(
-                  context, secret_key, config, exp_gpu,
-                  result.slot_rlwe_to_mpc);
+        if (gpu_backend) {
+            result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+                context, *gpu_backend, config, exp_gpu,
+                result.slot_rlwe_to_mpc);
+            if (!two_party::active_runtime() &&
+                env_enabled_or_default("HIPPO_NATIVE_BRIDGE_COMPARE", false)) {
+                EustonSoftmaxStage seal_stage;
+                const auto seal_mpc = slot_rlwe_to_mpc_shares_gpu(
+                    context, secret_key, config, exp_gpu, seal_stage);
+                std::cerr
+                    << "[softmax-native-bridge] backend="
+                    << gpu_backend->backend_name()
+                    << " max_abs_open_diff_vs_seal_adapter="
+                    << max_abs_score_diff(result.probabilities_mpc, seal_mpc)
+                    << '\n';
+            }
+        } else {
+            result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+                context, secret_key, config, exp_gpu,
+                result.slot_rlwe_to_mpc);
+        }
         result.probabilities = open_mpc_scores(result.probabilities_mpc);
         result.total_ms = elapsed_ms(total_start);
         return result;
@@ -1724,13 +1765,27 @@ EustonSoftmaxResult run_euston_softmax_mpc(
             result.he_normalize);
         debug_gpu_ciphertext_sample("after normalize", context, secret_key,
                                     exp_gpu);
-        result.probabilities_mpc = gpu_backend
-            ? slot_rlwe_to_mpc_shares_gpu(
-                  context, *gpu_backend, config, exp_gpu,
-                  result.slot_rlwe_to_mpc)
-            : slot_rlwe_to_mpc_shares_gpu(
-                  context, secret_key, config, exp_gpu,
-                  result.slot_rlwe_to_mpc);
+        if (gpu_backend) {
+            result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+                context, *gpu_backend, config, exp_gpu,
+                result.slot_rlwe_to_mpc);
+            if (!two_party::active_runtime() &&
+                env_enabled_or_default("HIPPO_NATIVE_BRIDGE_COMPARE", false)) {
+                EustonSoftmaxStage seal_stage;
+                const auto seal_mpc = slot_rlwe_to_mpc_shares_gpu(
+                    context, secret_key, config, exp_gpu, seal_stage);
+                std::cerr
+                    << "[softmax-native-bridge] backend="
+                    << gpu_backend->backend_name()
+                    << " max_abs_open_diff_vs_seal_adapter="
+                    << max_abs_score_diff(result.probabilities_mpc, seal_mpc)
+                    << '\n';
+            }
+        } else {
+            result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+                context, secret_key, config, exp_gpu,
+                result.slot_rlwe_to_mpc);
+        }
         result.probabilities = open_mpc_scores(result.probabilities_mpc);
         result.total_ms = elapsed_ms(total_start);
         return result;

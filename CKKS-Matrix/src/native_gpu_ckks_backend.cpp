@@ -108,7 +108,8 @@ std::complex<double> complex_root(std::size_t degree, std::size_t index) {
 }
 
 std::vector<std::size_t> make_ckks_matrix_reps_index_map(
-    std::size_t degree) {
+    std::size_t degree,
+    std::uint64_t generator) {
     const std::size_t slots = degree / 2;
     const int log_degree = get_power_of_two(degree);
     if (log_degree < 0) {
@@ -117,7 +118,6 @@ std::vector<std::size_t> make_ckks_matrix_reps_index_map(
     }
     std::vector<std::size_t> index_map(degree, 0);
     std::uint64_t pos = 1;
-    constexpr std::uint64_t generator = 3;
     const std::uint64_t m = static_cast<std::uint64_t>(degree) << 1U;
     for (std::size_t i = 0; i < slots; ++i) {
         const std::uint64_t index1 = (pos - 1) >> 1U;
@@ -235,11 +235,16 @@ NativeGpuCkksBackend::NativeGpuCkksBackend(
         if (spec.poly_modulus_degree == 0 || spec.coeff_moduli.empty()) {
             throw std::invalid_argument("Native GPU CKKS level has invalid shape");
         }
+        if ((spec.slot_generator & 1ULL) == 0ULL) {
+            throw std::invalid_argument(
+                "Native GPU CKKS level needs an odd slot generator");
+        }
         GpuCkksLevelInfo info;
         info.parms_id = spec.parms_id;
         info.poly_modulus_degree = spec.poly_modulus_degree;
         info.coeff_moduli = spec.coeff_moduli;
         info.chain_index = spec.chain_index;
+        info.slot_generator = spec.slot_generator;
         levels_.emplace(info.parms_id, std::move(info));
     }
     require_level(first_parms_id_);
@@ -364,7 +369,8 @@ GpuCkksPlaintext NativeGpuCkksBackend::encode_slots(
     }
 
     std::vector<std::complex<double>> conj_values(degree, {0.0, 0.0});
-    const auto index_map = make_ckks_matrix_reps_index_map(degree);
+    const auto index_map =
+        make_ckks_matrix_reps_index_map(degree, level.slot_generator);
     for (std::size_t i = 0; i < values.size(); ++i) {
         conj_values[index_map[i]] = values[i];
         conj_values[index_map[i + slots]] = std::conj(values[i]);

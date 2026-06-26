@@ -5,6 +5,7 @@
 #include "linear/linear_score.hpp"
 #include "linear/multi_head_attention.hpp"
 #include "native_gpu_ckks_backend.hpp"
+#include "seal_gpu_ckks_backend.hpp"
 #include "nolinear/gelu_moai.hpp"
 #include "nolinear/layernorm_euston.hpp"
 #include "nolinear/softmax_euston.hpp"
@@ -22,6 +23,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cctype>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -68,6 +71,20 @@ double bytes_to_mb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / 1.0e6;
 }
 
+bool env_flag_enabled(const char* name, bool default_value = false) {
+    const char* value = std::getenv(name);
+    if (value == nullptr) {
+        return default_value;
+    }
+    std::string normalized(value);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    return !(normalized == "0" || normalized == "false" ||
+             normalized == "off" || normalized == "no");
+}
+
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 ckks_matrix::NativeGpuCkksBackend make_native_gpu_backend_from_seal(
     const seal::SEALContext& context,
@@ -88,6 +105,7 @@ ckks_matrix::NativeGpuCkksBackend make_native_gpu_backend_from_seal(
         level.poly_modulus_degree =
             context_data->parms().poly_modulus_degree();
         level.chain_index = context_data->chain_index();
+        level.slot_generator = ckks_matrix::seal_ckks_slot_generator();
         for (const auto& modulus : context_data->parms().coeff_modulus()) {
             level.coeff_moduli.push_back(modulus.value());
         }
@@ -852,6 +870,9 @@ int main(int argc, char** argv) {
         const ckks_matrix::GpuCkksBackend* mha_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* fc1_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* fc2_gpu_backend_ptr = nullptr;
+        const ckks_matrix::GpuCkksBackend* softmax_gpu_backend_ptr = nullptr;
+        const ckks_matrix::GpuCkksBackend* layernorm_gpu_backend_ptr = nullptr;
+        const ckks_matrix::GpuCkksBackend* gelu_gpu_backend_ptr = nullptr;
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
         ckks_matrix::NativeGpuCkksBackend qkv_gpu_backend =
             make_native_gpu_backend_from_seal(qkv_context, qkv_secret_key);
@@ -865,6 +886,29 @@ int main(int argc, char** argv) {
         mha_gpu_backend_ptr = &mha_gpu_backend;
         fc1_gpu_backend_ptr = &fc1_gpu_backend;
         fc2_gpu_backend_ptr = &fc2_gpu_backend;
+        std::unique_ptr<ckks_matrix::NativeGpuCkksBackend>
+            softmax_gpu_backend;
+        std::unique_ptr<ckks_matrix::NativeGpuCkksBackend>
+            layernorm_gpu_backend;
+        std::unique_ptr<ckks_matrix::NativeGpuCkksBackend>
+            gelu_gpu_backend;
+        if (env_flag_enabled("HIPPO_NATIVE_NONLINEAR_BACKEND", true)) {
+            softmax_gpu_backend =
+                std::make_unique<ckks_matrix::NativeGpuCkksBackend>(
+                    make_native_gpu_backend_from_seal(softmax_context,
+                                                      softmax_secret_key));
+            layernorm_gpu_backend =
+                std::make_unique<ckks_matrix::NativeGpuCkksBackend>(
+                    make_native_gpu_backend_from_seal(layernorm_context,
+                                                      layernorm_secret_key));
+            gelu_gpu_backend =
+                std::make_unique<ckks_matrix::NativeGpuCkksBackend>(
+                    make_native_gpu_backend_from_seal(gelu_context,
+                                                      gelu_secret_key));
+            softmax_gpu_backend_ptr = softmax_gpu_backend.get();
+            layernorm_gpu_backend_ptr = layernorm_gpu_backend.get();
+            gelu_gpu_backend_ptr = gelu_gpu_backend.get();
+        }
 #endif
 
         const double setup_ms = elapsed_ms(setup_start);
@@ -1028,7 +1072,7 @@ int main(int argc, char** argv) {
             nolinear::run_euston_softmax_mpc(
                 softmax_config, softmax_context, softmax_public_key,
                 softmax_secret_key, softmax_galois_keys, softmax_relin_keys,
-                score.scores);
+                score.scores, softmax_gpu_backend_ptr);
         stages.push_back({"softmax_euston", softmax.total_ms,
                           softmax_comm(softmax)});
         if (verbose) {
@@ -1087,7 +1131,8 @@ int main(int argc, char** argv) {
             nolinear::run_euston_layernorm(
                 layernorm1_config, layernorm_context, layernorm_public_key,
                 layernorm_secret_key, layernorm_galois_keys,
-                layernorm_relin_keys, attn_residual);
+                layernorm_relin_keys, attn_residual,
+                layernorm_gpu_backend_ptr);
         stages.push_back({"LayerNorm 1", layernorm1.total_ms,
                           layernorm_comm(layernorm1)});
         if (verbose) {
@@ -1121,7 +1166,8 @@ int main(int argc, char** argv) {
         }
         nolinear::MoaiGeluResult gelu = nolinear::run_moai_gelu(
             gelu_config, gelu_context, gelu_public_key, gelu_secret_key,
-            gelu_galois_keys, gelu_relin_keys, fc1.output_transposed);
+            gelu_galois_keys, gelu_relin_keys, fc1.output_transposed,
+            gelu_gpu_backend_ptr);
         stages.push_back({"GELU", gelu.total_ms, gelu_comm(gelu)});
         if (verbose) {
             std::cerr << "[encoder] GELU max_abs p0="
@@ -1154,7 +1200,8 @@ int main(int argc, char** argv) {
             nolinear::run_euston_layernorm(
                 layernorm2_config, layernorm_context, layernorm_public_key,
                 layernorm_secret_key, layernorm_galois_keys,
-                layernorm_relin_keys, ffn_residual);
+                layernorm_relin_keys, ffn_residual,
+                layernorm_gpu_backend_ptr);
         stages.push_back({"LayerNorm 2", layernorm2.total_ms,
                           layernorm_comm(layernorm2)});
 
