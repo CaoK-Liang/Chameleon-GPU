@@ -102,6 +102,11 @@ void gpu_add_rns_poly_to_rlwe_c0_inplace(
     GpuDeviceRlweCiphertext& ciphertext,
     const GpuDeviceRnsPolynomial& poly);
 
+GpuDeviceRnsPolynomial gpu_decrypt_rlwe_ciphertext_to_coeff_poly(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceRnsPolynomial& secret_key_ntt);
+
 GpuDeviceRlweCiphertext gpu_make_rlwe_accumulator_from_c0_ntt(
     const GpuDeviceRnsPolynomial& c0_ntt,
     std::size_t component_count,

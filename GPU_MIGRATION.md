@@ -82,9 +82,11 @@ Current CUDA coverage:
   `std::vector<seal::Ciphertext>`.
 - The CKKS-to-MPC bridge now has a GPU packed RLWE input path. P1 samples the
   coefficient mask on host, NTTs it, adds it into the device RLWE c0 component
-  on CUDA, and materializes only the masked ciphertext required by the current
-  SEAL-based wire/decrypt boundary. Local single-process validation uses the
-  same masked-GPU path instead of downloading the original GPU RLWE output.
+  on CUDA, and sends a raw RNS RLWE payload instead of a serialized
+  `seal::Ciphertext`. Alice uploads the raw masked components, decrypts on CUDA
+  with `plain = c0 + c1 * sk`, runs CUDA iNTT, and reads the required
+  coefficient shares. Local single-process validation uses the same raw masked
+  GPU decrypt path instead of `seal::Decryptor`.
 - Flattened switching-key batches now have a CUDA device cache keyed by
   modulus level, key id, strip width, and component range. The final ModPack
   path also reuses per-worker CUDA scratch buffers for B-strip packing,
@@ -312,9 +314,9 @@ Next replacement targets:
 
 1. Add GPU-aware consumer paths after the CKKS-to-MPC boundary where nonlinear
    and residual stages still expect host MPC/SEAL objects.
-2. Replace the remaining masked `seal::Ciphertext` communication/decrypt
-   boundary in CKKS-to-MPC with a raw GPU/RNS wire format and GPU-side decrypt
-   or opening path.
+2. Move CKKS-to-MPC mask sampling/NTT and coefficient extraction fully onto
+   CUDA, then add a device-side secret-key cache so Alice does not re-upload
+   the key polynomial for each strip.
 3. Replace remaining SEAL evaluator boundaries for rotations, add, multiply,
    rescale, and nonlinear polynomial evaluation.
 4. Audit remaining legacy host-only callers and route them through the device

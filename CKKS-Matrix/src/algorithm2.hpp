@@ -134,6 +134,19 @@ seal::Ciphertext materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
     const GpuPackedRlweCiphertexts& packed,
     std::size_t index,
     const std::vector<std::uint64_t>& c0_ntt_mask);
+
+std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index,
+    const std::vector<std::uint64_t>& c0_ntt_mask);
+
+std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    seal::parms_id_type parms_id,
+    const std::vector<std::vector<std::uint64_t>>& components_ntt,
+    double scale);
 #endif
 
 MlweMatrixCiphertext encrypt_matrix_mlwe(

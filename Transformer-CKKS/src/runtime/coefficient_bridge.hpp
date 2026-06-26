@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -103,6 +105,130 @@ inline void add_ntt_plain_to_ct0(seal::Ciphertext& ciphertext,
                                      plain_ntt[base + i], modulus);
         }
     }
+}
+
+struct RawRlweCiphertext {
+    seal::parms_id_type parms_id{};
+    double scale = 1.0;
+    std::size_t degree = 0;
+    std::size_t tower_count = 0;
+    std::vector<std::vector<std::uint64_t>> components;
+};
+
+template <typename T>
+inline void append_trivial(std::vector<std::uint8_t>& out, const T& value) {
+    static_assert(std::is_trivially_copyable<T>::value,
+                  "append_trivial expects a trivially copyable value");
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(&value);
+    out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+
+template <typename T>
+inline T read_trivial(const std::vector<std::uint8_t>& bytes,
+                      std::size_t& offset) {
+    static_assert(std::is_trivially_copyable<T>::value,
+                  "read_trivial expects a trivially copyable value");
+    if (bytes.size() - offset < sizeof(T)) {
+        throw std::runtime_error("raw RLWE payload is truncated");
+    }
+    T value{};
+    std::memcpy(&value, bytes.data() + offset, sizeof(T));
+    offset += sizeof(T);
+    return value;
+}
+
+inline std::uint64_t raw_rlwe_wire_bytes(const RawRlweCiphertext& ciphertext) {
+    std::uint64_t bytes = sizeof(std::uint64_t);  // send_bytes length prefix
+    bytes += sizeof(seal::parms_id_type);
+    bytes += sizeof(double);
+    bytes += 3 * sizeof(std::uint64_t);
+    const std::uint64_t words_per_component =
+        static_cast<std::uint64_t>(ciphertext.degree * ciphertext.tower_count);
+    bytes += static_cast<std::uint64_t>(ciphertext.components.size()) *
+             words_per_component * sizeof(std::uint64_t);
+    return bytes;
+}
+
+inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext(
+    const RawRlweCiphertext& ciphertext) {
+    if (ciphertext.degree == 0 || ciphertext.tower_count == 0 ||
+        ciphertext.components.size() < 2) {
+        throw std::invalid_argument("raw RLWE ciphertext has invalid shape");
+    }
+    const std::size_t words_per_component =
+        ciphertext.degree * ciphertext.tower_count;
+    std::vector<std::uint8_t> payload;
+    payload.reserve(static_cast<std::size_t>(
+        raw_rlwe_wire_bytes(ciphertext) - sizeof(std::uint64_t)));
+    const auto* parms_bytes =
+        reinterpret_cast<const std::uint8_t*>(&ciphertext.parms_id);
+    payload.insert(payload.end(), parms_bytes,
+                   parms_bytes + sizeof(seal::parms_id_type));
+    append_trivial(payload, ciphertext.scale);
+    append_trivial(payload, static_cast<std::uint64_t>(ciphertext.degree));
+    append_trivial(payload, static_cast<std::uint64_t>(ciphertext.tower_count));
+    append_trivial(payload,
+                   static_cast<std::uint64_t>(ciphertext.components.size()));
+    for (const auto& component : ciphertext.components) {
+        if (component.size() != words_per_component) {
+            throw std::invalid_argument("raw RLWE component shape mismatch");
+        }
+        const auto* component_bytes =
+            reinterpret_cast<const std::uint8_t*>(component.data());
+        payload.insert(
+            payload.end(), component_bytes,
+            component_bytes + component.size() * sizeof(std::uint64_t));
+    }
+    return payload;
+}
+
+inline RawRlweCiphertext unpack_raw_rlwe_ciphertext(
+    const std::vector<std::uint8_t>& payload) {
+    std::size_t offset = 0;
+    RawRlweCiphertext ciphertext;
+    if (payload.size() - offset < sizeof(seal::parms_id_type)) {
+        throw std::runtime_error("raw RLWE payload is truncated");
+    }
+    std::memcpy(&ciphertext.parms_id, payload.data() + offset,
+                sizeof(seal::parms_id_type));
+    offset += sizeof(seal::parms_id_type);
+    ciphertext.scale = read_trivial<double>(payload, offset);
+    ciphertext.degree = static_cast<std::size_t>(
+        read_trivial<std::uint64_t>(payload, offset));
+    ciphertext.tower_count = static_cast<std::size_t>(
+        read_trivial<std::uint64_t>(payload, offset));
+    const std::size_t component_count = static_cast<std::size_t>(
+        read_trivial<std::uint64_t>(payload, offset));
+    if (ciphertext.degree == 0 || ciphertext.tower_count == 0 ||
+        component_count < 2) {
+        throw std::runtime_error("raw RLWE payload has invalid shape");
+    }
+    const std::size_t words_per_component =
+        ciphertext.degree * ciphertext.tower_count;
+    ciphertext.components.assign(
+        component_count, std::vector<std::uint64_t>(words_per_component, 0));
+    for (auto& component : ciphertext.components) {
+        const std::size_t byte_count =
+            words_per_component * sizeof(std::uint64_t);
+        if (payload.size() - offset < byte_count) {
+            throw std::runtime_error("raw RLWE payload is truncated");
+        }
+        std::memcpy(component.data(), payload.data() + offset, byte_count);
+        offset += byte_count;
+    }
+    if (offset != payload.size()) {
+        throw std::runtime_error("raw RLWE payload has trailing bytes");
+    }
+    return ciphertext;
+}
+
+inline void send_raw_rlwe_ciphertext(TwoPartyRuntime& runtime,
+                                     const RawRlweCiphertext& ciphertext) {
+    runtime.send_bytes(pack_raw_rlwe_ciphertext(ciphertext));
+}
+
+inline RawRlweCiphertext recv_raw_rlwe_ciphertext(TwoPartyRuntime& runtime) {
+    return unpack_raw_rlwe_ciphertext(runtime.recv_bytes());
 }
 
 }  // namespace detail
@@ -453,9 +579,9 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
 
     for (std::size_t strip = 0; strip < expected_count; ++strip) {
         if (runtime->is_alice()) {
-            seal::Ciphertext masked =
-                runtime->recv_seal_object<seal::Ciphertext>(context);
-            const auto parms_id = masked.parms_id();
+            detail::RawRlweCiphertext masked =
+                detail::recv_raw_rlwe_ciphertext(*runtime);
+            const auto parms_id = masked.parms_id;
             const auto data = context.get_context_data(parms_id);
             if (!data) {
                 throw std::invalid_argument("invalid masked parms_id in GPU CKKScoeff->MPC");
@@ -465,8 +591,12 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             if (moduli.empty()) {
                 throw std::invalid_argument("GPU CKKScoeff->MPC saw empty modulus chain");
             }
+            if (masked.degree != ring_degree ||
+                masked.tower_count != moduli.size()) {
+                throw std::invalid_argument("raw GPU CKKScoeff->MPC shape mismatch");
+            }
             const std::uint64_t modulus = moduli.front();
-            const double active_scale = masked.scale();
+            const double active_scale = masked.scale;
             if (rows_per_ct * cols > ring_degree) {
                 throw std::invalid_argument("coefficient-packed matrix shape exceeds ring degree");
             }
@@ -476,12 +606,10 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             strip_pending.indices.reserve(rows_per_ct * cols);
             strip_pending.q_share.reserve(rows_per_ct * cols);
 
-            seal::Decryptor decryptor(context, secret_key);
-            seal::Plaintext plain;
-            decryptor.decrypt(masked, plain);
-            std::vector<std::uint64_t> coeffs(
-                plain.data(), plain.data() + plain.coeff_count());
-            ckks_matrix::transform_poly_from_ntt_inplace(context, parms_id, coeffs.data());
+            std::vector<std::uint64_t> coeffs =
+                ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
+                    context, secret_key, parms_id, masked.components,
+                    masked.scale);
             for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {
                 const std::size_t row = strip * rows_per_ct + row_in_strip;
                 if (row >= rows) {
@@ -520,16 +648,20 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             }
             std::vector<std::uint64_t> mask_ntt = mask_coeffs;
             ckks_matrix::transform_poly_to_ntt_inplace(context, parms_id, mask_ntt.data());
-            seal::Ciphertext masked =
-                ckks_matrix::materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+            detail::RawRlweCiphertext masked;
+            masked.parms_id = parms_id;
+            masked.scale = ciphertexts.scale;
+            masked.degree = ring_degree;
+            masked.tower_count = moduli.size();
+            masked.components =
+                ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
                     context, ciphertexts, strip, mask_ntt);
-            profile.online_comm_bytes += static_cast<std::uint64_t>(
-                masked.save_size(seal::compr_mode_type::none));
-            runtime->send_seal_object(masked);
+            profile.online_comm_bytes += detail::raw_rlwe_wire_bytes(masked);
+            detail::send_raw_rlwe_ciphertext(*runtime, masked);
 
             const std::uint64_t modulus = moduli.front();
             PendingFieldToRing& strip_pending = pending[strip];
-            strip_pending.active_scale = masked.scale();
+            strip_pending.active_scale = masked.scale;
             strip_pending.modulus = modulus;
             strip_pending.indices.reserve(rows_per_ct * cols);
             strip_pending.q_share.reserve(rows_per_ct * cols);
@@ -638,7 +770,6 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
     std::vector<CoeffShareEntry> entries;
     entries.reserve(rows * cols);
 
-    seal::Decryptor decryptor(context, secret_key);
     std::uint64_t active_modulus = 0;
     double active_scale = 0.0;
     std::uint64_t masked_ciphertext_comm_bytes = 0;
@@ -676,21 +807,23 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
 
         std::vector<std::uint64_t> mask_ntt = mask_coeffs;
         ckks_matrix::transform_poly_to_ntt_inplace(context, parms_id, mask_ntt.data());
-        seal::Ciphertext masked =
-            ckks_matrix::materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+        detail::RawRlweCiphertext masked;
+        masked.parms_id = parms_id;
+        masked.scale = ciphertexts.scale;
+        masked.degree = ring_degree;
+        masked.tower_count = moduli.size();
+        masked.components =
+            ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
                 context, ciphertexts, strip, mask_ntt);
-        masked_ciphertext_comm_bytes += static_cast<std::uint64_t>(
-            masked.save_size(seal::compr_mode_type::none));
+        masked_ciphertext_comm_bytes += detail::raw_rlwe_wire_bytes(masked);
         if (active_scale == 0.0) {
-            active_scale = masked.scale();
+            active_scale = masked.scale;
         }
 
-        seal::Plaintext masked_plain;
-        decryptor.decrypt(masked, masked_plain);
-        std::vector<std::uint64_t> masked_coeffs(
-            masked_plain.data(), masked_plain.data() + masked_plain.coeff_count());
-        ckks_matrix::transform_poly_from_ntt_inplace(
-            context, parms_id, masked_coeffs.data());
+        std::vector<std::uint64_t> masked_coeffs =
+            ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
+                context, secret_key, parms_id, masked.components,
+                masked.scale);
 
         const std::uint64_t modulus = moduli.front();
         for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {

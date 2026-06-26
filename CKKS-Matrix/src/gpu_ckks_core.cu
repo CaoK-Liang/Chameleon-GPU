@@ -123,6 +123,24 @@ __global__ void rns_sub_kernel(
     lhs[index] = sub_mod_device(lhs[index], rhs[index], modulus);
 }
 
+__global__ void rlwe_decrypt_size2_ntt_kernel(
+    std::uint64_t* out,
+    const std::uint64_t* c0,
+    const std::uint64_t* c1,
+    const std::uint64_t* secret_key_ntt,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::uint64_t modulus = moduli[index / degree];
+    out[index] = add_mod_device(
+        c0[index], mul_mod_device(c1[index], secret_key_ntt[index], modulus),
+        modulus);
+}
+
 __global__ void rns_mul_kernel(
     std::uint64_t* lhs,
     const std::uint64_t* rhs,
@@ -2644,6 +2662,40 @@ void gpu_add_rns_poly_to_rlwe_c0_inplace(
         ciphertext.component_data(0), poly.data(), tables.moduli.get(),
         context.poly_modulus_degree, total);
     check_cuda(cudaGetLastError(), "add RNS poly to device RLWE c0");
+}
+
+GpuDeviceRnsPolynomial gpu_decrypt_rlwe_ciphertext_to_coeff_poly(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceRnsPolynomial& secret_key_ntt) {
+    if (ciphertext_ntt.empty() || ciphertext_ntt.component_count() < 2)
+        throw std::invalid_argument("device RLWE ciphertext must have two components");
+    if (!ciphertext_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE decrypt expects NTT ciphertext");
+    if (secret_key_ntt.empty())
+        throw std::invalid_argument("device secret key polynomial is empty");
+    if (ciphertext_ntt.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext_ntt.tower_count() != context.coeff_moduli.size() ||
+        secret_key_ntt.poly_modulus_degree() != context.poly_modulus_degree ||
+        secret_key_ntt.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE decrypt shape mismatch");
+
+    GpuDeviceRnsPolynomial plain(
+        context.poly_modulus_degree, context.coeff_moduli.size());
+    const auto& tables = cached_gpu_tables(context);
+    const std::size_t total = context.rns_word_count();
+    constexpr int block_size = 256;
+    const int grid = static_cast<int>((total + block_size - 1) / block_size);
+    rlwe_decrypt_size2_ntt_kernel<<<grid, block_size>>>(
+        plain.data(), ciphertext_ntt.component_data(0),
+        ciphertext_ntt.component_data(1), secret_key_ntt.data(),
+        tables.moduli.get(), context.poly_modulus_degree, total);
+    check_cuda(cudaGetLastError(), "GPU RLWE decrypt dot product");
+    run_seal_ntt_repeated_tables_device(
+        plain.data(), tables.moduli.get(), tables.inverse_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), 1, true);
+    return plain;
 }
 
 GpuDeviceRlweCiphertext gpu_make_rlwe_accumulator_from_c0_ntt(
