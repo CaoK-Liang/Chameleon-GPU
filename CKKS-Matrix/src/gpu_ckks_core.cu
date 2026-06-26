@@ -251,6 +251,36 @@ __global__ void rk_matrix_transpose_tower_kernel(
     output[output_index] = input[index];
 }
 
+__global__ void rk_matrix_multiply_ntt_tower_kernel(
+    const std::uint64_t* lhs,
+    const std::uint64_t* rhs,
+    std::uint64_t* output,
+    std::uint64_t modulus,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::size_t freq = index % subring_degree;
+    const std::size_t matrix_index = index / subring_degree;
+    const std::size_t col = matrix_index % dim;
+    const std::size_t row = matrix_index / dim;
+
+    std::uint64_t acc = 0;
+    for (std::size_t k = 0; k < dim; ++k) {
+        const std::size_t lhs_index =
+            (row * dim + k) * subring_degree + freq;
+        const std::size_t rhs_index =
+            (k * dim + col) * subring_degree + freq;
+        const std::uint64_t product =
+            mul_mod_device(lhs[lhs_index], rhs[rhs_index], modulus);
+        acc = add_mod_device(acc, product, modulus);
+    }
+    output[index] = acc;
+}
+
 __global__ void rk_matrix_column_to_rlwe_component_kernel(
     const std::uint64_t* input,
     std::uint64_t* output,
@@ -2574,6 +2604,20 @@ std::vector<std::uint64_t> gpu_download_u64_buffer(
     return host;
 }
 
+GpuDeviceUint64Buffer gpu_clone_u64_buffer(
+    const GpuDeviceUint64Buffer& buffer) {
+    GpuDeviceUint64Buffer output(buffer.word_count());
+    if (buffer.word_count() != 0) {
+        check_cuda(cudaMemcpy(
+                       output.data(), buffer.data(),
+                       checked_mul(buffer.word_count(), sizeof(std::uint64_t),
+                                   "clone uint64 buffer"),
+                       cudaMemcpyDeviceToDevice),
+                   "clone uint64 buffer");
+    }
+    return output;
+}
+
 GpuDeviceUint64Buffer gpu_add_u64_buffers_mod(
     const GpuDeviceUint64Buffer& lhs,
     const GpuDeviceUint64Buffer& rhs,
@@ -2590,6 +2634,28 @@ GpuDeviceUint64Buffer gpu_add_u64_buffers_mod(
         output.data(), lhs.data(), rhs.data(), modulus, lhs.word_count());
     check_cuda(cudaGetLastError(), "device uint64 add modulo");
     return output;
+}
+
+void gpu_seal_ntt_u64_buffer_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceUint64Buffer& buffer,
+    bool inverse) {
+    if (context.poly_modulus_degree == 0 ||
+        context.coeff_moduli.empty() ||
+        buffer.word_count() % context.rns_word_count() != 0)
+        throw std::invalid_argument("device uint64 NTT buffer shape mismatch");
+    if (context.seal_ntt_roots.size() != context.rns_word_count() ||
+        context.seal_inverse_ntt_roots.size() != context.rns_word_count() ||
+        context.inverse_degree_mod.size() != context.coeff_moduli.size())
+        throw std::invalid_argument("device uint64 NTT context is missing Harvey tables");
+    const auto& tables = cached_gpu_tables(context);
+    const std::size_t batch_count =
+        buffer.word_count() / context.rns_word_count();
+    run_seal_ntt_repeated_tables_device(
+        buffer.data(), tables.moduli.get(),
+        inverse ? tables.inverse_roots.get() : tables.forward_roots.get(),
+        tables.inverse_degree.get(), context.poly_modulus_degree,
+        context.coeff_moduli.size(), batch_count, inverse);
 }
 
 GpuDeviceUint64Buffer gpu_transpose_rk_matrix_tower(
@@ -2612,6 +2678,32 @@ GpuDeviceUint64Buffer gpu_transpose_rk_matrix_tower(
     rk_matrix_transpose_tower_kernel<<<grid_size, block_size>>>(
         input.data(), output.data(), dim, subring_degree, expected);
     check_cuda(cudaGetLastError(), "device RK matrix transpose");
+    return output;
+}
+
+GpuDeviceUint64Buffer gpu_multiply_rk_matrix_tower_ntt(
+    const GpuDeviceUint64Buffer& lhs_ntt,
+    const GpuDeviceUint64Buffer& rhs_ntt,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::uint64_t modulus) {
+    if (dim == 0 || subring_degree == 0)
+        throw std::invalid_argument("invalid RK matrix dimensions");
+    const std::size_t expected =
+        checked_mul(checked_mul(dim, dim, "RK matrix dimension"),
+                    subring_degree, "RK matrix tower words");
+    if (lhs_ntt.word_count() != expected || rhs_ntt.word_count() != expected)
+        throw std::invalid_argument("device RK multiply tower shape mismatch");
+    GpuDeviceUint64Buffer output(expected);
+    if (expected == 0)
+        return output;
+    constexpr int block_size = 256;
+    const int grid_size =
+        static_cast<int>((expected + block_size - 1) / block_size);
+    rk_matrix_multiply_ntt_tower_kernel<<<grid_size, block_size>>>(
+        lhs_ntt.data(), rhs_ntt.data(), output.data(), modulus,
+        dim, subring_degree, expected);
+    check_cuda(cudaGetLastError(), "device RK matrix multiply NTT tower");
     return output;
 }
 

@@ -65,15 +65,30 @@ GpuDeviceUint64Buffer gpu_upload_u64_buffer(
 std::vector<std::uint64_t> gpu_download_u64_buffer(
     const GpuDeviceUint64Buffer& buffer);
 
+GpuDeviceUint64Buffer gpu_clone_u64_buffer(
+    const GpuDeviceUint64Buffer& buffer);
+
 GpuDeviceUint64Buffer gpu_add_u64_buffers_mod(
     const GpuDeviceUint64Buffer& lhs,
     const GpuDeviceUint64Buffer& rhs,
     std::uint64_t modulus);
 
+void gpu_seal_ntt_u64_buffer_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceUint64Buffer& buffer,
+    bool inverse);
+
 GpuDeviceUint64Buffer gpu_transpose_rk_matrix_tower(
     const GpuDeviceUint64Buffer& input,
     std::size_t dim,
     std::size_t subring_degree);
+
+GpuDeviceUint64Buffer gpu_multiply_rk_matrix_tower_ntt(
+    const GpuDeviceUint64Buffer& lhs_ntt,
+    const GpuDeviceUint64Buffer& rhs_ntt,
+    std::size_t dim,
+    std::size_t subring_degree,
+    std::uint64_t modulus);
 
 void gpu_copy_rk_matrix_column_to_rlwe_component(
     const GpuDeviceUint64Buffer& input,

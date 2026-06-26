@@ -935,19 +935,6 @@ GpuRkMatrix upload_rk_matrix_to_gpu(const RkMatrix &matrix) {
     return result;
 }
 
-RkMatrix download_gpu_rk_matrix(const GpuRkMatrix &matrix) {
-    validate_gpu_rk_shape(matrix);
-    RkMatrix result;
-    result.dim = matrix.dim;
-    result.subring_degree = matrix.subring_degree;
-    result.parms_id = matrix.parms_id;
-    result.towers.reserve(matrix.towers.size());
-    for (const auto &tower : matrix.towers) {
-        result.towers.push_back(gpu::gpu_download_u64_buffer(tower));
-    }
-    return result;
-}
-
 void validate_gpu_packed_rlwe_columns(
     const seal::SEALContext &context,
     const GpuPackedRlweCiphertexts &columns,
@@ -1222,6 +1209,41 @@ GpuRkMatrix add_gpu_rk_matrix(
             gpu::gpu_add_u64_buffers_mod(
                 lhs.towers[tower], rhs.towers[tower],
                 moduli[tower].value()));
+    }
+    return result;
+}
+
+GpuRkMatrix multiply_gpu_rk_matrix(
+    const seal::SEALContext &context,
+    const GpuRkMatrix &lhs,
+    const GpuRkMatrix &rhs) {
+    validate_gpu_rk_pair(lhs, rhs);
+    const auto &data = context_data_for(context, lhs.parms_id);
+    const auto &moduli = data.parms().coeff_modulus();
+    if (lhs.towers.size() != moduli.size()) {
+        throw std::invalid_argument("device RK multiply tower count mismatch");
+    }
+
+    GpuRkMatrix result;
+    result.dim = lhs.dim;
+    result.subring_degree = lhs.subring_degree;
+    result.parms_id = lhs.parms_id;
+    result.towers.reserve(lhs.towers.size());
+    for (std::size_t tower = 0; tower < lhs.towers.size(); ++tower) {
+        const std::uint64_t modulus = moduli[tower].value();
+        auto lhs_ntt = gpu::gpu_clone_u64_buffer(lhs.towers[tower]);
+        auto rhs_ntt = gpu::gpu_clone_u64_buffer(rhs.towers[tower]);
+        auto subring_context = gpu::make_gpu_ckks_context_from_moduli(
+            lhs.subring_degree, {modulus});
+        gpu::gpu_seal_ntt_u64_buffer_inplace(
+            subring_context, lhs_ntt, false);
+        gpu::gpu_seal_ntt_u64_buffer_inplace(
+            subring_context, rhs_ntt, false);
+        auto product_ntt = gpu::gpu_multiply_rk_matrix_tower_ntt(
+            lhs_ntt, rhs_ntt, lhs.dim, lhs.subring_degree, modulus);
+        gpu::gpu_seal_ntt_u64_buffer_inplace(
+            subring_context, product_ntt, true);
+        result.towers.push_back(std::move(product_ntt));
     }
     return result;
 }
@@ -2158,31 +2180,27 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
         component_to_gpu_rk_matrix(context, right_gpu, matrix_dim, 0);
     GpuRkMatrix a_right_gpu =
         component_to_gpu_rk_matrix(context, right_gpu, matrix_dim, 1);
-    RkMatrix b_left = download_gpu_rk_matrix(b_left_gpu);
-    RkMatrix a_left = download_gpu_rk_matrix(a_left_gpu);
 
     auto start = Clock::now();
     auto [b_right_row_gpu, a_right_row_gpu] =
         cmt_column_to_row_gpu(context, galois_keys, b_right_gpu, a_right_gpu,
                               right_columns.front().scale());
-    RkMatrix b_right_row = download_gpu_rk_matrix(b_right_row_gpu);
-    RkMatrix a_right_row = download_gpu_rk_matrix(a_right_row_gpu);
     auto after_right_cmt = Clock::now();
 
-    RkMatrix c00 = multiply_rk_matrix(context, b_left, b_right_row);
-    RkMatrix c01 = multiply_rk_matrix(context, b_left, a_right_row);
-    RkMatrix c10 = multiply_rk_matrix(context, a_left, b_right_row);
-    RkMatrix c11 = multiply_rk_matrix(context, a_left, a_right_row);
+    GpuRkMatrix c00_gpu = multiply_gpu_rk_matrix(
+        context, b_left_gpu, b_right_row_gpu);
+    GpuRkMatrix c01_gpu = multiply_gpu_rk_matrix(
+        context, b_left_gpu, a_right_row_gpu);
+    GpuRkMatrix c10_gpu = multiply_gpu_rk_matrix(
+        context, a_left_gpu, b_right_row_gpu);
+    GpuRkMatrix c11_gpu = multiply_gpu_rk_matrix(
+        context, a_left_gpu, a_right_row_gpu);
     auto after_ppmm = Clock::now();
 
-    GpuRkMatrix c00_gpu = upload_rk_matrix_to_gpu(c00);
-    GpuRkMatrix c01_gpu = upload_rk_matrix_to_gpu(c01);
     auto [d0_gpu, d1_gpu] =
         cmt_row_to_column_gpu(context, galois_keys, c00_gpu, c01_gpu,
                               product_scale);
     auto after_first_cmt = Clock::now();
-    GpuRkMatrix c10_gpu = upload_rk_matrix_to_gpu(c10);
-    GpuRkMatrix c11_gpu = upload_rk_matrix_to_gpu(c11);
     auto [d2_gpu, d3_gpu] =
         cmt_row_to_column_gpu(context, galois_keys, c10_gpu, c11_gpu,
                               product_scale);
@@ -2238,32 +2256,28 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_right_transposed_gpu(
         component_to_gpu_rk_matrix(context, right_transposed_gpu, matrix_dim, 0);
     GpuRkMatrix a_right_transposed_gpu =
         component_to_gpu_rk_matrix(context, right_transposed_gpu, matrix_dim, 1);
-    RkMatrix b_left = download_gpu_rk_matrix(b_left_gpu);
-    RkMatrix a_left = download_gpu_rk_matrix(a_left_gpu);
 
     auto start = Clock::now();
     GpuRkMatrix b_right_row_gpu =
         transpose_gpu_rk_matrix(b_right_transposed_gpu);
     GpuRkMatrix a_right_row_gpu =
         transpose_gpu_rk_matrix(a_right_transposed_gpu);
-    RkMatrix b_right_row = download_gpu_rk_matrix(b_right_row_gpu);
-    RkMatrix a_right_row = download_gpu_rk_matrix(a_right_row_gpu);
     auto after_right_layout = Clock::now();
 
-    RkMatrix c00 = multiply_rk_matrix(context, b_left, b_right_row);
-    RkMatrix c01 = multiply_rk_matrix(context, b_left, a_right_row);
-    RkMatrix c10 = multiply_rk_matrix(context, a_left, b_right_row);
-    RkMatrix c11 = multiply_rk_matrix(context, a_left, a_right_row);
+    GpuRkMatrix c00_gpu = multiply_gpu_rk_matrix(
+        context, b_left_gpu, b_right_row_gpu);
+    GpuRkMatrix c01_gpu = multiply_gpu_rk_matrix(
+        context, b_left_gpu, a_right_row_gpu);
+    GpuRkMatrix c10_gpu = multiply_gpu_rk_matrix(
+        context, a_left_gpu, b_right_row_gpu);
+    GpuRkMatrix c11_gpu = multiply_gpu_rk_matrix(
+        context, a_left_gpu, a_right_row_gpu);
     auto after_ppmm = Clock::now();
 
-    GpuRkMatrix c00_gpu = upload_rk_matrix_to_gpu(c00);
-    GpuRkMatrix c01_gpu = upload_rk_matrix_to_gpu(c01);
     auto [d0_gpu, d1_gpu] =
         cmt_row_to_column_gpu(context, galois_keys, c00_gpu, c01_gpu,
                               product_scale);
     auto after_first_cmt = Clock::now();
-    GpuRkMatrix c10_gpu = upload_rk_matrix_to_gpu(c10);
-    GpuRkMatrix c11_gpu = upload_rk_matrix_to_gpu(c11);
     auto [d2_gpu, d3_gpu] =
         cmt_row_to_column_gpu(context, galois_keys, c10_gpu, c11_gpu,
                               product_scale);
