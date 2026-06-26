@@ -67,6 +67,23 @@ inline bool try_gpu_square_rescale_many_inplace(
 #endif
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+inline ckks_matrix::GpuPackedRlweCiphertexts gpu_square_rescale_packed(
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    const seal::RelinKeys& relin_keys,
+    double target_scale,
+    bool force_target_scale) {
+    auto squared = ckks_matrix::multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
+        context, ciphertexts, ciphertexts, relin_keys);
+    auto rescaled = ckks_matrix::rescale_gpu_rlwe_ciphertexts_to_next(
+        context, squared);
+    if (force_target_scale)
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(rescaled, target_scale);
+    return rescaled;
+}
+#endif
+
 inline bool try_gpu_square_rescale_inplace(
     const seal::SEALContext& context,
     seal::Ciphertext& ciphertext,
@@ -124,6 +141,46 @@ inline bool try_gpu_multiply_rescale_inplace(
 #endif
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+inline ckks_matrix::GpuPackedRlweCiphertexts gpu_multiply_rescale_packed(
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
+    const ckks_matrix::GpuPackedRlweCiphertexts& rhs,
+    const seal::RelinKeys& relin_keys,
+    double target_scale,
+    bool force_target_scale) {
+    auto lhs_switched = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+        context, lhs, rhs.parms_id);
+    auto rhs_input = ckks_matrix::clone_gpu_rlwe_ciphertexts(rhs);
+    if (force_target_scale) {
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(lhs_switched, target_scale);
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(rhs_input, target_scale);
+    }
+    auto product = ckks_matrix::multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
+        context, lhs_switched, rhs_input, relin_keys);
+    auto rescaled = ckks_matrix::rescale_gpu_rlwe_ciphertexts_to_next(
+        context, product);
+    if (force_target_scale)
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(rescaled, target_scale);
+    return rescaled;
+}
+
+inline ckks_matrix::GpuPackedRlweCiphertexts gpu_multiply_plain_rescale_packed(
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    const seal::Plaintext& plain,
+    double target_scale,
+    bool force_target_scale) {
+    auto product = ckks_matrix::multiply_plain_gpu_rlwe_ciphertexts_ntt(
+        context, ciphertexts, plain);
+    auto rescaled = ckks_matrix::rescale_gpu_rlwe_ciphertexts_to_next(
+        context, product);
+    if (force_target_scale)
+        ckks_matrix::set_gpu_rlwe_ciphertexts_scale(rescaled, target_scale);
+    return rescaled;
+}
+#endif
+
 inline bool try_gpu_rotate_add_sums_inplace(
     const seal::SEALContext& context,
     std::vector<seal::Ciphertext>& sums,
@@ -150,5 +207,21 @@ inline bool try_gpu_rotate_add_sums_inplace(
     return false;
 #endif
 }
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+inline ckks_matrix::GpuPackedRlweCiphertexts gpu_rotate_add_sums_packed(
+    const seal::SEALContext& context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    const std::vector<int>& steps,
+    const seal::GaloisKeys& galois_keys) {
+    auto sums = ckks_matrix::clone_gpu_rlwe_ciphertexts(ciphertexts);
+    for (int step : steps) {
+        auto rotated = ckks_matrix::rotate_gpu_rlwe_ciphertexts(
+            context, sums, step, galois_keys);
+        sums = ckks_matrix::add_gpu_rlwe_ciphertexts(context, sums, rotated);
+    }
+    return sums;
+}
+#endif
 
 }  // namespace transformer_ckks::nolinear

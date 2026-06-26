@@ -153,6 +153,37 @@ GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
     const GpuPackedRlweCiphertexts& lhs,
     const GpuPackedRlweCiphertexts& rhs);
 
+GpuPackedRlweCiphertexts clone_gpu_rlwe_ciphertexts(
+    const GpuPackedRlweCiphertexts& ciphertexts);
+
+void set_gpu_rlwe_ciphertexts_scale(
+    GpuPackedRlweCiphertexts& ciphertexts,
+    double scale);
+
+void negate_gpu_rlwe_ciphertexts_inplace(
+    const seal::SEALContext& context,
+    GpuPackedRlweCiphertexts& ciphertexts);
+
+void add_plain_to_gpu_rlwe_ciphertexts_inplace(
+    const seal::SEALContext& context,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    const seal::Plaintext& plain);
+
+void sub_plain_from_gpu_rlwe_ciphertexts_inplace(
+    const seal::SEALContext& context,
+    GpuPackedRlweCiphertexts& ciphertexts,
+    const seal::Plaintext& plain);
+
+GpuPackedRlweCiphertexts mod_switch_gpu_rlwe_ciphertexts_to(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    seal::parms_id_type target_parms_id);
+
+GpuPackedRlweCiphertexts multiply_plain_gpu_rlwe_ciphertexts_ntt(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    const seal::Plaintext& plain);
+
 GpuPackedRlweCiphertexts multiply_gpu_rlwe_ciphertexts_ntt(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& lhs,

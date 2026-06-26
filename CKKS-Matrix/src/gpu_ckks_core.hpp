@@ -110,10 +110,19 @@ void gpu_zero_rlwe_component(
     GpuDeviceRlweCiphertext& ciphertext,
     std::size_t component);
 
+void gpu_negate_rlwe_ciphertext_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext);
+
 void gpu_add_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& lhs,
     const GpuDeviceRlweCiphertext& rhs);
+
+void gpu_multiply_plain_rns_poly_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext,
+    const GpuDeviceRnsPolynomial& plain);
 
 GpuDeviceRlweCiphertext gpu_multiply_rlwe_ciphertexts_ntt(
     const GpuCkksContext& context,
@@ -121,6 +130,10 @@ GpuDeviceRlweCiphertext gpu_multiply_rlwe_ciphertexts_ntt(
     const GpuDeviceRlweCiphertext& rhs);
 
 GpuDeviceRlweCiphertext gpu_rescale_rlwe_ciphertext_to_next(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt);
+
+GpuDeviceRlweCiphertext gpu_mod_switch_drop_rlwe_ciphertext_to_next(
     const GpuCkksContext& context,
     const GpuDeviceRlweCiphertext& ciphertext_ntt);
 

@@ -121,6 +121,35 @@ int main() {
     require_ciphertext_equal(
         "gpu_rotate_vector_step_1", actual_rotations.front(), expected_rotation);
 
+    seal::Ciphertext expected_mod_switch;
+    evaluator.mod_switch_to_next(lhs, expected_mod_switch);
+    auto gpu_mod_switched = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+        context, gpu_lhs, expected_mod_switch.parms_id());
+    auto actual_mod_switched =
+        ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, gpu_mod_switched);
+    require_ciphertext_equal(
+        "gpu_mod_switch_to_next", actual_mod_switched.front(),
+        expected_mod_switch);
+
+    seal::CKKSEncoder encoder(context);
+    seal::Plaintext constant_plain;
+    encoder.encode(0.125, lhs.parms_id(), lhs.scale(), constant_plain);
+    seal::Ciphertext expected_plain_product;
+    evaluator.multiply_plain(lhs, constant_plain, expected_plain_product);
+    evaluator.rescale_to_next_inplace(expected_plain_product);
+    auto gpu_plain_product =
+        ckks_matrix::multiply_plain_gpu_rlwe_ciphertexts_ntt(
+            context, gpu_lhs, constant_plain);
+    auto gpu_plain_rescaled =
+        ckks_matrix::rescale_gpu_rlwe_ciphertexts_to_next(
+            context, gpu_plain_product);
+    auto actual_plain_products =
+        ckks_matrix::materialize_gpu_rlwe_ciphertexts(
+            context, gpu_plain_rescaled);
+    require_ciphertext_equal(
+        "gpu_multiply_plain_rescale", actual_plain_products.front(),
+        expected_plain_product);
+
     std::cout << "GPU RLWE evaluator compatibility checks passed.\n";
     return 0;
 }
