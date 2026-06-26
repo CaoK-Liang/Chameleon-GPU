@@ -52,11 +52,11 @@ inline std::vector<seal::Ciphertext> pack_mlwe_to_rlwe_prefer_gpu(
 
     auto packed = ckks_matrix::pack_mlwe_to_gpu_rlwe_timed(
         context, state, switching_keys, rows_per_ciphertext, open_mp, timings);
-    auto materialized =
-        ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, packed);
-    if (gpu_output != nullptr)
+    if (gpu_output != nullptr) {
         *gpu_output = std::move(packed);
-    return materialized;
+        return {};
+    }
+    return ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, packed);
 }
 
 inline ckks_matrix::GpuPackedRlweCiphertexts move_gpu_ciphertext_range(

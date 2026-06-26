@@ -355,6 +355,27 @@ MpcMatrixShares coeff_rlwe_to_mpc(
     return shares;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+MpcMatrixShares coeff_rlwe_to_mpc(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ct,
+    std::uint64_t seed,
+    ConversionProfile& profile) {
+    if (two_party::active_runtime()) {
+        return two_party::coeff_rlwe_to_mpc_bridge(
+            context, secret_key, ciphertexts, rows, cols, rows_per_ct,
+            seed, profile, 22);
+    }
+    return two_party::coeff_rlwe_to_mpc_gpu_local(
+        context, secret_key, ciphertexts, rows, cols, rows_per_ct,
+        seed, profile);
+}
+#endif
+
 void validate_config(const MultiHeadAttentionConfig& config) {
     if (config.hidden_size != kBertLargeHiddenSize &&
         config.hidden_size != kBertBaseHiddenSize) {
@@ -482,7 +503,7 @@ MultiHeadAttentionResult run_multi_head_attention(
         const auto projection_start = Clock::now();
         try {
             output.output_transposed = coeff_rlwe_to_mpc(
-                context, secret_key, {}, shape.plaintext_rows,
+                context, secret_key, std::vector<seal::Ciphertext>{}, shape.plaintext_rows,
                 shape.ciphertext_cols, rows_per_ct, config.mask_seed,
                 output.projection.output_rlwe_to_mpc);
             output.projection.total_ms = elapsed_ms(projection_start);
@@ -528,10 +549,20 @@ MultiHeadAttentionResult run_multi_head_attention(
             config.branch_openmp, &output.projection.ptct);
 #endif
 
-        output.output_transposed = coeff_rlwe_to_mpc(
-            context, secret_key, output.output_coeff_rlwe, shape.plaintext_rows,
-            shape.ciphertext_cols, rows_per_ct, config.mask_seed,
-            output.projection.output_rlwe_to_mpc);
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        if (!output.output_gpu_coeff_rlwe.ciphertexts.empty()) {
+            output.output_transposed = coeff_rlwe_to_mpc(
+                context, secret_key, output.output_gpu_coeff_rlwe,
+                shape.plaintext_rows, shape.ciphertext_cols, rows_per_ct,
+                config.mask_seed, output.projection.output_rlwe_to_mpc);
+        } else
+#endif
+        {
+            output.output_transposed = coeff_rlwe_to_mpc(
+                context, secret_key, output.output_coeff_rlwe,
+                shape.plaintext_rows, shape.ciphertext_cols, rows_per_ct,
+                config.mask_seed, output.projection.output_rlwe_to_mpc);
+        }
 
         output.projection.total_ms = elapsed_ms(projection_start);
         output.projection.ok = true;

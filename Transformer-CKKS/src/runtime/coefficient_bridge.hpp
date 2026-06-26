@@ -1,5 +1,6 @@
 #pragma once
 
+#include "algorithm2.hpp"
 #include "linear/linear_QKV.hpp"
 #include "modular_arith.hpp"
 #include "runtime/sci_bridge.hpp"
@@ -42,6 +43,33 @@ inline std::uint64_t splitmix64(std::uint64_t& state) {
 inline std::uint64_t sample_modulus_element(std::uint64_t& state,
                                             std::uint64_t modulus) {
     return splitmix64(state) % modulus;
+}
+
+struct LocalRingShareVectors {
+    std::vector<std::int64_t> p0;
+    std::vector<std::int64_t> p1;
+    std::uint64_t comm_bytes = 0;
+};
+
+inline LocalRingShareVectors field_to_ring_plain_shares(
+    const std::vector<std::uint64_t>& p0_q,
+    const std::vector<std::uint64_t>& p1_q,
+    std::uint64_t modulus) {
+    if (p0_q.size() != p1_q.size()) {
+        throw std::invalid_argument("field-to-ring share size mismatch");
+    }
+    LocalRingShareVectors result;
+    result.p0.resize(p0_q.size());
+    result.p1.resize(p1_q.size());
+    for (std::size_t i = 0; i < p0_q.size(); ++i) {
+        const std::uint64_t combined =
+            ckks_matrix::add_mod(p0_q[i], p1_q[i], modulus);
+        const std::int64_t centered_combined =
+            ckks_matrix::centered_from_mod(combined, modulus);
+        result.p1[i] = ckks_matrix::centered_from_mod(p1_q[i], modulus);
+        result.p0[i] = centered_combined - result.p1[i];
+    }
+    return result;
 }
 
 inline int f2r_output_bits_for_scale(double active_scale,
@@ -375,5 +403,334 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
     profile.total_comm_bytes = profile.offline_comm_bytes + profile.online_comm_bytes;
     return shares;
 }
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ct,
+    std::uint64_t seed,
+    linear::ConversionProfile& profile,
+    int share_integer_bits = 20) {
+    TwoPartyRuntime* runtime = active_runtime();
+    if (!runtime) {
+        throw std::invalid_argument(
+            "GPU coeff_rlwe_to_mpc_bridge standalone path should use the local implementation");
+    }
+
+    const auto start = detail::Clock::now();
+    linear::MpcMatrixShares shares;
+    shares.p0.assign(rows, std::vector<double>(cols, 0.0));
+    shares.p1.assign(rows, std::vector<double>(cols, 0.0));
+
+    const std::size_t expected_count = (rows + rows_per_ct - 1) / rows_per_ct;
+    if (!runtime->is_alice() && ciphertexts.ciphertexts.size() != expected_count) {
+        throw std::invalid_argument("P1 GPU CKKScoeff->MPC ciphertext count mismatch");
+    }
+
+    struct PendingFieldToRing {
+        double active_scale = 0.0;
+        std::uint64_t modulus = 0;
+        std::vector<std::uint64_t> q_share;
+        std::vector<std::pair<std::size_t, std::size_t>> indices;
+    };
+    struct BatchedFieldToRingEntry {
+        double active_scale = 0.0;
+        std::size_t row = 0;
+        std::size_t col = 0;
+    };
+    struct BatchedFieldToRingGroup {
+        std::uint64_t modulus = 0;
+        int bit_out = 0;
+        std::vector<std::uint64_t> q_share;
+        std::vector<BatchedFieldToRingEntry> entries;
+    };
+
+    std::vector<PendingFieldToRing> pending(expected_count);
+
+    for (std::size_t strip = 0; strip < expected_count; ++strip) {
+        if (runtime->is_alice()) {
+            seal::Ciphertext masked =
+                runtime->recv_seal_object<seal::Ciphertext>(context);
+            const auto parms_id = masked.parms_id();
+            const auto data = context.get_context_data(parms_id);
+            if (!data) {
+                throw std::invalid_argument("invalid masked parms_id in GPU CKKScoeff->MPC");
+            }
+            const std::size_t ring_degree = data->parms().poly_modulus_degree();
+            const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+            if (moduli.empty()) {
+                throw std::invalid_argument("GPU CKKScoeff->MPC saw empty modulus chain");
+            }
+            const std::uint64_t modulus = moduli.front();
+            const double active_scale = masked.scale();
+            if (rows_per_ct * cols > ring_degree) {
+                throw std::invalid_argument("coefficient-packed matrix shape exceeds ring degree");
+            }
+            PendingFieldToRing& strip_pending = pending[strip];
+            strip_pending.active_scale = active_scale;
+            strip_pending.modulus = modulus;
+            strip_pending.indices.reserve(rows_per_ct * cols);
+            strip_pending.q_share.reserve(rows_per_ct * cols);
+
+            seal::Decryptor decryptor(context, secret_key);
+            seal::Plaintext plain;
+            decryptor.decrypt(masked, plain);
+            std::vector<std::uint64_t> coeffs(
+                plain.data(), plain.data() + plain.coeff_count());
+            ckks_matrix::transform_poly_from_ntt_inplace(context, parms_id, coeffs.data());
+            for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {
+                const std::size_t row = strip * rows_per_ct + row_in_strip;
+                if (row >= rows) {
+                    break;
+                }
+                for (std::size_t col = 0; col < cols; ++col) {
+                    const std::size_t coeff_index = col * rows_per_ct + row_in_strip;
+                    strip_pending.indices.emplace_back(row, col);
+                    strip_pending.q_share.push_back(coeffs[coeff_index] % modulus);
+                }
+            }
+        } else {
+            const auto parms_id = ciphertexts.parms_id;
+            const auto data = context.get_context_data(parms_id);
+            if (!data) {
+                throw std::invalid_argument("invalid GPU parms_id in P1 CKKScoeff->MPC");
+            }
+            const std::size_t ring_degree = data->parms().poly_modulus_degree();
+            const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+            if (moduli.empty()) {
+                throw std::invalid_argument("P1 GPU CKKScoeff->MPC saw empty modulus chain");
+            }
+            if (rows_per_ct * cols > ring_degree) {
+                throw std::invalid_argument("coefficient-packed matrix shape exceeds ring degree");
+            }
+
+            std::vector<std::uint64_t> mask_coeffs;
+            mask_coeffs.assign(moduli.size() * ring_degree, 0);
+            for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+                const std::uint64_t modulus = moduli[tower];
+                const std::size_t base = tower * ring_degree;
+                for (std::size_t i = 0; i < ring_degree; ++i) {
+                    mask_coeffs[base + i] =
+                        detail::sample_modulus_element(seed, modulus);
+                }
+            }
+            std::vector<std::uint64_t> mask_ntt = mask_coeffs;
+            ckks_matrix::transform_poly_to_ntt_inplace(context, parms_id, mask_ntt.data());
+            seal::Ciphertext masked =
+                ckks_matrix::materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+                    context, ciphertexts, strip, mask_ntt);
+            profile.online_comm_bytes += static_cast<std::uint64_t>(
+                masked.save_size(seal::compr_mode_type::none));
+            runtime->send_seal_object(masked);
+
+            const std::uint64_t modulus = moduli.front();
+            PendingFieldToRing& strip_pending = pending[strip];
+            strip_pending.active_scale = masked.scale();
+            strip_pending.modulus = modulus;
+            strip_pending.indices.reserve(rows_per_ct * cols);
+            strip_pending.q_share.reserve(rows_per_ct * cols);
+            for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {
+                const std::size_t row = strip * rows_per_ct + row_in_strip;
+                if (row >= rows) {
+                    break;
+                }
+                for (std::size_t col = 0; col < cols; ++col) {
+                    const std::size_t coeff_index = col * rows_per_ct + row_in_strip;
+                    const std::uint64_t mask_q = mask_coeffs[coeff_index] % modulus;
+                    const std::uint64_t p1_q = mask_q == 0 ? 0 : modulus - mask_q;
+                    strip_pending.indices.emplace_back(row, col);
+                    strip_pending.q_share.push_back(p1_q);
+                }
+            }
+        }
+    }
+
+    std::vector<BatchedFieldToRingGroup> f2r_groups;
+    for (const PendingFieldToRing& strip_pending : pending) {
+        if (strip_pending.q_share.empty()) {
+            continue;
+        }
+        const int bit_out = detail::f2r_output_bits_for_scale(
+            strip_pending.active_scale, strip_pending.modulus,
+            share_integer_bits);
+        BatchedFieldToRingGroup* group = nullptr;
+        for (auto& candidate : f2r_groups) {
+            if (candidate.modulus == strip_pending.modulus &&
+                candidate.bit_out == bit_out) {
+                group = &candidate;
+                break;
+            }
+        }
+        if (!group) {
+            f2r_groups.push_back({strip_pending.modulus, bit_out, {}, {}});
+            group = &f2r_groups.back();
+        }
+        if (strip_pending.q_share.size() != strip_pending.indices.size()) {
+            throw std::runtime_error("GPU CKKScoeff->MPC has mismatched pending F2R metadata");
+        }
+        group->q_share.reserve(group->q_share.size() + strip_pending.q_share.size());
+        group->entries.reserve(group->entries.size() + strip_pending.indices.size());
+        for (std::size_t i = 0; i < strip_pending.q_share.size(); ++i) {
+            const auto [row, col] = strip_pending.indices[i];
+            group->q_share.push_back(strip_pending.q_share[i]);
+            group->entries.push_back({strip_pending.active_scale, row, col});
+        }
+    }
+
+    for (const BatchedFieldToRingGroup& group : f2r_groups) {
+        const FieldToRingResult ring = field_to_ring_local_share(
+            group.q_share, group.modulus, group.bit_out);
+        if (ring.ring_share.size() != group.entries.size()) {
+            throw std::runtime_error("SCI field-to-ring returned an invalid share count");
+        }
+        profile.online_comm_bytes += ring.comm_bytes;
+        profile.online_ms += ring.wall_ms;
+        for (std::size_t i = 0; i < group.entries.size(); ++i) {
+            const BatchedFieldToRingEntry& entry = group.entries[i];
+            const double value =
+                static_cast<double>(ring.ring_share[i]) /
+                entry.active_scale;
+            if (runtime->is_alice()) {
+                shares.p0[entry.row][entry.col] = value;
+            } else {
+                shares.p1[entry.row][entry.col] = value;
+            }
+        }
+    }
+    profile.total_ms = detail::elapsed_ms(start);
+    profile.online_ms = profile.total_ms;
+    profile.total_comm_bytes = profile.offline_comm_bytes + profile.online_comm_bytes;
+    return shares;
+}
+
+inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ct,
+    std::uint64_t seed,
+    linear::ConversionProfile& profile) {
+    if (ciphertexts.ciphertexts.empty()) {
+        throw std::invalid_argument("GPU CKKScoeff->MPC conversion needs ciphertexts");
+    }
+    const std::size_t expected_count = (rows + rows_per_ct - 1) / rows_per_ct;
+    if (ciphertexts.ciphertexts.size() != expected_count) {
+        throw std::invalid_argument("GPU CKKScoeff->MPC ciphertext count mismatch");
+    }
+
+    const auto start = detail::Clock::now();
+    struct CoeffShareEntry {
+        std::size_t row;
+        std::size_t col;
+        std::uint64_t p0_q;
+        std::uint64_t p1_q;
+    };
+
+    linear::MpcMatrixShares shares;
+    shares.p0.assign(rows, std::vector<double>(cols, 0.0));
+    shares.p1.assign(rows, std::vector<double>(cols, 0.0));
+    std::vector<CoeffShareEntry> entries;
+    entries.reserve(rows * cols);
+
+    seal::Decryptor decryptor(context, secret_key);
+    std::uint64_t active_modulus = 0;
+    double active_scale = 0.0;
+    std::uint64_t masked_ciphertext_comm_bytes = 0;
+
+    for (std::size_t strip = 0; strip < expected_count; ++strip) {
+        const auto parms_id = ciphertexts.parms_id;
+        const auto data = context.get_context_data(parms_id);
+        if (!data) {
+            throw std::invalid_argument("invalid GPU parms_id in CKKScoeff->MPC conversion");
+        }
+        const std::size_t ring_degree = data->parms().poly_modulus_degree();
+        const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+        if (moduli.empty()) {
+            throw std::invalid_argument("GPU CKKScoeff->MPC conversion saw empty modulus chain");
+        }
+        if (rows_per_ct * cols > ring_degree) {
+            throw std::invalid_argument("coefficient-packed matrix shape exceeds ring degree");
+        }
+        if (active_modulus == 0) {
+            active_modulus = moduli.front();
+            active_scale = ciphertexts.scale;
+        } else if (active_modulus != moduli.front()) {
+            throw std::invalid_argument("GPU CKKScoeff->MPC conversion saw inconsistent moduli");
+        }
+
+        std::vector<std::uint64_t> mask_coeffs(moduli.size() * ring_degree, 0);
+        for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+            const std::uint64_t modulus = moduli[tower];
+            const std::size_t base = tower * ring_degree;
+            for (std::size_t i = 0; i < ring_degree; ++i) {
+                mask_coeffs[base + i] =
+                    detail::sample_modulus_element(seed, modulus);
+            }
+        }
+
+        std::vector<std::uint64_t> mask_ntt = mask_coeffs;
+        ckks_matrix::transform_poly_to_ntt_inplace(context, parms_id, mask_ntt.data());
+        seal::Ciphertext masked =
+            ckks_matrix::materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+                context, ciphertexts, strip, mask_ntt);
+        masked_ciphertext_comm_bytes += static_cast<std::uint64_t>(
+            masked.save_size(seal::compr_mode_type::none));
+        if (active_scale == 0.0) {
+            active_scale = masked.scale();
+        }
+
+        seal::Plaintext masked_plain;
+        decryptor.decrypt(masked, masked_plain);
+        std::vector<std::uint64_t> masked_coeffs(
+            masked_plain.data(), masked_plain.data() + masked_plain.coeff_count());
+        ckks_matrix::transform_poly_from_ntt_inplace(
+            context, parms_id, masked_coeffs.data());
+
+        const std::uint64_t modulus = moduli.front();
+        for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {
+            const std::size_t row = strip * rows_per_ct + row_in_strip;
+            if (row >= rows) {
+                break;
+            }
+            for (std::size_t col = 0; col < cols; ++col) {
+                const std::size_t coeff_index = col * rows_per_ct + row_in_strip;
+                const std::uint64_t p0_q = masked_coeffs[coeff_index] % modulus;
+                const std::uint64_t mask_q = mask_coeffs[coeff_index] % modulus;
+                const std::uint64_t p1_q = mask_q == 0 ? 0 : modulus - mask_q;
+                entries.push_back({row, col, p0_q, p1_q});
+            }
+        }
+    }
+
+    std::vector<std::uint64_t> p0_q(entries.size(), 0);
+    std::vector<std::uint64_t> p1_q(entries.size(), 0);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        p0_q[i] = entries[i].p0_q;
+        p1_q[i] = entries[i].p1_q;
+    }
+    const detail::LocalRingShareVectors ring_shares =
+        detail::field_to_ring_plain_shares(p0_q, p1_q, active_modulus);
+
+    profile.online_comm_bytes += masked_ciphertext_comm_bytes + ring_shares.comm_bytes;
+    profile.total_comm_bytes =
+        profile.offline_comm_bytes + profile.online_comm_bytes;
+    profile.total_ms = detail::elapsed_ms(start);
+    profile.online_ms = profile.total_ms;
+
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        shares.p0[entries[i].row][entries[i].col] =
+            static_cast<double>(ring_shares.p0[i]) / active_scale;
+        shares.p1[entries[i].row][entries[i].col] =
+            static_cast<double>(ring_shares.p1[i]) / active_scale;
+    }
+    return shares;
+}
+#endif
 
 }  // namespace transformer_ckks::runtime

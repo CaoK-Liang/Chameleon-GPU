@@ -128,6 +128,12 @@ MlweMatrixCiphertext decompose_gpu_rlwe_to_mlwe_timed(
 std::vector<seal::Ciphertext> materialize_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& packed);
+
+seal::Ciphertext materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index,
+    const std::vector<std::uint64_t>& c0_ntt_mask);
 #endif
 
 MlweMatrixCiphertext encrypt_matrix_mlwe(

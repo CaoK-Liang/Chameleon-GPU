@@ -517,6 +517,27 @@ MpcMatrixShares coeff_rlwe_to_mpc(
     return shares;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+MpcMatrixShares coeff_rlwe_to_mpc(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ct,
+    std::uint64_t seed,
+    ConversionProfile& profile) {
+    if (two_party::active_runtime()) {
+        return two_party::coeff_rlwe_to_mpc_bridge(
+            context, secret_key, ciphertexts, rows, cols, rows_per_ct,
+            seed, profile);
+    }
+    return two_party::coeff_rlwe_to_mpc_gpu_local(
+        context, secret_key, ciphertexts, rows, cols, rows_per_ct,
+        seed, profile);
+}
+#endif
+
 struct ProjectionWorkResult {
     std::vector<seal::Ciphertext> coeff_rlwe;
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
@@ -566,10 +587,20 @@ ProjectionWorkResult run_projection(
             config.branch_openmp, &result.profile.ptct);
 #endif
 
-        result.mpc = coeff_rlwe_to_mpc(
-            context, secret_key, result.coeff_rlwe, shape.plaintext_rows,
-            shape.ciphertext_cols, rows_per_ct, mask_seed,
-            result.profile.output_rlwe_to_mpc);
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        if (!result.gpu_coeff_rlwe.ciphertexts.empty()) {
+            result.mpc = coeff_rlwe_to_mpc(
+                context, secret_key, result.gpu_coeff_rlwe, shape.plaintext_rows,
+                shape.ciphertext_cols, rows_per_ct, mask_seed,
+                result.profile.output_rlwe_to_mpc);
+        } else
+#endif
+        {
+            result.mpc = coeff_rlwe_to_mpc(
+                context, secret_key, result.coeff_rlwe, shape.plaintext_rows,
+                shape.ciphertext_cols, rows_per_ct, mask_seed,
+                result.profile.output_rlwe_to_mpc);
+        }
 
         result.profile.total_ms = elapsed_ms(total_start);
         result.profile.ok = true;
@@ -593,7 +624,7 @@ ProjectionWorkResult receive_projection_from_server(
     const auto total_start = Clock::now();
     try {
         result.mpc = coeff_rlwe_to_mpc(
-            context, secret_key, {}, shape.plaintext_rows,
+            context, secret_key, std::vector<seal::Ciphertext>{}, shape.plaintext_rows,
             shape.ciphertext_cols, rows_per_ct, mask_seed,
             result.profile.output_rlwe_to_mpc);
         result.profile.total_ms = elapsed_ms(total_start);

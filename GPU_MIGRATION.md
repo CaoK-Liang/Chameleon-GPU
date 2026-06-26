@@ -76,8 +76,15 @@ Current CUDA coverage:
 - Transformer linear projection outputs now carry GPU packed RLWE alongside the
   existing SEAL ciphertext vectors. `linear_QKV`, `linear_fc1`, `linear_fc2`,
   and `multi_head_attention` use `pack_mlwe_to_gpu_rlwe_timed` when the GPU
-  ModPack key-switch path is enabled, then materialize only for the current
-  CKKS-to-MPC bridge.
+  ModPack key-switch path is enabled, then pass `GpuPackedRlweCiphertexts`
+  directly into the CKKS-to-MPC bridge. When a GPU output pointer is supplied,
+  `pack_mlwe_to_rlwe_prefer_gpu` no longer materializes the compatibility
+  `std::vector<seal::Ciphertext>`.
+- The CKKS-to-MPC bridge now has a GPU packed RLWE input path. P1 samples the
+  coefficient mask on host, NTTs it, adds it into the device RLWE c0 component
+  on CUDA, and materializes only the masked ciphertext required by the current
+  SEAL-based wire/decrypt boundary. Local single-process validation uses the
+  same masked-GPU path instead of downloading the original GPU RLWE output.
 - Flattened switching-key batches now have a CUDA device cache keyed by
   modulus level, key id, strip width, and component range. The final ModPack
   path also reuses per-worker CUDA scratch buffers for B-strip packing,
@@ -297,15 +304,17 @@ Current checks:
 - GPU RLWE-to-MLWE decomposition exact output match against the CPU
   `mod_decomp_to_matrices` mapping for both coeff-form and NTT-form RLWE
   inputs.
+- Transformer `demo_encoder_24layer --model=bert-base --seq=64 --layers=1`
+  runs through QKV, MHA, FC1, and FC2 with GPU packed RLWE outputs feeding the
+  CKKS-to-MPC bridge directly.
 
 Next replacement targets:
 
-1. Add GPU-aware consumer paths after `linear_QKV`, `linear_fc1`, `linear_fc2`,
-   and `multi_head_attention` so downstream stages can accept
-   `GpuPackedRlweCiphertexts` directly instead of using the materialized SEAL
-   vectors.
-2. Make the CKKS-to-MPC bridge accept `GpuPackedRlweCiphertexts` and perform
-   any required masking/opening from the GPU RLWE buffer.
+1. Add GPU-aware consumer paths after the CKKS-to-MPC boundary where nonlinear
+   and residual stages still expect host MPC/SEAL objects.
+2. Replace the remaining masked `seal::Ciphertext` communication/decrypt
+   boundary in CKKS-to-MPC with a raw GPU/RNS wire format and GPU-side decrypt
+   or opening path.
 3. Replace remaining SEAL evaluator boundaries for rotations, add, multiply,
    rescale, and nonlinear polynomial evaluation.
 4. Audit remaining legacy host-only callers and route them through the device

@@ -2005,6 +2005,41 @@ std::vector<seal::Ciphertext> materialize_gpu_rlwe_ciphertexts(
     }
     return outputs;
 }
+
+seal::Ciphertext materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index,
+    const std::vector<std::uint64_t>& c0_ntt_mask) {
+    if (index >= packed.ciphertexts.size())
+        throw std::out_of_range("GPU RLWE ciphertext index out of range");
+    if (!packed.ciphertexts[index])
+        throw std::invalid_argument("GPU RLWE ciphertext output is empty");
+
+    auto context_data = context.get_context_data(packed.parms_id);
+    if (!context_data)
+        throw std::invalid_argument("invalid GPU RLWE parms_id");
+    const std::size_t degree = context_data->parms().poly_modulus_degree();
+    const std::size_t tower_count = context_data->parms().coeff_modulus().size();
+    if (c0_ntt_mask.size() != degree * tower_count)
+        throw std::invalid_argument("GPU RLWE c0 mask size mismatch");
+
+    const auto& device_ciphertext = *packed.ciphertexts[index];
+    if (!device_ciphertext.is_ntt_form)
+        throw std::invalid_argument("GPU RLWE ciphertext must be in NTT form");
+    if (device_ciphertext.component_count() < 2 ||
+        device_ciphertext.poly_modulus_degree() != degree ||
+        device_ciphertext.tower_count() != tower_count)
+        throw std::invalid_argument("GPU RLWE ciphertext shape mismatch");
+
+    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    auto device_mask = gpu::gpu_upload_rns_poly(gpu_context, c0_ntt_mask);
+    auto masked_device = gpu::gpu_clone_rlwe_ciphertext(device_ciphertext);
+    gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
+        gpu_context, masked_device, device_mask);
+    return make_ciphertext_from_device_ntt_rlwe(
+        context, packed.parms_id, masked_device, masked_device.scale);
+}
 #endif
 
 MlweMatrixCiphertext encrypt_matrix_mlwe(

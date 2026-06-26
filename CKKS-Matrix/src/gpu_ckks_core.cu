@@ -2622,6 +2622,30 @@ GpuDeviceRlweCiphertext gpu_clone_rlwe_ciphertext(
     return cloned;
 }
 
+void gpu_add_rns_poly_to_rlwe_c0_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext,
+    const GpuDeviceRnsPolynomial& poly) {
+    if (ciphertext.empty() || ciphertext.component_count() == 0)
+        throw std::invalid_argument("device RLWE ciphertext is empty");
+    if (poly.empty())
+        throw std::invalid_argument("device RNS polynomial is empty");
+    if (ciphertext.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext.tower_count() != context.coeff_moduli.size() ||
+        poly.poly_modulus_degree() != context.poly_modulus_degree ||
+        poly.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE/mask shape mismatch");
+
+    const auto& tables = cached_gpu_tables(context);
+    const std::size_t total = context.rns_word_count();
+    constexpr int block_size = 256;
+    const int grid = static_cast<int>((total + block_size - 1) / block_size);
+    rns_add_kernel<<<grid, block_size>>>(
+        ciphertext.component_data(0), poly.data(), tables.moduli.get(),
+        context.poly_modulus_degree, total);
+    check_cuda(cudaGetLastError(), "add RNS poly to device RLWE c0");
+}
+
 GpuDeviceRlweCiphertext gpu_make_rlwe_accumulator_from_c0_ntt(
     const GpuDeviceRnsPolynomial& c0_ntt,
     std::size_t component_count,
