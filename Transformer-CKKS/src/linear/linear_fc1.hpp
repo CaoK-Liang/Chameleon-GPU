@@ -71,7 +71,8 @@ LinearFc1Result run_linear_fc1(
     const seal::SecretKey& secret_key,
     const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
     const MpcMatrixShares& layernorm_transposed_shares,
-    const HostMatrix& fc1_weight_transposed);
+    const HostMatrix& fc1_weight_transposed,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 LinearFc1Result run_bert_large_128_linear_fc1(
     const seal::SEALContext& context,

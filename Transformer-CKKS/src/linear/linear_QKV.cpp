@@ -751,7 +751,11 @@ LinearQkvResult run_linear_qkv(
     const seal::SecretKey& secret_key,
     const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
     const MpcMatrixShares& input_transposed_shares,
-    const LinearQkvWeights& weights) {
+    const LinearQkvWeights& weights,
+    const ckks_matrix::GpuCkksBackend* gpu_backend) {
+#if !defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    (void)gpu_backend;
+#endif
     if (!is_supported_hidden_size(config.hidden_size)) {
         throw std::invalid_argument("linear_QKV supports hidden_size=1024 or 768");
     }
@@ -799,11 +803,17 @@ LinearQkvResult run_linear_qkv(
     two_party::GpuCoeffRlweBridgeResult input_gpu_rlwe;
     const bool use_gpu_input_rlwe = gpu_modpack_rlwe_enabled();
     if (use_gpu_input_rlwe) {
-        ckks_matrix::SealGpuCkksBackend gpu_backend(
-            context, nullptr, &public_key);
-        input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
-            gpu_backend, input_transposed_shares, rows_per_ct,
-            ckks_scale(config));
+        if (gpu_backend != nullptr) {
+            input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
+                *gpu_backend, input_transposed_shares, rows_per_ct,
+                ckks_scale(config));
+        } else {
+            ckks_matrix::SealGpuCkksBackend seal_gpu_backend(
+                context, nullptr, &public_key);
+            input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
+                seal_gpu_backend, input_transposed_shares, rows_per_ct,
+                ckks_scale(config));
+        }
         output.input_mpc_to_coeff_rlwe = input_gpu_rlwe.profile;
     } else
 #endif

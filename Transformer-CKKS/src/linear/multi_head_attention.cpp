@@ -473,7 +473,11 @@ MultiHeadAttentionResult run_multi_head_attention(
     const seal::SecretKey& secret_key,
     const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
     const MpcMatrixShares& attention_head_transposed_shares,
-    const HostMatrix& output_weight_transposed) {
+    const HostMatrix& output_weight_transposed,
+    const ckks_matrix::GpuCkksBackend* gpu_backend) {
+#if !defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    (void)gpu_backend;
+#endif
     validate_config(config);
     const auto total_start = Clock::now();
     const std::size_t rows_per_ct =
@@ -498,11 +502,17 @@ MultiHeadAttentionResult run_multi_head_attention(
     two_party::GpuCoeffRlweBridgeResult input_gpu_rlwe;
     const bool use_gpu_input_rlwe = gpu_modpack_rlwe_enabled();
     if (use_gpu_input_rlwe) {
-        ckks_matrix::SealGpuCkksBackend gpu_backend(
-            context, nullptr, &public_key);
-        input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
-            gpu_backend, attention_head_transposed_shares, rows_per_ct,
-            ckks_scale(config));
+        if (gpu_backend != nullptr) {
+            input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
+                *gpu_backend, attention_head_transposed_shares, rows_per_ct,
+                ckks_scale(config));
+        } else {
+            ckks_matrix::SealGpuCkksBackend seal_gpu_backend(
+                context, nullptr, &public_key);
+            input_gpu_rlwe = two_party::mpc_to_coeff_rlwe_bridge(
+                seal_gpu_backend, attention_head_transposed_shares, rows_per_ct,
+                ckks_scale(config));
+        }
         output.input_mpc_to_coeff_rlwe = input_gpu_rlwe.profile;
     } else
 #endif

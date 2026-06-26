@@ -799,6 +799,25 @@ int main(int argc, char** argv) {
             runtime::warmup_sci_bridge_runtime();
         }
 
+        const ckks_matrix::GpuCkksBackend* qkv_gpu_backend_ptr = nullptr;
+        const ckks_matrix::GpuCkksBackend* mha_gpu_backend_ptr = nullptr;
+        const ckks_matrix::GpuCkksBackend* fc1_gpu_backend_ptr = nullptr;
+        const ckks_matrix::GpuCkksBackend* fc2_gpu_backend_ptr = nullptr;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+        ckks_matrix::SealGpuCkksBackend qkv_gpu_backend(
+            qkv_context, nullptr, &qkv_public_key);
+        ckks_matrix::SealGpuCkksBackend mha_gpu_backend(
+            mha_context, nullptr, &mha_public_key);
+        ckks_matrix::SealGpuCkksBackend fc1_gpu_backend(
+            fc1_context, nullptr, &fc1_public_key);
+        ckks_matrix::SealGpuCkksBackend fc2_gpu_backend(
+            fc2_context, nullptr, &fc2_public_key);
+        qkv_gpu_backend_ptr = &qkv_gpu_backend;
+        mha_gpu_backend_ptr = &mha_gpu_backend;
+        fc1_gpu_backend_ptr = &fc1_gpu_backend;
+        fc2_gpu_backend_ptr = &fc2_gpu_backend;
+#endif
+
         const double setup_ms = elapsed_ms(setup_start);
 
         const double hidden_state_std =
@@ -932,7 +951,8 @@ int main(int argc, char** argv) {
         }
         linear::LinearQkvResult qkv = linear::run_linear_qkv(
             qkv_config, qkv_context, qkv_public_key, qkv_secret_key,
-            qkv_modpack_keys, input_shares, qkv_weights);
+            qkv_modpack_keys, input_shares, qkv_weights,
+            qkv_gpu_backend_ptr);
         stages.push_back({"QKV", qkv.total_ms, qkv_comm(qkv)});
 
         if (verbose) {
@@ -984,7 +1004,8 @@ int main(int argc, char** argv) {
         }
         linear::MultiHeadAttentionResult mha = linear::run_multi_head_attention(
             mha_config, mha_context, mha_public_key, mha_secret_key,
-            mha_modpack_keys, attention.output_transposed, mha_weight_transposed);
+            mha_modpack_keys, attention.output_transposed, mha_weight_transposed,
+            mha_gpu_backend_ptr);
         stages.push_back({"Multi-head attention", mha.total_ms,
                           multi_head_comm(mha)});
         if (verbose) {
@@ -1035,7 +1056,7 @@ int main(int argc, char** argv) {
         linear::LinearFc1Result fc1 = linear::run_linear_fc1(
             fc1_config, fc1_context, fc1_public_key, fc1_secret_key,
             fc1_modpack_keys, layernorm1.normalized_mpc,
-            fc1_weight_transposed);
+            fc1_weight_transposed, fc1_gpu_backend_ptr);
         stages.push_back({"FC1", fc1.total_ms, fc1_comm(fc1)});
         if (verbose) {
             std::cerr << "[encoder] FC1 max_abs p0="
@@ -1067,7 +1088,8 @@ int main(int argc, char** argv) {
         }
         linear::LinearFc2Result fc2 = linear::run_linear_fc2(
             fc2_config, fc2_context, fc2_public_key, fc2_secret_key,
-            fc2_modpack_keys, gelu.gelu_mpc, fc2_weight_transposed);
+            fc2_modpack_keys, gelu.gelu_mpc, fc2_weight_transposed,
+            fc2_gpu_backend_ptr);
         stages.push_back({"FC2", fc2.total_ms, fc2_comm(fc2)});
 
         const auto ffn_residual_start = Clock::now();

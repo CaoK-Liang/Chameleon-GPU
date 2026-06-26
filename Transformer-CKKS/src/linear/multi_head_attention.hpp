@@ -70,7 +70,8 @@ MultiHeadAttentionResult run_multi_head_attention(
     const seal::SecretKey& secret_key,
     const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
     const MpcMatrixShares& attention_head_transposed_shares,
-    const HostMatrix& output_weight_transposed);
+    const HostMatrix& output_weight_transposed,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 MultiHeadAttentionResult run_bert_large_128_multi_head_attention(
     const seal::SEALContext& context,

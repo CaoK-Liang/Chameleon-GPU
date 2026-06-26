@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace ckks_matrix {
+class GpuCkksBackend;
+}
+
 namespace transformer_ckks::linear {
 
 struct ConversionProfile {
@@ -99,7 +103,8 @@ LinearQkvResult run_linear_qkv(
     const seal::SecretKey& secret_key,
     const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
     const MpcMatrixShares& input_transposed_shares,
-    const LinearQkvWeights& weights);
+    const LinearQkvWeights& weights,
+    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
 
 LinearQkvResult run_bert_large_128_linear_qkv(
     const seal::SEALContext& context,
