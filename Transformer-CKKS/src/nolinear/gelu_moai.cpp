@@ -544,6 +544,125 @@ std::vector<seal::Ciphertext> eval_moai_gelu_polynomial(
     return output;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+ckks_matrix::GpuPackedRlweCiphertexts multiply_plain_rescale_gpu(
+    const seal::SEALContext& context,
+    seal::CKKSEncoder& encoder,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    double constant,
+    double plain_scale,
+    double target_scale) {
+    seal::Plaintext plain;
+    encoder.encode(constant, ciphertexts.parms_id, plain_scale, plain);
+    return gpu_multiply_plain_rescale_packed(
+        context, ciphertexts, plain, target_scale, true);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts eval_moai_gelu_polynomial_gpu(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    const MoaiGeluConfig& config,
+    const std::vector<seal::Ciphertext>& input,
+    MoaiGeluStage& stage) {
+    const auto start = Clock::now();
+    seal::CKKSEncoder encoder(context);
+    const double target_scale = ckks_scale(config);
+    const std::array<double, 25> coeffs =
+        scaled_moai_coefficients(config.input_scale_factor);
+
+    std::vector<ckks_matrix::GpuPackedRlweCiphertexts> x_n(25);
+    x_n[1] = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(context, input);
+    x_n[1] = multiply_plain_rescale_gpu(
+        context, encoder, x_n[1], config.input_scale_factor, x_n[1].scale,
+        target_scale);
+
+    x_n[2] = gpu_square_rescale_packed(
+        context, x_n[1], relin_keys, target_scale, true);
+    x_n[4] = gpu_square_rescale_packed(
+        context, x_n[2], relin_keys, target_scale, true);
+    x_n[8] = gpu_square_rescale_packed(
+        context, x_n[4], relin_keys, target_scale, true);
+    x_n[16] = gpu_square_rescale_packed(
+        context, x_n[8], relin_keys, target_scale, true);
+
+    for (int i = 2; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 1)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[1], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    for (int i = 4; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 2)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[2], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    for (int i = 4; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 3)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[3], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    for (int i = 8; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 4)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[4], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    for (int i = 8; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 5)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[5], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    for (int i = 8; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 6)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[6], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    for (int i = 8; i < 17; i *= 2) {
+        x_n[static_cast<std::size_t>(i + 7)] =
+            gpu_multiply_rescale_packed(
+                context, x_n[7], x_n[static_cast<std::size_t>(i)],
+                relin_keys, target_scale, true);
+    }
+
+    x_n[24] = gpu_multiply_rescale_packed(
+        context, x_n[8], x_n[16], relin_keys, target_scale, true);
+
+    ckks_matrix::GpuPackedRlweCiphertexts result;
+    for (int i = 1; i < 25; ++i) {
+        auto power = ckks_matrix::mod_switch_gpu_rlwe_ciphertexts_to(
+            context, x_n[static_cast<std::size_t>(i)], x_n[24].parms_id);
+        auto term = multiply_plain_rescale_gpu(
+            context, encoder, power,
+            coeffs[static_cast<std::size_t>(24 - i)], power.scale,
+            target_scale);
+        if (i == 1) {
+            result = std::move(term);
+        } else {
+            result = ckks_matrix::add_gpu_rlwe_ciphertexts(
+                context, result, term);
+        }
+    }
+
+    seal::Plaintext constant;
+    encoder.encode(coeffs[24], result.parms_id, result.scale, constant);
+    ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+        context, result, constant);
+    ckks_matrix::set_gpu_rlwe_ciphertexts_scale(result, target_scale);
+    stage.online_ms = elapsed_ms(start);
+    return result;
+}
+#endif
+
 linear::MpcMatrixShares slot_rlwe_to_mpc_shares(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key,
@@ -713,6 +832,123 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares(
     return shares;
 }
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+std::vector<std::complex<double>> decode_gpu_ntt_plain(
+    seal::CKKSEncoder& encoder,
+    seal::parms_id_type parms_id,
+    double scale,
+    const std::vector<std::uint64_t>& plain_ntt) {
+    seal::Plaintext plain;
+    plain.resize(plain_ntt.size());
+    std::copy(plain_ntt.begin(), plain_ntt.end(), plain.data());
+    plain.parms_id() = parms_id;
+    plain.scale() = scale;
+    std::vector<std::complex<double>> decoded;
+    encoder.decode(plain, decoded);
+    return decoded;
+}
+
+linear::MpcMatrixShares slot_rlwe_to_mpc_shares_gpu(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const MoaiGeluConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    MoaiGeluStage& stage) {
+    two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
+    if (runtime) {
+        auto materialized =
+            ckks_matrix::materialize_gpu_rlwe_ciphertexts(context, ciphertexts);
+        return slot_rlwe_to_mpc_shares(
+            context, secret_key, config, materialized, stage);
+    }
+
+    const auto start = Clock::now();
+    seal::CKKSEncoder encoder(context);
+    const std::size_t slots = encoder.slot_count();
+    const std::size_t ct_count = ciphertexts.ciphertexts.size();
+    std::uint64_t seed = config.mask_seed;
+    std::vector<std::vector<double>> p0_slots(
+        ct_count, std::vector<double>(slots, 0.0));
+    std::vector<std::vector<double>> p1_slots(
+        ct_count, std::vector<double>(slots, 0.0));
+    std::vector<std::vector<double>> real_masks(
+        ct_count, std::vector<double>(slots, 0.0));
+    std::vector<std::vector<double>> imag_masks(
+        ct_count, std::vector<double>(slots, 0.0));
+    const std::vector<double> imag_signs =
+        make_x_n_over_2_imag_signs(config.poly_modulus_degree);
+
+    for (std::size_t ct_index = 0; ct_index < ct_count; ct_index += 2) {
+        const std::size_t imag_index = ct_index + 1;
+        const bool has_imag = imag_index < ct_count;
+        for (std::size_t i = 0; i < slots; ++i) {
+            real_masks[ct_index][i] = sample_mask(seed);
+            if (has_imag) {
+                imag_masks[imag_index][i] = sample_mask(seed);
+            }
+        }
+    }
+
+    const std::size_t pair_count = (ct_count + 1) / 2;
+    std::vector<std::uint64_t> pair_comm_bytes(pair_count, 0);
+    for (std::size_t pair = 0; pair < pair_count; ++pair) {
+        const std::size_t ct_index = pair * 2;
+        const std::size_t imag_index = ct_index + 1;
+        const bool has_imag = imag_index < ct_count;
+
+        auto packed = ckks_matrix::select_gpu_rlwe_ciphertext(
+            ciphertexts, ct_index);
+        seal::Plaintext mask_plain;
+        encoder.encode(real_masks[ct_index], packed.parms_id, packed.scale,
+                       mask_plain);
+        ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+            context, packed, mask_plain);
+
+        if (has_imag) {
+            auto masked_imag = ckks_matrix::select_gpu_rlwe_ciphertext(
+                ciphertexts, imag_index);
+            seal::Plaintext imag_mask_plain;
+            encoder.encode(imag_masks[imag_index], masked_imag.parms_id,
+                           masked_imag.scale, imag_mask_plain);
+            ckks_matrix::add_plain_to_gpu_rlwe_ciphertexts_inplace(
+                context, masked_imag, imag_mask_plain);
+            ckks_matrix::multiply_by_x_power_gpu_rlwe_ciphertexts_inplace(
+                context, masked_imag, config.poly_modulus_degree / 2);
+            packed = ckks_matrix::add_gpu_rlwe_ciphertexts(
+                context, packed, masked_imag);
+        }
+
+        pair_comm_bytes[pair] =
+            ckks_matrix::gpu_rlwe_ciphertext_uncompressed_bytes(
+                context, packed, 0);
+
+        const auto plain_ntt =
+            ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+                context, secret_key, packed, 0);
+        const auto decoded =
+            decode_gpu_ntt_plain(
+                encoder, packed.parms_id, packed.scale, plain_ntt);
+        for (std::size_t i = 0; i < slots; ++i) {
+            p0_slots[ct_index][i] = decoded[i].real();
+            p1_slots[ct_index][i] = -real_masks[ct_index][i];
+            if (has_imag) {
+                p0_slots[imag_index][i] = imag_signs[i] * decoded[i].imag();
+                p1_slots[imag_index][i] = -imag_masks[imag_index][i];
+            }
+        }
+    }
+    for (std::uint64_t bytes : pair_comm_bytes) {
+        stage.online_comm_bytes += bytes;
+    }
+
+    linear::MpcMatrixShares shares;
+    shares.p0 = unpack_gelu_slots(p0_slots, config);
+    shares.p1 = unpack_gelu_slots(p1_slots, config);
+    stage.online_ms = elapsed_ms(start);
+    return shares;
+}
+#endif
+
 double eval_moai_poly_scalar(double x) {
     const auto& coeffs = moai_gelu_coeff_high_to_low();
     double y = 0.0;
@@ -806,6 +1042,20 @@ MoaiGeluResult run_moai_gelu(
         result.total_ms = elapsed_ms(total_start);
         return result;
     }
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    if (gpu_nonlinear_eval_enabled()) {
+        auto gelu_gpu =
+            eval_moai_gelu_polynomial_gpu(context, relin_keys, config,
+                                          input_cts, result.he_polynomial);
+        result.gelu_mpc =
+            slot_rlwe_to_mpc_shares_gpu(context, secret_key, config, gelu_gpu,
+                                        result.slot_rlwe_to_mpc);
+        result.gelu = open_moai_gelu_shares(result.gelu_mpc);
+        result.total_ms = elapsed_ms(total_start);
+        return result;
+    }
+#endif
 
     std::vector<seal::Ciphertext> gelu_cts =
         eval_moai_gelu_polynomial(context, relin_keys, config, input_cts,
