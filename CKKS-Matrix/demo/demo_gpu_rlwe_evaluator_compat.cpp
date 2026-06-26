@@ -1,8 +1,12 @@
 #include "algorithm2.hpp"
+#include "native_gpu_ckks_backend.hpp"
+#include "seal_gpu_ckks_backend.hpp"
 
 #include <seal/seal.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -73,6 +77,24 @@ void require_ciphertext_equal(
               << ", words_per_component=" << words << '\n';
 }
 
+void require_vector_equal(
+    const std::string& name,
+    const std::vector<std::uint64_t>& actual,
+    const std::vector<std::uint64_t>& expected) {
+    if (actual.size() != expected.size()) {
+        throw std::runtime_error(name + " size mismatch");
+    }
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        if (actual[i] != expected[i]) {
+            std::cerr << name << " mismatch at word=" << i
+                      << ": actual=" << actual[i]
+                      << ", expected=" << expected[i] << '\n';
+            throw std::runtime_error(name + " data mismatch");
+        }
+    }
+    std::cout << name << " ok, words=" << actual.size() << '\n';
+}
+
 }  // namespace
 
 int main() {
@@ -83,7 +105,6 @@ int main() {
     auto context = make_context();
     seal::KeyGenerator keygen(context);
     seal::SecretKey secret_key = keygen.secret_key();
-    (void)secret_key;
     seal::PublicKey public_key;
     keygen.create_public_key(public_key);
     seal::RelinKeys relin_keys;
@@ -105,6 +126,40 @@ int main() {
 
     auto gpu_lhs = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(context, {lhs});
     auto gpu_rhs = ckks_matrix::upload_seal_ciphertexts_to_gpu_rlwe(context, {rhs});
+    const auto backend_parms_id =
+        ckks_matrix::to_gpu_backend_parms_id(gpu_lhs.parms_id);
+    auto context_data = context.get_context_data(gpu_lhs.parms_id);
+    if (!context_data) {
+        throw std::runtime_error("invalid GPU lhs parms_id");
+    }
+    ckks_matrix::NativeGpuCkksLevelSpec native_level;
+    native_level.parms_id = backend_parms_id;
+    native_level.poly_modulus_degree =
+        context_data->parms().poly_modulus_degree();
+    native_level.coeff_moduli =
+        ckks_matrix::coeff_moduli(context, gpu_lhs.parms_id);
+    native_level.chain_index = context_data->chain_index();
+    ckks_matrix::NativeGpuCkksBackend native_backend(
+        {native_level}, backend_parms_id);
+    const std::size_t secret_key_words =
+        native_level.poly_modulus_degree * native_level.coeff_moduli.size();
+    std::vector<std::uint64_t> secret_key_ntt(secret_key_words, 0);
+    std::copy(secret_key.data().data(),
+              secret_key.data().data() +
+                  static_cast<std::ptrdiff_t>(secret_key_words),
+              secret_key_ntt.begin());
+    native_backend.set_secret_key_ntt(backend_parms_id, secret_key_ntt);
+    ckks_matrix::SealGpuCkksBackend seal_backend(context, &secret_key);
+    const auto seal_decrypted_ntt =
+        ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+            seal_backend, backend_parms_id, *gpu_lhs.ciphertexts.front());
+    const auto native_decrypted_ntt =
+        ckks_matrix::decrypt_gpu_rlwe_ciphertext_to_ntt_poly(
+            native_backend, backend_parms_id, *gpu_lhs.ciphertexts.front());
+    require_vector_equal(
+        "native_gpu_backend_decrypt_ntt", native_decrypted_ntt,
+        seal_decrypted_ntt);
+
     auto gpu_product = ckks_matrix::multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
         context, gpu_lhs, gpu_rhs, relin_keys);
     auto actual_products =

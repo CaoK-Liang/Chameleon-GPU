@@ -535,8 +535,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
 inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
-    const seal::SEALContext& context,
-    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuCkksBackend& gpu_backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     std::size_t rows,
     std::size_t cols,
@@ -559,7 +558,6 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
     if (!runtime->is_alice() && ciphertexts.ciphertexts.size() != expected_count) {
         throw std::invalid_argument("P1 GPU CKKScoeff->MPC ciphertext count mismatch");
     }
-    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
 
     struct PendingFieldToRing {
         double active_scale = 0.0;
@@ -586,12 +584,11 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             detail::RawRlweCiphertext masked =
                 detail::recv_raw_rlwe_ciphertext(*runtime);
             const auto parms_id = masked.parms_id;
-            const auto data = context.get_context_data(parms_id);
-            if (!data) {
-                throw std::invalid_argument("invalid masked parms_id in GPU CKKScoeff->MPC");
-            }
-            const std::size_t ring_degree = data->parms().poly_modulus_degree();
-            const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+            const auto backend_parms_id =
+                ckks_matrix::to_gpu_backend_parms_id(parms_id);
+            const auto level = gpu_backend.level_info(backend_parms_id);
+            const std::size_t ring_degree = level.poly_modulus_degree;
+            const auto moduli = level.coeff_moduli;
             if (moduli.empty()) {
                 throw std::invalid_argument("GPU CKKScoeff->MPC saw empty modulus chain");
             }
@@ -612,8 +609,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
 
             std::vector<std::uint64_t> coeffs =
                 ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
-                    gpu_backend, ckks_matrix::to_gpu_backend_parms_id(parms_id),
-                    masked.components,
+                    gpu_backend, backend_parms_id, masked.components,
                     masked.scale);
             for (std::size_t row_in_strip = 0; row_in_strip < rows_per_ct; ++row_in_strip) {
                 const std::size_t row = strip * rows_per_ct + row_in_strip;
@@ -628,12 +624,11 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             }
         } else {
             const auto parms_id = ciphertexts.parms_id;
-            const auto data = context.get_context_data(parms_id);
-            if (!data) {
-                throw std::invalid_argument("invalid GPU parms_id in P1 CKKScoeff->MPC");
-            }
-            const std::size_t ring_degree = data->parms().poly_modulus_degree();
-            const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+            const auto backend_parms_id =
+                ckks_matrix::to_gpu_backend_parms_id(parms_id);
+            const auto level = gpu_backend.level_info(backend_parms_id);
+            const std::size_t ring_degree = level.poly_modulus_degree;
+            const auto moduli = level.coeff_moduli;
             if (moduli.empty()) {
                 throw std::invalid_argument("P1 GPU CKKScoeff->MPC saw empty modulus chain");
             }
@@ -651,8 +646,9 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
                         detail::sample_modulus_element(seed, modulus);
                 }
             }
-            std::vector<std::uint64_t> mask_ntt = mask_coeffs;
-            ckks_matrix::transform_poly_to_ntt_inplace(context, parms_id, mask_ntt.data());
+            std::vector<std::uint64_t> mask_ntt =
+                gpu_backend.encode_coefficients(
+                    backend_parms_id, mask_coeffs, ciphertexts.scale, true).coeffs;
             detail::RawRlweCiphertext masked;
             masked.parms_id = parms_id;
             masked.scale = ciphertexts.scale;
@@ -660,7 +656,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             masked.tower_count = moduli.size();
             masked.components =
                 ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
-                    context, ciphertexts, strip, mask_ntt);
+                    gpu_backend, backend_parms_id, ciphertexts, strip, mask_ntt);
             profile.online_comm_bytes += detail::raw_rlwe_wire_bytes(masked);
             detail::send_raw_rlwe_ciphertext(*runtime, masked);
 
@@ -744,9 +740,24 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
     return shares;
 }
 
-inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
+inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
     const seal::SEALContext& context,
     const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ct,
+    std::uint64_t seed,
+    linear::ConversionProfile& profile,
+    int share_integer_bits = 20) {
+    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
+    return coeff_rlwe_to_mpc_bridge(
+        gpu_backend, ciphertexts, rows, cols, rows_per_ct, seed, profile,
+        share_integer_bits);
+}
+
+inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
+    const ckks_matrix::GpuCkksBackend& gpu_backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     std::size_t rows,
     std::size_t cols,
@@ -778,16 +789,14 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
     std::uint64_t active_modulus = 0;
     double active_scale = 0.0;
     std::uint64_t masked_ciphertext_comm_bytes = 0;
-    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
 
     for (std::size_t strip = 0; strip < expected_count; ++strip) {
         const auto parms_id = ciphertexts.parms_id;
-        const auto data = context.get_context_data(parms_id);
-        if (!data) {
-            throw std::invalid_argument("invalid GPU parms_id in CKKScoeff->MPC conversion");
-        }
-        const std::size_t ring_degree = data->parms().poly_modulus_degree();
-        const auto moduli = ckks_matrix::coeff_moduli(context, parms_id);
+        const auto backend_parms_id =
+            ckks_matrix::to_gpu_backend_parms_id(parms_id);
+        const auto level = gpu_backend.level_info(backend_parms_id);
+        const std::size_t ring_degree = level.poly_modulus_degree;
+        const auto moduli = level.coeff_moduli;
         if (moduli.empty()) {
             throw std::invalid_argument("GPU CKKScoeff->MPC conversion saw empty modulus chain");
         }
@@ -811,8 +820,9 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
             }
         }
 
-        std::vector<std::uint64_t> mask_ntt = mask_coeffs;
-        ckks_matrix::transform_poly_to_ntt_inplace(context, parms_id, mask_ntt.data());
+        std::vector<std::uint64_t> mask_ntt =
+            gpu_backend.encode_coefficients(
+                backend_parms_id, mask_coeffs, ciphertexts.scale, true).coeffs;
         detail::RawRlweCiphertext masked;
         masked.parms_id = parms_id;
         masked.scale = ciphertexts.scale;
@@ -820,7 +830,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
         masked.tower_count = moduli.size();
         masked.components =
             ckks_matrix::download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
-                context, ciphertexts, strip, mask_ntt);
+                gpu_backend, backend_parms_id, ciphertexts, strip, mask_ntt);
         masked_ciphertext_comm_bytes += detail::raw_rlwe_wire_bytes(masked);
         if (active_scale == 0.0) {
             active_scale = masked.scale;
@@ -828,8 +838,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
 
         std::vector<std::uint64_t> masked_coeffs =
             ckks_matrix::decrypt_rlwe_ciphertext_to_coeffs_gpu(
-                gpu_backend, ckks_matrix::to_gpu_backend_parms_id(parms_id),
-                masked.components,
+                gpu_backend, backend_parms_id, masked.components,
                 masked.scale);
 
         const std::uint64_t modulus = moduli.front();
@@ -870,6 +879,20 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
             static_cast<double>(ring_shares.p1[i]) / active_scale;
     }
     return shares;
+}
+
+inline linear::MpcMatrixShares coeff_rlwe_to_mpc_gpu_local(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t rows_per_ct,
+    std::uint64_t seed,
+    linear::ConversionProfile& profile) {
+    ckks_matrix::SealGpuCkksBackend gpu_backend(context, &secret_key);
+    return coeff_rlwe_to_mpc_gpu_local(
+        gpu_backend, ciphertexts, rows, cols, rows_per_ct, seed, profile);
 }
 #endif
 

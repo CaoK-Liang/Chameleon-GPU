@@ -62,17 +62,6 @@ seal::parms_id_type to_seal_parms_id(GpuBackendParmsId parms_id) {
     return result;
 }
 
-std::string gpu_backend_parms_id_to_string(GpuBackendParmsId parms_id) {
-    std::ostringstream out;
-    for (std::size_t i = 0; i < parms_id.size(); ++i) {
-        if (i != 0) {
-            out << ':';
-        }
-        out << parms_id[i];
-    }
-    return out.str();
-}
-
 SealGpuCkksBackend::SealGpuCkksBackend(
     const seal::SEALContext& context,
     const seal::SecretKey* secret_key)

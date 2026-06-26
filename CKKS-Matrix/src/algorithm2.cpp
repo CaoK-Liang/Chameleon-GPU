@@ -2121,7 +2121,8 @@ std::vector<seal::Ciphertext> materialize_gpu_rlwe_ciphertexts(
 }
 
 std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
-    const seal::SEALContext& context,
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
     const GpuPackedRlweCiphertexts& packed,
     std::size_t index,
     const std::vector<std::uint64_t>& c0_ntt_mask) {
@@ -2129,12 +2130,12 @@ std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt
         throw std::out_of_range("GPU RLWE ciphertext index out of range");
     if (!packed.ciphertexts[index])
         throw std::invalid_argument("GPU RLWE ciphertext output is empty");
+    if (to_gpu_backend_parms_id(packed.parms_id) != parms_id)
+        throw std::invalid_argument("GPU RLWE parms_id mismatch");
 
-    auto context_data = context.get_context_data(packed.parms_id);
-    if (!context_data)
-        throw std::invalid_argument("invalid GPU RLWE parms_id");
-    const std::size_t degree = context_data->parms().poly_modulus_degree();
-    const std::size_t tower_count = context_data->parms().coeff_modulus().size();
+    const auto level = backend.level_info(parms_id);
+    const std::size_t degree = level.poly_modulus_degree;
+    const std::size_t tower_count = level.coeff_moduli.size();
     if (c0_ntt_mask.size() != degree * tower_count)
         throw std::invalid_argument("GPU RLWE c0 mask size mismatch");
 
@@ -2146,12 +2147,23 @@ std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt
         device_ciphertext.tower_count() != tower_count)
         throw std::invalid_argument("GPU RLWE ciphertext shape mismatch");
 
-    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    const auto& gpu_context = backend.gpu_context(parms_id);
     auto device_mask = gpu::gpu_upload_rns_poly(gpu_context, c0_ntt_mask);
     auto masked_device = gpu::gpu_clone_rlwe_ciphertext(device_ciphertext);
     gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
         gpu_context, masked_device, device_mask);
     return gpu::gpu_download_rlwe_ciphertext(masked_device);
+}
+
+std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index,
+    const std::vector<std::uint64_t>& c0_ntt_mask) {
+    SealGpuCkksBackend backend(context);
+    return download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+        backend, to_gpu_backend_parms_id(packed.parms_id), packed, index,
+        c0_ntt_mask);
 }
 
 seal::Ciphertext materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(

@@ -140,6 +140,13 @@ seal::Ciphertext materialize_gpu_rlwe_ciphertext_with_c0_ntt_mask(
     const std::vector<std::uint64_t>& c0_ntt_mask);
 
 std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+    const GpuCkksBackend& backend,
+    GpuBackendParmsId parms_id,
+    const GpuPackedRlweCiphertexts& packed,
+    std::size_t index,
+    const std::vector<std::uint64_t>& c0_ntt_mask);
+
+std::vector<std::vector<std::uint64_t>> download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& packed,
     std::size_t index,
