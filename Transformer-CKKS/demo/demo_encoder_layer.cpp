@@ -4,6 +4,7 @@
 #include "linear/linear_fc2.hpp"
 #include "linear/linear_score.hpp"
 #include "linear/multi_head_attention.hpp"
+#include "native_gpu_ckks_backend.hpp"
 #include "nolinear/gelu_moai.hpp"
 #include "nolinear/layernorm_euston.hpp"
 #include "nolinear/softmax_euston.hpp"
@@ -66,6 +67,45 @@ double elapsed_ms(const Clock::time_point& start) {
 double bytes_to_mb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / 1.0e6;
 }
+
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+ckks_matrix::NativeGpuCkksBackend make_native_gpu_backend_from_seal(
+    const seal::SEALContext& context,
+    const seal::SecretKey& secret_key) {
+    auto context_data = context.first_context_data();
+    if (!context_data) {
+        throw std::invalid_argument("SEAL context has no first context data");
+    }
+
+    ckks_matrix::GpuBackendParmsId parms_id{};
+    std::copy(context_data->parms_id().begin(),
+              context_data->parms_id().end(), parms_id.begin());
+
+    ckks_matrix::NativeGpuCkksLevelSpec level;
+    level.parms_id = parms_id;
+    level.poly_modulus_degree =
+        context_data->parms().poly_modulus_degree();
+    level.chain_index = context_data->chain_index();
+    for (const auto& modulus : context_data->parms().coeff_modulus()) {
+        level.coeff_moduli.push_back(modulus.value());
+    }
+
+    ckks_matrix::NativeGpuCkksBackend backend({level}, parms_id);
+    const std::size_t word_count =
+        level.poly_modulus_degree * level.coeff_moduli.size();
+    if (secret_key.data().coeff_count() < word_count) {
+        throw std::invalid_argument(
+            "native GPU backend secret key is too small");
+    }
+    std::vector<std::uint64_t> secret_key_ntt(word_count, 0);
+    std::copy(secret_key.data().data(),
+              secret_key.data().data() +
+                  static_cast<std::ptrdiff_t>(word_count),
+              secret_key_ntt.begin());
+    backend.set_secret_key_ntt(parms_id, std::move(secret_key_ntt));
+    return backend;
+}
+#endif
 
 std::uint64_t splitmix64(std::uint64_t& state) {
     std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
@@ -804,14 +844,14 @@ int main(int argc, char** argv) {
         const ckks_matrix::GpuCkksBackend* fc1_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* fc2_gpu_backend_ptr = nullptr;
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-        ckks_matrix::SealGpuCkksBackend qkv_gpu_backend(
-            qkv_context, nullptr, &qkv_public_key);
-        ckks_matrix::SealGpuCkksBackend mha_gpu_backend(
-            mha_context, nullptr, &mha_public_key);
-        ckks_matrix::SealGpuCkksBackend fc1_gpu_backend(
-            fc1_context, nullptr, &fc1_public_key);
-        ckks_matrix::SealGpuCkksBackend fc2_gpu_backend(
-            fc2_context, nullptr, &fc2_public_key);
+        ckks_matrix::NativeGpuCkksBackend qkv_gpu_backend =
+            make_native_gpu_backend_from_seal(qkv_context, qkv_secret_key);
+        ckks_matrix::NativeGpuCkksBackend mha_gpu_backend =
+            make_native_gpu_backend_from_seal(mha_context, mha_secret_key);
+        ckks_matrix::NativeGpuCkksBackend fc1_gpu_backend =
+            make_native_gpu_backend_from_seal(fc1_context, fc1_secret_key);
+        ckks_matrix::NativeGpuCkksBackend fc2_gpu_backend =
+            make_native_gpu_backend_from_seal(fc2_context, fc2_secret_key);
         qkv_gpu_backend_ptr = &qkv_gpu_backend;
         mha_gpu_backend_ptr = &mha_gpu_backend;
         fc1_gpu_backend_ptr = &fc1_gpu_backend;

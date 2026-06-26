@@ -407,14 +407,14 @@ int main(int argc, char** argv) {
         const ckks_matrix::GpuCkksBackend* fc1_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* fc2_gpu_backend_ptr = nullptr;
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-        ckks_matrix::SealGpuCkksBackend qkv_gpu_backend(
-            qkv_context, nullptr, &qkv_public_key);
-        ckks_matrix::SealGpuCkksBackend mha_gpu_backend(
-            mha_context, nullptr, &mha_public_key);
-        ckks_matrix::SealGpuCkksBackend fc1_gpu_backend(
-            fc1_context, nullptr, &fc1_public_key);
-        ckks_matrix::SealGpuCkksBackend fc2_gpu_backend(
-            fc2_context, nullptr, &fc2_public_key);
+        ckks_matrix::NativeGpuCkksBackend qkv_gpu_backend =
+            make_native_gpu_backend_from_seal(qkv_context, qkv_secret_key);
+        ckks_matrix::NativeGpuCkksBackend mha_gpu_backend =
+            make_native_gpu_backend_from_seal(mha_context, mha_secret_key);
+        ckks_matrix::NativeGpuCkksBackend fc1_gpu_backend =
+            make_native_gpu_backend_from_seal(fc1_context, fc1_secret_key);
+        ckks_matrix::NativeGpuCkksBackend fc2_gpu_backend =
+            make_native_gpu_backend_from_seal(fc2_context, fc2_secret_key);
         qkv_gpu_backend_ptr = &qkv_gpu_backend;
         mha_gpu_backend_ptr = &mha_gpu_backend;
         fc1_gpu_backend_ptr = &fc1_gpu_backend;
