@@ -1029,6 +1029,164 @@ GpuRkMatrix component_to_gpu_rk_matrix(
     return result;
 }
 
+GpuPackedRlweCiphertexts make_empty_gpu_rlwe_like(
+    const GpuPackedRlweCiphertexts &input,
+    std::size_t count) {
+    GpuPackedRlweCiphertexts output;
+    output.parms_id = input.parms_id;
+    output.scale = input.scale;
+    output.ciphertexts.reserve(count);
+    return output;
+}
+
+GpuPackedRlweCiphertexts clone_gpu_rlwe_ciphertext_range(
+    const GpuPackedRlweCiphertexts &input,
+    std::size_t begin,
+    std::size_t step,
+    std::size_t count) {
+    GpuPackedRlweCiphertexts output = make_empty_gpu_rlwe_like(input, count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t index = begin + i * step;
+        if (index >= input.ciphertexts.size() || !input.ciphertexts[index]) {
+            throw std::out_of_range("GPU RLWE range selection out of range");
+        }
+        output.ciphertexts.push_back(
+            std::make_shared<gpu::GpuDeviceRlweCiphertext>(
+                gpu::gpu_clone_rlwe_ciphertext(*input.ciphertexts[index])));
+    }
+    return output;
+}
+
+void ensure_gpu_rlwe_coeff_form(
+    const seal::SEALContext &context,
+    GpuPackedRlweCiphertexts &ciphertexts) {
+    const auto &gpu_context = make_gpu_context_for_parms(context, ciphertexts.parms_id);
+    for (auto &ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument("GPU RLWE coeff conversion saw an empty ciphertext");
+        }
+        gpu::gpu_inverse_seal_ntt_inplace(gpu_context, *ciphertext);
+    }
+}
+
+void ensure_gpu_rlwe_ntt_form(
+    const seal::SEALContext &context,
+    GpuPackedRlweCiphertexts &ciphertexts) {
+    const auto &gpu_context = make_gpu_context_for_parms(context, ciphertexts.parms_id);
+    for (auto &ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument("GPU RLWE NTT conversion saw an empty ciphertext");
+        }
+        gpu::gpu_forward_seal_ntt_inplace(gpu_context, *ciphertext);
+    }
+}
+
+void multiply_monomial_inplace_gpu(
+    const seal::SEALContext &context,
+    seal::parms_id_type parms_id,
+    gpu::GpuDeviceRlweCiphertext &ciphertext,
+    std::size_t exponent) {
+    const auto &data = context_data_for(context, parms_id);
+    const std::size_t ring_degree = data.parms().poly_modulus_degree();
+    const std::size_t exp_mod = exponent % (2 * ring_degree);
+    const bool exponent_negates = exp_mod >= ring_degree;
+    const std::size_t shift = exp_mod % ring_degree;
+    const auto gpu_context = make_gpu_context_for_parms(context, parms_id);
+    if (shift != 0) {
+        gpu::gpu_negacyclic_shift_rlwe_ciphertext_inplace(
+            gpu_context, ciphertext, shift);
+    }
+    if (exponent_negates) {
+        gpu::gpu_negate_rlwe_ciphertext_inplace(gpu_context, ciphertext);
+    }
+}
+
+void multiply_monomial_inplace_gpu(
+    const seal::SEALContext &context,
+    GpuPackedRlweCiphertexts &ciphertexts,
+    std::size_t index,
+    std::size_t exponent) {
+    if (index >= ciphertexts.ciphertexts.size() || !ciphertexts.ciphertexts[index]) {
+        throw std::out_of_range("GPU RLWE monomial index out of range");
+    }
+    multiply_monomial_inplace_gpu(
+        context, ciphertexts.parms_id, *ciphertexts.ciphertexts[index], exponent);
+}
+
+void multiply_inverse_inplace_gpu(
+    const seal::SEALContext &context,
+    GpuPackedRlweCiphertexts &ciphertexts,
+    std::uint64_t denominator) {
+    const auto &data = context_data_for(context, ciphertexts.parms_id);
+    const auto &moduli = data.parms().coeff_modulus();
+    std::vector<std::uint64_t> factors;
+    factors.reserve(moduli.size());
+    for (const auto &modulus : moduli) {
+        factors.push_back(inverse_mod(denominator, modulus.value()));
+    }
+    const auto gpu_context = make_gpu_context_for_parms(context, ciphertexts.parms_id);
+    for (auto &ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument("GPU RLWE inverse multiply saw an empty ciphertext");
+        }
+        gpu::gpu_multiply_rlwe_ciphertext_by_tower_scalars_inplace(
+            gpu_context, *ciphertext, factors);
+    }
+}
+
+GpuPackedRlweCiphertexts sub_gpu_rlwe_ciphertexts(
+    const seal::SEALContext &context,
+    const GpuPackedRlweCiphertexts &lhs,
+    const GpuPackedRlweCiphertexts &rhs) {
+    GpuPackedRlweCiphertexts neg_rhs = clone_gpu_rlwe_ciphertexts(rhs);
+    negate_gpu_rlwe_ciphertexts_inplace(context, neg_rhs);
+    return add_gpu_rlwe_ciphertexts(context, lhs, neg_rhs);
+}
+
+GpuPackedRlweCiphertexts tweak_subring_coeff_gpu(
+    const seal::SEALContext &context,
+    const GpuPackedRlweCiphertexts &input,
+    std::size_t subring_degree,
+    int sign) {
+    const std::size_t dim = input.ciphertexts.size();
+    if (dim == 0 || !is_power_of_two(dim)) {
+        throw std::invalid_argument("GPU TWEAK subring input count must be power of two");
+    }
+    if (dim == 1) {
+        return clone_gpu_rlwe_ciphertexts(input);
+    }
+    const auto &data = context_data_for(context, input.parms_id);
+    const std::size_t ring_degree = data.parms().poly_modulus_degree();
+
+    GpuPackedRlweCiphertexts even =
+        clone_gpu_rlwe_ciphertext_range(input, 0, 2, dim / 2);
+    GpuPackedRlweCiphertexts odd =
+        clone_gpu_rlwe_ciphertext_range(input, 1, 2, dim / 2);
+    GpuPackedRlweCiphertexts even_aux =
+        tweak_subring_coeff_gpu(context, even, 2 * subring_degree, sign);
+    GpuPackedRlweCiphertexts odd_aux =
+        tweak_subring_coeff_gpu(context, odd, 2 * subring_degree, sign);
+
+    GpuPackedRlweCiphertexts output = make_empty_gpu_rlwe_like(input, dim);
+    output.ciphertexts.resize(dim);
+    for (std::size_t j = 0; j < dim / 2; ++j) {
+        GpuPackedRlweCiphertexts even_term =
+            select_gpu_rlwe_ciphertext(even_aux, j);
+        GpuPackedRlweCiphertexts odd_term =
+            select_gpu_rlwe_ciphertext(odd_aux, j);
+        multiply_monomial_inplace_gpu(
+            context, odd_term, 0,
+            signed_exponent(2 * subring_degree * j, sign, ring_degree));
+        GpuPackedRlweCiphertexts sum =
+            add_gpu_rlwe_ciphertexts(context, even_term, odd_term);
+        GpuPackedRlweCiphertexts diff =
+            sub_gpu_rlwe_ciphertexts(context, even_term, odd_term);
+        output.ciphertexts[j] = std::move(sum.ciphertexts.front());
+        output.ciphertexts[j + dim / 2] = std::move(diff.ciphertexts.front());
+    }
+    return output;
+}
+
 GpuRkMatrix transpose_gpu_rk_matrix(const GpuRkMatrix &input) {
     validate_gpu_rk_shape(input);
     GpuRkMatrix result;
@@ -1099,6 +1257,120 @@ gpu::GpuDeviceRlweCiphertext gpu_rk_matrices_column_to_rlwe_ntt(
     return result;
 }
 
+GpuPackedRlweCiphertexts gpu_rk_matrices_to_packed_rlwe_ntt(
+    const seal::SEALContext &context,
+    const GpuRkMatrix &c0,
+    const GpuRkMatrix &c1,
+    double scale) {
+    validate_gpu_rk_pair(c0, c1);
+    auto gpu_context = make_gpu_context_for_parms(context, c0.parms_id);
+    GpuPackedRlweCiphertexts packed;
+    packed.parms_id = c0.parms_id;
+    packed.scale = scale;
+    packed.ciphertexts.reserve(c0.dim);
+    for (std::size_t col = 0; col < c0.dim; ++col) {
+        auto device_ciphertext = gpu_rk_matrices_column_to_rlwe_ntt(
+            gpu_context, c0, c1, col, scale);
+        packed.ciphertexts.push_back(
+            std::make_shared<gpu::GpuDeviceRlweCiphertext>(
+                std::move(device_ciphertext)));
+    }
+    return packed;
+}
+
+GpuPackedRlweCiphertexts cmt_subring_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const GpuPackedRlweCiphertexts &columns,
+    std::size_t dim) {
+    validate_gpu_packed_rlwe_columns(context, columns, dim, 1);
+    const auto &data = context_data_for(context, columns.parms_id);
+    const std::size_t ring_degree = data.parms().poly_modulus_degree();
+    const std::size_t subring_degree = ring_degree / dim;
+
+    GpuPackedRlweCiphertexts prepared = clone_gpu_rlwe_ciphertexts(columns);
+    ensure_gpu_rlwe_coeff_form(context, prepared);
+    for (std::size_t i = 0; i < dim; ++i) {
+        multiply_monomial_inplace_gpu(context, prepared, i, i);
+    }
+
+    GpuPackedRlweCiphertexts aux =
+        tweak_subring_coeff_gpu(context, prepared, subring_degree, 1);
+    GpuPackedRlweCiphertexts aux_prime = make_empty_gpu_rlwe_like(aux, dim);
+    aux_prime.ciphertexts.resize(dim);
+    const std::uint64_t modulus = static_cast<std::uint64_t>(2 * ring_degree);
+
+    for (std::size_t t = 0; t < dim; ++t) {
+        const std::uint64_t galois_elt =
+            static_cast<std::uint64_t>(2 * subring_degree * t + 1) % modulus;
+        const std::uint64_t inv = inverse_mod(galois_elt, modulus);
+        const std::size_t source_index =
+            static_cast<std::size_t>(((inv + modulus - 1) % modulus) /
+                                     (2 * subring_degree));
+        if (source_index >= dim) {
+            throw std::logic_error("invalid GPU CMT source index");
+        }
+
+        GpuPackedRlweCiphertexts single =
+            select_gpu_rlwe_ciphertext(aux, source_index);
+        multiply_inverse_inplace_gpu(
+            context, single, static_cast<std::uint64_t>(dim));
+        ensure_gpu_rlwe_ntt_form(context, single);
+        if (galois_elt != 1) {
+            single = apply_galois_gpu_rlwe_ciphertexts(
+                context, single, static_cast<std::uint32_t>(galois_elt),
+                galois_keys);
+        }
+        ensure_gpu_rlwe_coeff_form(context, single);
+        aux_prime.ciphertexts[t] = std::move(single.ciphertexts.front());
+    }
+
+    GpuPackedRlweCiphertexts tweaked =
+        tweak_subring_coeff_gpu(context, aux_prime, subring_degree, -1);
+    for (std::size_t i = 0; i < dim; ++i) {
+        multiply_monomial_inplace_gpu(
+            context, tweaked, i, (2 * ring_degree - i) % (2 * ring_degree));
+    }
+    ensure_gpu_rlwe_ntt_form(context, tweaked);
+    return tweaked;
+}
+
+std::pair<GpuRkMatrix, GpuRkMatrix> cmt_column_to_row_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const GpuRkMatrix &b,
+    const GpuRkMatrix &a,
+    double scale) {
+    GpuPackedRlweCiphertexts ciphers =
+        gpu_rk_matrices_to_packed_rlwe_ntt(context, b, a, scale);
+    GpuPackedRlweCiphertexts transposed =
+        cmt_subring_gpu(context, galois_keys, ciphers, b.dim);
+    GpuRkMatrix bt =
+        component_to_gpu_rk_matrix(context, transposed, b.dim, 0);
+    GpuRkMatrix at =
+        component_to_gpu_rk_matrix(context, transposed, b.dim, 1);
+    return {transpose_gpu_rk_matrix(bt), transpose_gpu_rk_matrix(at)};
+}
+
+std::pair<GpuRkMatrix, GpuRkMatrix> cmt_row_to_column_gpu(
+    const seal::SEALContext &context,
+    const seal::GaloisKeys &galois_keys,
+    const GpuRkMatrix &b_row,
+    const GpuRkMatrix &a_row,
+    double scale) {
+    GpuRkMatrix b_col = transpose_gpu_rk_matrix(b_row);
+    GpuRkMatrix a_col = transpose_gpu_rk_matrix(a_row);
+    GpuPackedRlweCiphertexts ciphers =
+        gpu_rk_matrices_to_packed_rlwe_ntt(context, b_col, a_col, scale);
+    GpuPackedRlweCiphertexts transposed =
+        cmt_subring_gpu(context, galois_keys, ciphers, b_row.dim);
+    GpuRkMatrix b_out =
+        component_to_gpu_rk_matrix(context, transposed, b_row.dim, 0);
+    GpuRkMatrix a_out =
+        component_to_gpu_rk_matrix(context, transposed, b_row.dim, 1);
+    return {std::move(b_out), std::move(a_out)};
+}
+
 gpu::GpuDeviceRlweCiphertext gpu_rk_matrix_column_to_relin_input_ntt(
     const gpu::GpuCkksContext &gpu_context,
     const GpuRkMatrix &c2,
@@ -1131,9 +1403,8 @@ gpu::GpuDeviceRlweCiphertext gpu_rk_matrix_column_to_relin_input_ntt(
 std::pair<GpuRkMatrix, GpuRkMatrix> relinearize_d3_gpu(
     const seal::SEALContext &context,
     const seal::RelinKeys &relin_keys,
-    const RkMatrix &d3,
+    const GpuRkMatrix &d3,
     double scale) {
-    GpuRkMatrix d3_gpu = upload_rk_matrix_to_gpu(d3);
     auto gpu_context = make_gpu_context_for_parms(context, d3.parms_id);
     GpuPackedRlweCiphertexts relin_input;
     relin_input.parms_id = d3.parms_id;
@@ -1141,7 +1412,7 @@ std::pair<GpuRkMatrix, GpuRkMatrix> relinearize_d3_gpu(
     relin_input.ciphertexts.reserve(d3.dim);
     for (std::size_t col = 0; col < d3.dim; ++col) {
         auto device_ciphertext = gpu_rk_matrix_column_to_relin_input_ntt(
-            gpu_context, d3_gpu, col, scale);
+            gpu_context, d3, col, scale);
         relin_input.ciphertexts.push_back(
             std::make_shared<gpu::GpuDeviceRlweCiphertext>(
                 std::move(device_ciphertext)));
@@ -1156,19 +1427,25 @@ std::pair<GpuRkMatrix, GpuRkMatrix> relinearize_d3_gpu(
     return {std::move(e0), std::move(e1)};
 }
 
+std::pair<GpuRkMatrix, GpuRkMatrix> relinearize_d3_gpu(
+    const seal::SEALContext &context,
+    const seal::RelinKeys &relin_keys,
+    const RkMatrix &d3,
+    double scale) {
+    GpuRkMatrix d3_gpu = upload_rk_matrix_to_gpu(d3);
+    return relinearize_d3_gpu(context, relin_keys, d3_gpu, scale);
+}
+
 GpuPackedRlweCiphertexts combine_and_rescale_gpu(
     const seal::SEALContext &context,
-    const RkMatrix &d0,
-    const RkMatrix &d1,
-    const RkMatrix &d2,
+    const GpuRkMatrix &d0,
+    const GpuRkMatrix &d1,
+    const GpuRkMatrix &d2,
     const GpuRkMatrix &e0,
     const GpuRkMatrix &e1,
     double scale) {
-    GpuRkMatrix d0_gpu = upload_rk_matrix_to_gpu(d0);
-    GpuRkMatrix d1_gpu = upload_rk_matrix_to_gpu(d1);
-    GpuRkMatrix d2_gpu = upload_rk_matrix_to_gpu(d2);
-    GpuRkMatrix b = add_gpu_rk_matrix(context, d0_gpu, e0);
-    GpuRkMatrix d1_plus_d2 = add_gpu_rk_matrix(context, d1_gpu, d2_gpu);
+    GpuRkMatrix b = add_gpu_rk_matrix(context, d0, e0);
+    GpuRkMatrix d1_plus_d2 = add_gpu_rk_matrix(context, d1, d2);
     GpuRkMatrix a = add_gpu_rk_matrix(context, d1_plus_d2, e1);
     if (b.dim != a.dim || b.subring_degree != a.subring_degree ||
         b.parms_id != a.parms_id) {
@@ -1188,6 +1465,21 @@ GpuPackedRlweCiphertexts combine_and_rescale_gpu(
                 std::move(device_ciphertext)));
     }
     return rescale_gpu_rlwe_ciphertexts_to_next(context, packed);
+}
+
+GpuPackedRlweCiphertexts combine_and_rescale_gpu(
+    const seal::SEALContext &context,
+    const RkMatrix &d0,
+    const RkMatrix &d1,
+    const RkMatrix &d2,
+    const GpuRkMatrix &e0,
+    const GpuRkMatrix &e1,
+    double scale) {
+    GpuRkMatrix d0_gpu = upload_rk_matrix_to_gpu(d0);
+    GpuRkMatrix d1_gpu = upload_rk_matrix_to_gpu(d1);
+    GpuRkMatrix d2_gpu = upload_rk_matrix_to_gpu(d2);
+    return combine_and_rescale_gpu(
+        context, d0_gpu, d1_gpu, d2_gpu, e0, e1, scale);
 }
 
 std::vector<std::uint64_t> rk_matrix_column_to_ntt_poly(
@@ -1868,13 +2160,13 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
         component_to_gpu_rk_matrix(context, right_gpu, matrix_dim, 1);
     RkMatrix b_left = download_gpu_rk_matrix(b_left_gpu);
     RkMatrix a_left = download_gpu_rk_matrix(a_left_gpu);
-    RkMatrix b_right = download_gpu_rk_matrix(b_right_gpu);
-    RkMatrix a_right = download_gpu_rk_matrix(a_right_gpu);
 
     auto start = Clock::now();
-    auto [b_right_row, a_right_row] =
-        cmt_column_to_row(context, galois_keys, b_right, a_right,
-                          right_columns.front().scale());
+    auto [b_right_row_gpu, a_right_row_gpu] =
+        cmt_column_to_row_gpu(context, galois_keys, b_right_gpu, a_right_gpu,
+                              right_columns.front().scale());
+    RkMatrix b_right_row = download_gpu_rk_matrix(b_right_row_gpu);
+    RkMatrix a_right_row = download_gpu_rk_matrix(a_right_row_gpu);
     auto after_right_cmt = Clock::now();
 
     RkMatrix c00 = multiply_rk_matrix(context, b_left, b_right_row);
@@ -1883,19 +2175,25 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_gpu(
     RkMatrix c11 = multiply_rk_matrix(context, a_left, a_right_row);
     auto after_ppmm = Clock::now();
 
-    auto [d0, d1] =
-        cmt_row_to_column(context, galois_keys, c00, c01, product_scale);
+    GpuRkMatrix c00_gpu = upload_rk_matrix_to_gpu(c00);
+    GpuRkMatrix c01_gpu = upload_rk_matrix_to_gpu(c01);
+    auto [d0_gpu, d1_gpu] =
+        cmt_row_to_column_gpu(context, galois_keys, c00_gpu, c01_gpu,
+                              product_scale);
     auto after_first_cmt = Clock::now();
-    auto [d2, d3] =
-        cmt_row_to_column(context, galois_keys, c10, c11, product_scale);
+    GpuRkMatrix c10_gpu = upload_rk_matrix_to_gpu(c10);
+    GpuRkMatrix c11_gpu = upload_rk_matrix_to_gpu(c11);
+    auto [d2_gpu, d3_gpu] =
+        cmt_row_to_column_gpu(context, galois_keys, c10_gpu, c11_gpu,
+                              product_scale);
     auto after_second_cmt = Clock::now();
 
     auto [e0_gpu, e1_gpu] =
-        relinearize_d3_gpu(context, relin_keys, d3, product_scale);
+        relinearize_d3_gpu(context, relin_keys, d3_gpu, product_scale);
     auto after_relin = Clock::now();
 
     auto result = combine_and_rescale_gpu(
-        context, d0, d1, d2, e0_gpu, e1_gpu, product_scale);
+        context, d0_gpu, d1_gpu, d2_gpu, e0_gpu, e1_gpu, product_scale);
     auto after_rescale = Clock::now();
 
     local_stats.right_cmt_ms = elapsed_ms(start, after_right_cmt);
@@ -1958,19 +2256,25 @@ GpuPackedRlweCiphertexts rlwe_batch_ccmm_right_transposed_gpu(
     RkMatrix c11 = multiply_rk_matrix(context, a_left, a_right_row);
     auto after_ppmm = Clock::now();
 
-    auto [d0, d1] =
-        cmt_row_to_column(context, galois_keys, c00, c01, product_scale);
+    GpuRkMatrix c00_gpu = upload_rk_matrix_to_gpu(c00);
+    GpuRkMatrix c01_gpu = upload_rk_matrix_to_gpu(c01);
+    auto [d0_gpu, d1_gpu] =
+        cmt_row_to_column_gpu(context, galois_keys, c00_gpu, c01_gpu,
+                              product_scale);
     auto after_first_cmt = Clock::now();
-    auto [d2, d3] =
-        cmt_row_to_column(context, galois_keys, c10, c11, product_scale);
+    GpuRkMatrix c10_gpu = upload_rk_matrix_to_gpu(c10);
+    GpuRkMatrix c11_gpu = upload_rk_matrix_to_gpu(c11);
+    auto [d2_gpu, d3_gpu] =
+        cmt_row_to_column_gpu(context, galois_keys, c10_gpu, c11_gpu,
+                              product_scale);
     auto after_second_cmt = Clock::now();
 
     auto [e0_gpu, e1_gpu] =
-        relinearize_d3_gpu(context, relin_keys, d3, product_scale);
+        relinearize_d3_gpu(context, relin_keys, d3_gpu, product_scale);
     auto after_relin = Clock::now();
 
     auto result = combine_and_rescale_gpu(
-        context, d0, d1, d2, e0_gpu, e1_gpu, product_scale);
+        context, d0_gpu, d1_gpu, d2_gpu, e0_gpu, e1_gpu, product_scale);
     auto after_rescale = Clock::now();
 
     local_stats.right_cmt_ms = elapsed_ms(start, after_right_layout);

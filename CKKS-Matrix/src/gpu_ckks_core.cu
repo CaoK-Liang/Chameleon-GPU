@@ -3021,6 +3021,35 @@ void gpu_negate_rlwe_ciphertext_inplace(
     check_cuda(cudaGetLastError(), "device RLWE negate");
 }
 
+void gpu_multiply_rlwe_ciphertext_by_tower_scalars_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext,
+    const std::vector<std::uint64_t>& scalars) {
+    if (ciphertext.empty() || ciphertext.component_count() == 0)
+        throw std::invalid_argument("device RLWE ciphertext is empty");
+    if (ciphertext.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE scalar multiply shape mismatch");
+    if (scalars.size() != context.coeff_moduli.size())
+        throw std::invalid_argument("unexpected RLWE scalar count");
+
+    const auto& tables = cached_gpu_tables(context);
+    DeviceBuffer<std::uint64_t> d_scalars(scalars.size());
+    copy_to_device(scalars, d_scalars, "upload RLWE tower scalars");
+    constexpr int block_size = 256;
+    const std::size_t component_words = context.rns_word_count();
+    const int grid =
+        static_cast<int>((component_words + block_size - 1) / block_size);
+    for (std::size_t component = 0; component < ciphertext.component_count();
+         ++component) {
+        multiply_by_tower_scalar_kernel<<<grid, block_size>>>(
+            ciphertext.component_data(component), d_scalars.get(),
+            tables.moduli.get(), context.poly_modulus_degree,
+            component_words);
+        check_cuda(cudaGetLastError(), "device RLWE tower scalar multiply");
+    }
+}
+
 void gpu_negacyclic_shift_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& ciphertext,

@@ -145,6 +145,11 @@ void gpu_negate_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& ciphertext);
 
+void gpu_multiply_rlwe_ciphertext_by_tower_scalars_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& ciphertext,
+    const std::vector<std::uint64_t>& scalars);
+
 void gpu_negacyclic_shift_rlwe_ciphertext_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& ciphertext,
