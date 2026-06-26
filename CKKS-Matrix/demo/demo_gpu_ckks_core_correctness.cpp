@@ -278,6 +278,55 @@ void run_rlwe_to_mlwe_decompose_case(
         actual_a, expected_a);
 }
 
+void run_rlwe_evaluator_primitive_case(
+    const ckks_matrix::gpu::GpuCkksContext& context) {
+    RlweComponents lhs{
+        make_random_poly(context, 0xAADD0001ULL),
+        make_random_poly(context, 0xAADD0002ULL)};
+    RlweComponents rhs{
+        make_random_poly(context, 0xBBEE0001ULL),
+        make_random_poly(context, 0xBBEE0002ULL)};
+
+    auto d_lhs = ckks_matrix::gpu::gpu_upload_rlwe_ciphertext(
+        context, lhs, true, 2.0);
+    auto d_rhs = ckks_matrix::gpu::gpu_upload_rlwe_ciphertext(
+        context, rhs, true, 3.0);
+
+    auto d_sum = ckks_matrix::gpu::gpu_clone_rlwe_ciphertext(d_lhs);
+    ckks_matrix::gpu::gpu_add_rlwe_ciphertext_inplace(context, d_sum, d_rhs);
+    const auto sum = ckks_matrix::gpu::gpu_download_rlwe_ciphertext(d_sum);
+    require_equal("gpu_rlwe_add_c0", sum[0], cpu_add(context, lhs[0], rhs[0]));
+    require_equal("gpu_rlwe_add_c1", sum[1], cpu_add(context, lhs[1], rhs[1]));
+
+    auto d_product = ckks_matrix::gpu::gpu_multiply_rlwe_ciphertexts_ntt(
+        context, d_lhs, d_rhs);
+    const auto product =
+        ckks_matrix::gpu::gpu_download_rlwe_ciphertext(d_product);
+    require_equal("gpu_rlwe_mul_c0", product[0], cpu_mul(context, lhs[0], rhs[0]));
+    auto expected_c1 = cpu_add(
+        context, cpu_mul(context, lhs[0], rhs[1]),
+        cpu_mul(context, lhs[1], rhs[0]));
+    require_equal("gpu_rlwe_mul_c1", product[1], expected_c1);
+    require_equal("gpu_rlwe_mul_c2", product[2], cpu_mul(context, lhs[1], rhs[1]));
+
+    auto d_rescaled =
+        ckks_matrix::gpu::gpu_rescale_rlwe_ciphertext_to_next(context, d_lhs);
+    const auto rescaled =
+        ckks_matrix::gpu::gpu_download_rlwe_ciphertext(d_rescaled);
+    for (std::size_t component = 0; component < lhs.size(); ++component) {
+        auto d_poly = ckks_matrix::gpu::gpu_upload_rns_poly(
+            context, lhs[component]);
+        auto d_expected =
+            ckks_matrix::gpu::gpu_rescale_ntt_poly_to_next_device(
+                context, d_poly);
+        const auto expected =
+            ckks_matrix::gpu::gpu_download_rns_poly(d_expected);
+        require_equal(component == 0 ? "gpu_rlwe_rescale_c0"
+                                     : "gpu_rlwe_rescale_c1",
+                      rescaled[component], expected);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -307,6 +356,7 @@ int main() {
     require_equal("gpu_inverse_negacyclic_ntt_roundtrip", gpu_ntt, a);
     run_rlwe_to_mlwe_decompose_case(small, false);
     run_rlwe_to_mlwe_decompose_case(small, true);
+    run_rlwe_evaluator_primitive_case(small);
 
     const auto linear = ckks_matrix::gpu::make_gpu_ckks_context(8192, {60, 40, 60});
     test_context_summary(linear);

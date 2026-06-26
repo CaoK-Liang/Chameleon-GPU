@@ -147,6 +147,20 @@ std::vector<std::uint64_t> decrypt_rlwe_ciphertext_to_coeffs_gpu(
     seal::parms_id_type parms_id,
     const std::vector<std::vector<std::uint64_t>>& components_ntt,
     double scale);
+
+GpuPackedRlweCiphertexts add_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs);
+
+GpuPackedRlweCiphertexts multiply_gpu_rlwe_ciphertexts_ntt(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs);
+
+GpuPackedRlweCiphertexts rescale_gpu_rlwe_ciphertexts_to_next(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts);
 #endif
 
 MlweMatrixCiphertext encrypt_matrix_mlwe(

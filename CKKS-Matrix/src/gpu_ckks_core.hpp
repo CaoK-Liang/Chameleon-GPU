@@ -97,6 +97,20 @@ std::vector<std::vector<std::uint64_t>> gpu_download_rlwe_ciphertext(
 GpuDeviceRlweCiphertext gpu_clone_rlwe_ciphertext(
     const GpuDeviceRlweCiphertext& ciphertext);
 
+void gpu_add_rlwe_ciphertext_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& lhs,
+    const GpuDeviceRlweCiphertext& rhs);
+
+GpuDeviceRlweCiphertext gpu_multiply_rlwe_ciphertexts_ntt(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& lhs,
+    const GpuDeviceRlweCiphertext& rhs);
+
+GpuDeviceRlweCiphertext gpu_rescale_rlwe_ciphertext_to_next(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt);
+
 void gpu_add_rns_poly_to_rlwe_c0_inplace(
     const GpuCkksContext& context,
     GpuDeviceRlweCiphertext& ciphertext,

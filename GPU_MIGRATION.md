@@ -87,6 +87,12 @@ Current CUDA coverage:
   with `plain = c0 + c1 * sk`, runs CUDA iNTT, and reads the required
   coefficient shares. Local single-process validation uses the same raw masked
   GPU decrypt path instead of `seal::Decryptor`.
+- GPU packed RLWE now has basic evaluator-style primitives for component-wise
+  add, NTT size-2 ciphertext multiply producing a size-3 ciphertext, and
+  batched `rescale_to_next` over all components. These are exposed through
+  `add_gpu_rlwe_ciphertexts`, `multiply_gpu_rlwe_ciphertexts_ntt`, and
+  `rescale_gpu_rlwe_ciphertexts_to_next`. Full evaluator multiply still needs
+  GPU relinearization wiring before it can replace the SEAL path end to end.
 - Flattened switching-key batches now have a CUDA device cache keyed by
   modulus level, key id, strip width, and component range. The final ModPack
   path also reuses per-worker CUDA scratch buffers for B-strip packing,
@@ -306,6 +312,8 @@ Current checks:
 - GPU RLWE-to-MLWE decomposition exact output match against the CPU
   `mod_decomp_to_matrices` mapping for both coeff-form and NTT-form RLWE
   inputs.
+- GPU RLWE add, size-2 NTT multiply, and batched RLWE rescale primitive checks
+  in `demo_gpu_ckks_core_correctness`.
 - Transformer `demo_encoder_24layer --model=bert-base --seq=64 --layers=1`
   runs through QKV, MHA, FC1, and FC2 with GPU packed RLWE outputs feeding the
   CKKS-to-MPC bridge directly.
@@ -317,8 +325,9 @@ Next replacement targets:
 2. Move CKKS-to-MPC mask sampling/NTT and coefficient extraction fully onto
    CUDA, then add a device-side secret-key cache so Alice does not re-upload
    the key polynomial for each strip.
-3. Replace remaining SEAL evaluator boundaries for rotations, add, multiply,
-   rescale, and nonlinear polynomial evaluation.
+3. Wire the GPU add/rescale primitives into the remaining evaluator call sites,
+   then add GPU relinearization for multiply and GPU Galois automorphism plus
+   key-switch for rotations.
 4. Audit remaining legacy host-only callers and route them through the device
    layout or remove them from the no-SEAL build.
 

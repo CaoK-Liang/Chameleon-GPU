@@ -141,6 +141,33 @@ __global__ void rlwe_decrypt_size2_ntt_kernel(
         modulus);
 }
 
+__global__ void rlwe_multiply_size2_ntt_kernel(
+    std::uint64_t* out,
+    const std::uint64_t* lhs,
+    const std::uint64_t* rhs,
+    const std::uint64_t* moduli,
+    std::size_t degree,
+    std::size_t component_words,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+    const std::size_t local = index % component_words;
+    const std::uint64_t modulus = moduli[local / degree];
+    const std::uint64_t lhs0 = lhs[local];
+    const std::uint64_t lhs1 = lhs[component_words + local];
+    const std::uint64_t rhs0 = rhs[local];
+    const std::uint64_t rhs1 = rhs[component_words + local];
+    out[local] = mul_mod_device(lhs0, rhs0, modulus);
+    out[component_words + local] = add_mod_device(
+        mul_mod_device(lhs0, rhs1, modulus),
+        mul_mod_device(lhs1, rhs0, modulus),
+        modulus);
+    out[2 * component_words + local] =
+        mul_mod_device(lhs1, rhs1, modulus);
+}
+
 __global__ void rns_mul_kernel(
     std::uint64_t* lhs,
     const std::uint64_t* rhs,
@@ -2638,6 +2665,100 @@ GpuDeviceRlweCiphertext gpu_clone_rlwe_ciphertext(
                    cudaMemcpyDeviceToDevice),
                "clone device RLWE ciphertext");
     return cloned;
+}
+
+void gpu_add_rlwe_ciphertext_inplace(
+    const GpuCkksContext& context,
+    GpuDeviceRlweCiphertext& lhs,
+    const GpuDeviceRlweCiphertext& rhs) {
+    if (lhs.empty() || rhs.empty())
+        throw std::invalid_argument("device RLWE add input is empty");
+    if (lhs.component_count() != rhs.component_count() ||
+        lhs.poly_modulus_degree() != context.poly_modulus_degree ||
+        rhs.poly_modulus_degree() != context.poly_modulus_degree ||
+        lhs.tower_count() != context.coeff_moduli.size() ||
+        rhs.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE add shape mismatch");
+    if (lhs.is_ntt_form != rhs.is_ntt_form)
+        throw std::invalid_argument("device RLWE add form mismatch");
+
+    const auto& tables = cached_gpu_tables(context);
+    const std::size_t component_words = context.rns_word_count();
+    constexpr int block_size = 256;
+    const int grid =
+        static_cast<int>((component_words + block_size - 1) / block_size);
+    for (std::size_t component = 0; component < lhs.component_count(); ++component) {
+        rns_add_kernel<<<grid, block_size>>>(
+            lhs.component_data(component), rhs.component_data(component),
+            tables.moduli.get(), context.poly_modulus_degree,
+            component_words);
+        check_cuda(cudaGetLastError(), "device RLWE add");
+    }
+}
+
+GpuDeviceRlweCiphertext gpu_multiply_rlwe_ciphertexts_ntt(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& lhs,
+    const GpuDeviceRlweCiphertext& rhs) {
+    if (lhs.empty() || rhs.empty())
+        throw std::invalid_argument("device RLWE multiply input is empty");
+    if (!lhs.is_ntt_form || !rhs.is_ntt_form)
+        throw std::invalid_argument("device RLWE multiply expects NTT inputs");
+    if (lhs.component_count() != 2 || rhs.component_count() != 2 ||
+        lhs.poly_modulus_degree() != context.poly_modulus_degree ||
+        rhs.poly_modulus_degree() != context.poly_modulus_degree ||
+        lhs.tower_count() != context.coeff_moduli.size() ||
+        rhs.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE multiply shape mismatch");
+
+    GpuDeviceRlweCiphertext output(
+        3, context.poly_modulus_degree, context.coeff_moduli.size());
+    output.is_ntt_form = true;
+    output.scale = lhs.scale * rhs.scale;
+    const auto& tables = cached_gpu_tables(context);
+    const std::size_t component_words = context.rns_word_count();
+    constexpr int block_size = 256;
+    const int grid =
+        static_cast<int>((component_words + block_size - 1) / block_size);
+    rlwe_multiply_size2_ntt_kernel<<<grid, block_size>>>(
+        output.data(), lhs.data(), rhs.data(), tables.moduli.get(),
+        context.poly_modulus_degree, component_words, component_words);
+    check_cuda(cudaGetLastError(), "device RLWE multiply size-2 NTT");
+    return output;
+}
+
+GpuDeviceRlweCiphertext gpu_rescale_rlwe_ciphertext_to_next(
+    const GpuCkksContext& context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt) {
+    if (ciphertext_ntt.empty())
+        throw std::invalid_argument("device RLWE rescale input is empty");
+    if (!ciphertext_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE rescale expects NTT input");
+    if (ciphertext_ntt.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext_ntt.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE rescale shape mismatch");
+    if (context.coeff_moduli.size() < 2)
+        throw std::invalid_argument("device RLWE rescale requires at least two towers");
+
+    const std::size_t degree = context.poly_modulus_degree;
+    const std::size_t next_tower_count = context.coeff_moduli.size() - 1;
+    const std::size_t component_count = ciphertext_ntt.component_count();
+    GpuDeviceRlweCiphertext output(component_count, degree, next_tower_count);
+    output.is_ntt_form = true;
+    output.scale =
+        ciphertext_ntt.scale / static_cast<double>(context.coeff_moduli.back());
+
+    DeviceBuffer<std::uint64_t> d_last(
+        checked_mul(component_count, degree, "device RLWE rescale last"));
+    DeviceBuffer<std::uint64_t> d_correction(
+        checked_mul(component_count,
+                    checked_mul(degree, next_tower_count,
+                                "device RLWE rescale correction"),
+                    "device RLWE rescale correction"));
+    run_rescale_ntt_to_next_batched_device_into(
+        context, ciphertext_ntt.data(), output.data(), d_last.get(),
+        d_correction.get(), component_count);
+    return output;
 }
 
 void gpu_add_rns_poly_to_rlwe_c0_inplace(
