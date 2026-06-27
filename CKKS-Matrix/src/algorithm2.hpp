@@ -1,17 +1,20 @@
 #pragma once
 
 #include "matrix.hpp"
+#include "ptct_timing.hpp"
 #include "seal_low_level.hpp"
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-#include "seal_gpu_ckks_backend.hpp"
+#include "gpu_rlwe_pipeline.hpp"
 #endif
 
 #include <seal/seal.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace ckks_matrix::gpu {
@@ -33,20 +36,22 @@ struct MlweMatrixCiphertext {
 #endif
 };
 
-struct PtCtTimingStats {
-    long long rlwe_to_mlwe_micros = 0;
-    long long ub_micros = 0;
-    long long ua_micros = 0;
-    long long mlwe_rescale_micros = 0;
-    long long mlwe_to_rlwe_micros = 0;
-};
-
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-struct GpuPackedRlweCiphertexts {
-    GpuBackendParmsId parms_id{};
-    double scale = 1.0;
-    std::vector<std::shared_ptr<gpu::GpuDeviceRlweCiphertext>> ciphertexts;
-};
+GpuRlweEvaluationKeys make_gpu_rlwe_evaluation_keys(
+    const seal::SEALContext& context,
+    const seal::RelinKeys* relin_keys,
+    const seal::GaloisKeys* galois_keys,
+    const std::vector<std::uint32_t>& galois_elts);
+
+GpuRlweEvaluationKeys make_gpu_rlwe_evaluation_keys(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys);
+
+GpuRlweEvaluationKeys make_gpu_rlwe_evaluation_keys(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    const seal::GaloisKeys& galois_keys,
+    const std::vector<std::uint32_t>& galois_elts);
 #endif
 
 std::vector<seal::Ciphertext> multiply_plain_matrix_cipher_matrix(
@@ -273,11 +278,22 @@ GpuPackedRlweCiphertexts relinearize_gpu_rlwe_ciphertexts(
     const GpuPackedRlweCiphertexts& ciphertexts,
     const seal::RelinKeys& relin_keys);
 
+GpuPackedRlweCiphertexts relinearize_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    const GpuRlweEvaluationKeys& evaluation_keys);
+
 GpuPackedRlweCiphertexts multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& lhs,
     const GpuPackedRlweCiphertexts& rhs,
     const seal::RelinKeys& relin_keys);
+
+GpuPackedRlweCiphertexts multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs,
+    const GpuRlweEvaluationKeys& evaluation_keys);
 
 GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
@@ -285,11 +301,23 @@ GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     std::uint32_t galois_elt,
     const seal::GaloisKeys& galois_keys);
 
+GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    std::uint32_t galois_elt,
+    const GpuRlweEvaluationKeys& evaluation_keys);
+
 GpuPackedRlweCiphertexts rotate_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& ciphertexts,
     int steps,
     const seal::GaloisKeys& galois_keys);
+
+GpuPackedRlweCiphertexts rotate_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    int steps,
+    const GpuRlweEvaluationKeys& evaluation_keys);
 
 GpuPackedRlweCiphertexts rescale_gpu_rlwe_ciphertexts_to_next(
     const seal::SEALContext& context,

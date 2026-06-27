@@ -1,10 +1,10 @@
-#include "linear/linear_QKV.hpp"
+#include "linear/linear_QKV_seal_compat.hpp"
 
 #include "linear/gpu_rlwe_bridge.hpp"
 #include "modular_arith.hpp"
 #include "options.hpp"
 #include "runtime/coefficient_bridge.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 #include "seal_helpers.hpp"
 
 #if defined(_OPENMP)
@@ -145,11 +145,11 @@ seal::Ciphertext make_p0_ciphertext_for_mpc_to_rlwe(
         profile.online_comm_bytes += static_cast<std::uint64_t>(
             encrypted.save_size(seal::compr_mode_type::none));
         if (runtime->is_alice()) {
-            runtime->send_seal_object(encrypted);
+            transformer_ckks::runtime::send_seal_object(*runtime, encrypted);
             profile.online_ms += elapsed_ms(online_start);
             return seal::Ciphertext();
         }
-        encrypted = runtime->recv_seal_object<seal::Ciphertext>(context);
+        encrypted = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
         if (!encrypted.is_ntt_form()) {
             throw std::runtime_error("MPC->coeff-RLWE bridge received non-NTT ciphertext");
         }
@@ -288,7 +288,7 @@ MpcMatrixShares coeff_rlwe_to_mpc_two_party(
         seal::Ciphertext masked;
         std::vector<std::uint64_t> mask_coeffs;
         if (runtime.is_alice()) {
-            masked = runtime.recv_seal_object<seal::Ciphertext>(context);
+            masked = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(runtime, context);
         } else {
             const seal::Ciphertext& ct = ciphertexts[strip];
             if (!ct.is_ntt_form()) {
@@ -321,7 +321,7 @@ MpcMatrixShares coeff_rlwe_to_mpc_two_party(
                                              mask_ntt[base + i], modulus);
                 }
             }
-            runtime.send_seal_object(masked);
+            transformer_ckks::runtime::send_seal_object(runtime, masked);
         }
 
         profile.online_comm_bytes += static_cast<std::uint64_t>(
@@ -690,44 +690,6 @@ void throw_if_projection_failed(const LinearQkvProjectionProfile& profile) {
 
 }  // namespace
 
-LinearQkvConfig bert_large_128_config() {
-    LinearQkvConfig config;
-    config.sequence_length = 128;
-    return config;
-}
-
-LinearQkvConfig bert_large_256_config() {
-    LinearQkvConfig config;
-    config.sequence_length = 256;
-    return config;
-}
-
-LinearQkvConfig bert_base_64_config() {
-    LinearQkvConfig config;
-    config.sequence_length = 64;
-    config.hidden_size = kBertBaseHiddenSize;
-    return config;
-}
-
-LinearQkvConfig bert_base_128_config() {
-    LinearQkvConfig config;
-    config.sequence_length = 128;
-    config.hidden_size = kBertBaseHiddenSize;
-    return config;
-}
-
-std::size_t rows_per_ciphertext(const LinearQkvConfig& config) {
-    if (config.sequence_length == 0 ||
-        config.poly_modulus_degree % config.sequence_length != 0) {
-        throw std::invalid_argument("linear_QKV requires sequence_length to divide N");
-    }
-    const std::size_t rows = config.poly_modulus_degree / config.sequence_length;
-    if (rows == 0 || rows * config.sequence_length > config.poly_modulus_degree) {
-        throw std::invalid_argument("invalid rows_per_ciphertext for linear_QKV");
-    }
-    return rows;
-}
-
 seal::SEALContext make_linear_qkv_context(const LinearQkvConfig& config) {
     ckks_matrix::Options options;
     options.poly_modulus_degree = config.poly_modulus_degree;
@@ -868,16 +830,6 @@ LinearQkvResult run_linear_qkv(
                                    config.hidden_size);
         output.v = move_share_rows(stack_work.mpc, 2 * config.hidden_size,
                                    config.hidden_size);
-        if (!stack_work.coeff_rlwe.empty()) {
-            output.q_coeff_rlwe = move_ciphertext_range(
-                stack_work.coeff_rlwe, 0, strips_per_projection);
-            output.k_coeff_rlwe = move_ciphertext_range(
-                stack_work.coeff_rlwe, strips_per_projection,
-                strips_per_projection);
-            output.v_coeff_rlwe = move_ciphertext_range(
-                stack_work.coeff_rlwe, 2 * strips_per_projection,
-                strips_per_projection);
-        }
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
         if (!stack_work.gpu_coeff_rlwe.ciphertexts.empty()) {
             output.q_gpu_coeff_rlwe = move_gpu_ciphertext_range(
@@ -983,9 +935,6 @@ LinearQkvResult run_linear_qkv(
     output.q = std::move(q_work.mpc);
     output.k = std::move(k_work.mpc);
     output.v = std::move(v_work.mpc);
-    output.q_coeff_rlwe = std::move(q_work.coeff_rlwe);
-    output.k_coeff_rlwe = std::move(k_work.coeff_rlwe);
-    output.v_coeff_rlwe = std::move(v_work.coeff_rlwe);
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     output.q_gpu_coeff_rlwe = std::move(q_work.gpu_coeff_rlwe);
     output.k_gpu_coeff_rlwe = std::move(k_work.gpu_coeff_rlwe);

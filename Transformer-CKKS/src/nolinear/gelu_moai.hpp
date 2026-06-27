@@ -1,16 +1,11 @@
 #pragma once
 
+#include "gpu_rlwe_pipeline.hpp"
 #include "linear/mpc_types.hpp"
-
-#include <seal/seal.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-
-namespace ckks_matrix {
-class GpuCkksBackend;
-}
 
 namespace transformer_ckks::nolinear {
 
@@ -54,25 +49,17 @@ MoaiGeluConfig bert_large_256_moai_gelu_config();
 MoaiGeluConfig bert_base_64_moai_gelu_config();
 MoaiGeluConfig bert_base_128_moai_gelu_config();
 
-seal::SEALContext make_moai_gelu_context(
-    const MoaiGeluConfig& config);
+using MoaiGeluRuntimeContext = ckks_matrix::GpuCkksBackend;
 
-void create_moai_gelu_keys(
-    const seal::SEALContext& context,
-    seal::KeyGenerator& keygen,
-    seal::GaloisKeys& galois_keys,
-    seal::RelinKeys& relin_keys,
-    const MoaiGeluConfig& config);
+struct MoaiGeluKeyBundle {
+    ckks_matrix::GpuRlweEvaluationKeys evaluation_keys;
+};
 
 MoaiGeluResult run_moai_gelu(
     const MoaiGeluConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
-    const linear::MpcMatrixShares& input_transposed_shares,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const MoaiGeluRuntimeContext& runtime_context,
+    const MoaiGeluKeyBundle& key_bundle,
+    const linear::MpcMatrixShares& input_transposed_shares);
 
 linear::HostMatrix open_moai_gelu_shares(
     const linear::MpcMatrixShares& shares);

@@ -206,6 +206,86 @@ cached_single_kswitch_key_vector(
     return inserted.first->second;
 }
 
+std::vector<std::uint64_t> coeff_moduli_values(
+    const seal::SEALContext::ContextData& context_data) {
+    std::vector<std::uint64_t> moduli;
+    moduli.reserve(context_data.parms().coeff_modulus().size());
+    for (const auto& modulus : context_data.parms().coeff_modulus())
+        moduli.push_back(modulus.value());
+    return moduli;
+}
+
+gpu::GpuCkksContext make_algorithm_switch_gpu_context(
+    const seal::SEALContext::ContextData& current_data,
+    const seal::SEALContext::ContextData& key_data) {
+    std::vector<std::uint64_t> moduli = coeff_moduli_values(current_data);
+    moduli.push_back(key_data.parms().coeff_modulus().back().value());
+    return gpu::make_gpu_ckks_context_from_moduli(
+        current_data.parms().poly_modulus_degree(), moduli);
+}
+
+ModPackSwitchingKey wrap_single_kswitch_key(
+    const seal::KSwitchKeys& switching_keys,
+    std::size_t key_index) {
+    if (key_index >= switching_keys.data().size() ||
+        switching_keys.data()[key_index].empty())
+        throw std::invalid_argument("requested switching key is missing");
+
+    ModPackSwitchingKey wrapped;
+    wrapped.parms_id() = switching_keys.parms_id();
+    wrapped.data().resize(1);
+    wrapped.data()[0] = switching_keys.data(key_index);
+    return wrapped;
+}
+
+gpu::GpuRlweSwitchKey make_gpu_rlwe_switch_key(
+    const seal::SEALContext::ContextData& current_data,
+    const seal::SEALContext::ContextData& key_data,
+    const ModPackSwitchingKey& switching_key) {
+    const std::size_t degree = current_data.parms().poly_modulus_degree();
+    const std::size_t decomp_modulus_size =
+        current_data.parms().coeff_modulus().size();
+    const std::size_t rns_modulus_size = decomp_modulus_size + 1;
+    const std::size_t key_modulus_size =
+        key_data.parms().coeff_modulus().size();
+    const auto& key_vector = switching_key.data()[0];
+    if (key_vector.size() < decomp_modulus_size)
+        throw std::invalid_argument("switching key has too few decomposition components");
+
+    gpu::GpuRlweSwitchKey result;
+    result.key_context = cached_algorithm_gpu_context(key_data);
+    result.switch_context = make_algorithm_switch_gpu_context(current_data, key_data);
+    result.switch_component_count = 1;
+    result.key_component_count = key_vector[0].data().size();
+    result.flattened_key_ntt.resize(
+        decomp_modulus_size * result.key_component_count *
+        rns_modulus_size * degree);
+
+    for (std::size_t j = 0; j < decomp_modulus_size; ++j) {
+        const auto& public_key_ct = key_vector[j].data();
+        for (std::size_t component = 0; component < result.key_component_count;
+             ++component) {
+            for (std::size_t tower = 0; tower < rns_modulus_size; ++tower) {
+                const std::size_t key_index =
+                    tower == decomp_modulus_size ? key_modulus_size - 1 : tower;
+                const std::uint64_t* src =
+                    public_key_ct.data(component) + key_index * degree;
+                const std::size_t dst_base =
+                    ((j * result.key_component_count + component) *
+                         rns_modulus_size +
+                     tower) *
+                    degree;
+                std::copy(
+                    src, src + degree,
+                    result.flattened_key_ntt.begin() +
+                        static_cast<std::ptrdiff_t>(dst_base));
+            }
+        }
+    }
+
+    return result;
+}
+
 std::uint32_t reverse_bits_u32(std::uint32_t value, int bit_count) {
     std::uint32_t result = 0;
     for (int i = 0; i < bit_count; ++i) {
@@ -1800,6 +1880,101 @@ std::vector<seal::Ciphertext> multiply_plain_matrix_cipher_matrix_impl(
 
 }  // namespace
 
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+bool GpuRlweEvaluationKeys::has_relin_key(GpuBackendParmsId parms_id) const {
+    return relin_keys.find(parms_id) != relin_keys.end();
+}
+
+const gpu::GpuRlweSwitchKey& GpuRlweEvaluationKeys::require_relin_key(
+    GpuBackendParmsId parms_id) const {
+    auto found = relin_keys.find(parms_id);
+    if (found == relin_keys.end())
+        throw std::invalid_argument("GPU RLWE evaluation keys missing relin key");
+    return found->second;
+}
+
+bool GpuRlweEvaluationKeys::has_galois_key(
+    GpuBackendParmsId parms_id,
+    std::uint32_t galois_elt) const {
+    return galois_keys.find(std::make_pair(parms_id, galois_elt)) !=
+           galois_keys.end();
+}
+
+const gpu::GpuRlweSwitchKey& GpuRlweEvaluationKeys::require_galois_key(
+    GpuBackendParmsId parms_id,
+    std::uint32_t galois_elt) const {
+    auto found = galois_keys.find(std::make_pair(parms_id, galois_elt));
+    if (found == galois_keys.end())
+        throw std::invalid_argument("GPU RLWE evaluation keys missing Galois key");
+    return found->second;
+}
+
+GpuRlweEvaluationKeys make_gpu_rlwe_evaluation_keys(
+    const seal::SEALContext& context,
+    const seal::RelinKeys* relin_keys,
+    const seal::GaloisKeys* galois_keys,
+    const std::vector<std::uint32_t>& galois_elts) {
+    const auto key_context_data = context.key_context_data();
+    if (!key_context_data)
+        throw std::invalid_argument("missing key context data for GPU RLWE evaluation keys");
+
+    if (relin_keys != nullptr) {
+        if (relin_keys->parms_id() != context.key_parms_id())
+            throw std::invalid_argument("GPU RLWE relin key parms mismatch");
+        if (!relin_keys->has_key(2))
+            throw std::invalid_argument("GPU RLWE relin key missing s^2 key");
+    }
+    if (galois_keys != nullptr &&
+        galois_keys->parms_id() != context.key_parms_id())
+        throw std::invalid_argument("GPU RLWE Galois key parms mismatch");
+
+    GpuRlweEvaluationKeys result;
+    for (auto context_data = context.first_context_data(); context_data;
+         context_data = context_data->next_context_data()) {
+        const GpuBackendParmsId level_id =
+            to_gpu_backend_parms_id(context_data->parms_id());
+        if (relin_keys != nullptr) {
+            const auto wrapped = wrap_single_kswitch_key(
+                static_cast<const seal::KSwitchKeys&>(*relin_keys),
+                seal::RelinKeys::get_index(2));
+            result.relin_keys.emplace(
+                level_id,
+                make_gpu_rlwe_switch_key(
+                    *context_data, *key_context_data, wrapped));
+        }
+        if (galois_keys != nullptr) {
+            for (const std::uint32_t galois_elt : galois_elts) {
+                if (!galois_keys->has_key(galois_elt))
+                    throw std::invalid_argument("GPU RLWE Galois key is missing");
+                const auto wrapped = wrap_single_kswitch_key(
+                    static_cast<const seal::KSwitchKeys&>(*galois_keys),
+                    seal::GaloisKeys::get_index(galois_elt));
+                result.galois_keys.emplace(
+                    std::make_pair(level_id, galois_elt),
+                    make_gpu_rlwe_switch_key(
+                        *context_data, *key_context_data, wrapped));
+            }
+        }
+    }
+    return result;
+}
+
+GpuRlweEvaluationKeys make_gpu_rlwe_evaluation_keys(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys) {
+    return make_gpu_rlwe_evaluation_keys(context, &relin_keys, nullptr, {});
+}
+
+GpuRlweEvaluationKeys make_gpu_rlwe_evaluation_keys(
+    const seal::SEALContext& context,
+    const seal::RelinKeys& relin_keys,
+    const seal::GaloisKeys& galois_keys,
+    const std::vector<std::uint32_t>& galois_elts) {
+    return make_gpu_rlwe_evaluation_keys(
+        context, &relin_keys, &galois_keys, galois_elts);
+}
+#endif
+
 std::vector<seal::Ciphertext> multiply_plain_matrix_cipher_matrix(
     const seal::SEALContext& context,
     const std::vector<seal::Ciphertext>& ciphertexts,
@@ -2641,19 +2816,20 @@ GpuPackedRlweCiphertexts relinearize_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& ciphertexts,
     const seal::RelinKeys& relin_keys) {
-    if (relin_keys.parms_id() != context.key_parms_id())
-        throw std::invalid_argument("GPU RLWE relinearize relin key parms mismatch");
-    if (!relin_keys.has_key(2))
-        throw std::invalid_argument("GPU RLWE relinearize missing s^2 relin key");
+    return relinearize_gpu_rlwe_ciphertexts(
+        context, ciphertexts, make_gpu_rlwe_evaluation_keys(context, relin_keys));
+}
+
+GpuPackedRlweCiphertexts relinearize_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    const GpuRlweEvaluationKeys& evaluation_keys) {
     auto context_data = context.get_context_data(seal_parms_id(ciphertexts.parms_id));
     if (!context_data)
         throw std::invalid_argument("invalid GPU RLWE relinearize parms_id");
-
-    auto evaluator_handle = make_evaluator(context);
-    seal::Evaluator& evaluator = evaluator_handle.get();
-    const auto switching_key_vector = cached_single_kswitch_key_vector(
-        static_cast<const seal::KSwitchKeys&>(relin_keys),
-        seal::RelinKeys::get_index(2));
+    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    const auto& relin_key =
+        evaluation_keys.require_relin_key(ciphertexts.parms_id);
 
     GpuPackedRlweCiphertexts output;
     output.parms_id = ciphertexts.parms_id;
@@ -2662,24 +2838,8 @@ GpuPackedRlweCiphertexts relinearize_gpu_rlwe_ciphertexts(
     for (const auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext)
             throw std::invalid_argument("GPU RLWE relinearize saw an empty ciphertext");
-        if (!ciphertext->is_ntt_form)
-            throw std::invalid_argument("GPU RLWE relinearize expects NTT ciphertexts");
-        if (ciphertext->component_count() < 2)
-            throw std::invalid_argument("GPU RLWE relinearize ciphertext has too few components");
-        if (ciphertext->component_count() == 2) {
-            output.ciphertexts.push_back(
-                std::make_shared<gpu::GpuDeviceRlweCiphertext>(
-                    gpu::gpu_clone_rlwe_ciphertext(*ciphertext)));
-            continue;
-        }
-        if (ciphertext->component_count() != 3)
-            throw std::invalid_argument("GPU RLWE relinearize currently supports size-3 ciphertexts");
-
-        auto accumulator = gpu::gpu_extract_rlwe_components(*ciphertext, 0, 2);
-        auto target = gpu::gpu_extract_rlwe_components(*ciphertext, 2, 1);
-        switch_key_components_device_ntt_inplace(
-            evaluator, accumulator, target, 1, *switching_key_vector);
-        accumulator.scale = ciphertext->scale;
+        auto accumulator = gpu::gpu_relinearize_rlwe_ciphertext_ntt(
+            gpu_context, *ciphertext, relin_key);
         output.ciphertexts.push_back(
             std::make_shared<gpu::GpuDeviceRlweCiphertext>(
                 std::move(accumulator)));
@@ -2696,26 +2856,40 @@ GpuPackedRlweCiphertexts multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
     return relinearize_gpu_rlwe_ciphertexts(context, product, relin_keys);
 }
 
+GpuPackedRlweCiphertexts multiply_and_relinearize_gpu_rlwe_ciphertexts_ntt(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& lhs,
+    const GpuPackedRlweCiphertexts& rhs,
+    const GpuRlweEvaluationKeys& evaluation_keys) {
+    auto product = multiply_gpu_rlwe_ciphertexts_ntt(context, lhs, rhs);
+    return relinearize_gpu_rlwe_ciphertexts(context, product, evaluation_keys);
+}
+
 GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     const seal::SEALContext& context,
     const GpuPackedRlweCiphertexts& ciphertexts,
     std::uint32_t galois_elt,
     const seal::GaloisKeys& galois_keys) {
-    if (galois_keys.parms_id() != context.key_parms_id())
-        throw std::invalid_argument("GPU RLWE Galois key parms mismatch");
-    if (!galois_keys.has_key(galois_elt))
-        throw std::invalid_argument("GPU RLWE Galois key is missing");
+    return apply_galois_gpu_rlwe_ciphertexts(
+        context, ciphertexts, galois_elt,
+        make_gpu_rlwe_evaluation_keys(context, nullptr, &galois_keys,
+                                      {galois_elt}));
+}
+
+GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    std::uint32_t galois_elt,
+    const GpuRlweEvaluationKeys& evaluation_keys) {
     auto context_data = context.get_context_data(seal_parms_id(ciphertexts.parms_id));
     if (!context_data)
         throw std::invalid_argument("invalid GPU RLWE Galois parms_id");
 
     const auto& permutation_table =
         cached_device_galois_ntt_permutation_table(*context_data, galois_elt);
-    auto evaluator_handle = make_evaluator(context);
-    seal::Evaluator& evaluator = evaluator_handle.get();
-    const auto switching_key_vector = cached_single_kswitch_key_vector(
-        static_cast<const seal::KSwitchKeys&>(galois_keys),
-        seal::GaloisKeys::get_index(galois_elt));
+    const auto& gpu_context = cached_algorithm_gpu_context(*context_data);
+    const auto& galois_key =
+        evaluation_keys.require_galois_key(ciphertexts.parms_id, galois_elt);
 
     GpuPackedRlweCiphertexts output;
     output.parms_id = ciphertexts.parms_id;
@@ -2724,19 +2898,8 @@ GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     for (const auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext)
             throw std::invalid_argument("GPU RLWE Galois saw an empty ciphertext");
-        if (!ciphertext->is_ntt_form)
-            throw std::invalid_argument("GPU RLWE Galois expects NTT ciphertexts");
-        if (ciphertext->component_count() != 2)
-            throw std::invalid_argument("GPU RLWE Galois expects size-2 ciphertexts");
-
-        auto transformed = gpu::gpu_apply_galois_ntt_rlwe(
-            *ciphertext, permutation_table);
-        auto accumulator = gpu::gpu_extract_rlwe_components(transformed, 0, 2);
-        gpu::gpu_zero_rlwe_component(accumulator, 1);
-        auto target = gpu::gpu_extract_rlwe_components(transformed, 1, 1);
-        switch_key_components_device_ntt_inplace(
-            evaluator, accumulator, target, 1, *switching_key_vector);
-        accumulator.scale = ciphertext->scale;
+        auto accumulator = gpu::gpu_apply_galois_ntt_rlwe_keyswitched(
+            gpu_context, *ciphertext, permutation_table, galois_key);
         output.ciphertexts.push_back(
             std::make_shared<gpu::GpuDeviceRlweCiphertext>(
                 std::move(accumulator)));
@@ -2758,6 +2921,22 @@ GpuPackedRlweCiphertexts rotate_gpu_rlwe_ciphertexts(
     return apply_galois_gpu_rlwe_ciphertexts(
         context, ciphertexts, galois_tool->get_elt_from_step(steps),
         galois_keys);
+}
+
+GpuPackedRlweCiphertexts rotate_gpu_rlwe_ciphertexts(
+    const seal::SEALContext& context,
+    const GpuPackedRlweCiphertexts& ciphertexts,
+    int steps,
+    const GpuRlweEvaluationKeys& evaluation_keys) {
+    const auto key_context_data = context.key_context_data();
+    if (!key_context_data)
+        throw std::invalid_argument("missing key context data for GPU RLWE rotation");
+    const auto* galois_tool = key_context_data->galois_tool();
+    if (galois_tool == nullptr)
+        throw std::invalid_argument("missing Galois tool for GPU RLWE rotation");
+    return apply_galois_gpu_rlwe_ciphertexts(
+        context, ciphertexts, galois_tool->get_elt_from_step(steps),
+        evaluation_keys);
 }
 
 GpuPackedRlweCiphertexts rescale_gpu_rlwe_ciphertexts_to_next(

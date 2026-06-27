@@ -93,6 +93,16 @@ GpuBackendParmsId SealGpuCkksBackend::first_parms_id() const {
     return to_gpu_backend_parms_id(data->parms_id());
 }
 
+GpuBackendParmsId SealGpuCkksBackend::next_parms_id(
+    GpuBackendParmsId parms_id) const {
+    const auto& data = require_context_data(parms_id);
+    auto next = data.next_context_data();
+    if (!next) {
+        throw std::invalid_argument("SEAL GPU CKKS level has no next parms_id");
+    }
+    return to_gpu_backend_parms_id(next->parms_id());
+}
+
 const seal::SEALContext::ContextData& SealGpuCkksBackend::require_context_data(
     GpuBackendParmsId parms_id) const {
     auto data = context_->get_context_data(to_seal_parms_id(parms_id));

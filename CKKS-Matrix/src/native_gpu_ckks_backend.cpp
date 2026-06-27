@@ -443,6 +443,28 @@ GpuBackendParmsId NativeGpuCkksBackend::first_parms_id() const {
     return first_parms_id_;
 }
 
+GpuBackendParmsId NativeGpuCkksBackend::next_parms_id(
+    GpuBackendParmsId parms_id) const {
+    const auto& current = require_level(parms_id);
+    if (current.coeff_moduli.size() <= 1) {
+        throw std::invalid_argument("native GPU CKKS level has no next parms_id");
+    }
+    for (const auto& entry : levels_) {
+        const auto& candidate = entry.second;
+        if (candidate.poly_modulus_degree != current.poly_modulus_degree ||
+            candidate.coeff_moduli.size() + 1 != current.coeff_moduli.size()) {
+            continue;
+        }
+        const bool prefix_matches = std::equal(
+            candidate.coeff_moduli.begin(), candidate.coeff_moduli.end(),
+            current.coeff_moduli.begin());
+        if (prefix_matches) {
+            return candidate.parms_id;
+        }
+    }
+    throw std::invalid_argument("native GPU CKKS next parms_id is not registered");
+}
+
 const GpuCkksLevelInfo& NativeGpuCkksBackend::require_level(
     GpuBackendParmsId parms_id) const {
     auto found = levels_.find(parms_id);

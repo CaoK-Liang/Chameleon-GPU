@@ -1,4 +1,4 @@
-#include "linear/linear_fc2.hpp"
+#include "linear/linear_fc2_seal_compat.hpp"
 
 #include "linear/gpu_rlwe_bridge.hpp"
 #include "modular_arith.hpp"
@@ -412,49 +412,6 @@ void throw_if_projection_failed(const LinearFc2Profile& profile) {
 
 }  // namespace
 
-LinearFc2Config bert_large_128_linear_fc2_config() {
-    LinearFc2Config config;
-    config.sequence_length = 128;
-    return config;
-}
-
-LinearFc2Config bert_large_256_linear_fc2_config() {
-    LinearFc2Config config;
-    config.sequence_length = 256;
-    return config;
-}
-
-LinearFc2Config bert_base_64_linear_fc2_config() {
-    LinearFc2Config config;
-    config.sequence_length = 64;
-    config.hidden_size = kBertBaseHiddenSize;
-    config.intermediate_size = kBertBaseIntermediateSize;
-    return config;
-}
-
-LinearFc2Config bert_base_128_linear_fc2_config() {
-    LinearFc2Config config;
-    config.sequence_length = 128;
-    config.hidden_size = kBertBaseHiddenSize;
-    config.intermediate_size = kBertBaseIntermediateSize;
-    return config;
-}
-
-std::size_t linear_fc2_rows_per_ciphertext(
-    const LinearFc2Config& config) {
-    if (config.sequence_length == 0 ||
-        config.poly_modulus_degree % config.sequence_length != 0) {
-        throw std::invalid_argument(
-            "linear_fc2 requires sequence_length to divide N");
-    }
-    const std::size_t rows = config.poly_modulus_degree / config.sequence_length;
-    if (rows == 0 || rows * config.sequence_length > config.poly_modulus_degree) {
-        throw std::invalid_argument(
-            "invalid rows_per_ciphertext for linear_fc2");
-    }
-    return rows;
-}
-
 seal::SEALContext make_linear_fc2_context(
     const LinearFc2Config& config) {
     validate_config(config);
@@ -580,14 +537,16 @@ LinearFc2Result run_linear_fc2(
                 rows_per_ct, config.branch_openmp, &output.projection.ptct);
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-        output.output_coeff_rlwe = pack_mlwe_to_rlwe_prefer_gpu(
-            context, product_mlwe, modpack_switching_keys, rows_per_ct,
-            config.branch_openmp, &output.projection.ptct,
-            &output.output_gpu_coeff_rlwe);
+        std::vector<seal::Ciphertext> legacy_output_coeff_rlwe =
+            pack_mlwe_to_rlwe_prefer_gpu(
+                context, product_mlwe, modpack_switching_keys, rows_per_ct,
+                config.branch_openmp, &output.projection.ptct,
+                &output.output_gpu_coeff_rlwe);
 #else
-        output.output_coeff_rlwe = ckks_matrix::pack_mlwe_to_rlwe_timed(
-            context, product_mlwe, modpack_switching_keys, rows_per_ct,
-            config.branch_openmp, &output.projection.ptct);
+        std::vector<seal::Ciphertext> legacy_output_coeff_rlwe =
+            ckks_matrix::pack_mlwe_to_rlwe_timed(
+                context, product_mlwe, modpack_switching_keys, rows_per_ct,
+                config.branch_openmp, &output.projection.ptct);
 #endif
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
@@ -600,7 +559,7 @@ LinearFc2Result run_linear_fc2(
 #endif
         {
             output.output_transposed = coeff_rlwe_to_mpc(
-                context, secret_key, output.output_coeff_rlwe,
+                context, secret_key, legacy_output_coeff_rlwe,
                 shape.plaintext_rows, shape.ciphertext_cols, rows_per_ct,
                 config.mask_seed, output.projection.output_rlwe_to_mpc);
         }
@@ -644,49 +603,6 @@ LinearFc2Result run_bert_large_256_linear_fc2(
                                     modpack_switching_keys,
                                     gelu_transposed_shares,
                                     fc2_weight_transposed);
-}
-
-HostMatrix open_linear_fc2_shares(const MpcMatrixShares& shares) {
-    const std::size_t rows = ckks_matrix::row_count(shares.p0);
-    const std::size_t cols = ckks_matrix::col_count(shares.p0);
-    validate_matrix_shape(shares.p1, rows, cols, "linear_fc2 p1");
-    HostMatrix opened = shares.p0;
-    for (std::size_t row = 0; row < rows; ++row) {
-        for (std::size_t col = 0; col < cols; ++col) {
-            opened[row][col] += shares.p1[row][col];
-        }
-    }
-    return opened;
-}
-
-HostMatrix reference_linear_fc2_from_transposed(
-    const HostMatrix& fc2_weight_transposed,
-    const HostMatrix& gelu_transposed,
-    const LinearFc2Config& config) {
-    validate_config(config);
-    validate_matrix_shape(fc2_weight_transposed, config.hidden_size,
-                          config.intermediate_size, "reference W_fc2^T");
-    validate_matrix_shape(gelu_transposed, config.intermediate_size,
-                          config.sequence_length, "reference GELU^T");
-    HostMatrix output(config.hidden_size,
-                      std::vector<double>(config.sequence_length, 0.0));
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-    for (std::ptrdiff_t row = 0;
-         row < static_cast<std::ptrdiff_t>(config.hidden_size); ++row) {
-        const std::size_t r = static_cast<std::size_t>(row);
-        for (std::size_t k = 0; k < config.intermediate_size; ++k) {
-            const double lhs = fc2_weight_transposed[r][k];
-            if (lhs == 0.0) {
-                continue;
-            }
-            for (std::size_t col = 0; col < config.sequence_length; ++col) {
-                output[r][col] += lhs * gelu_transposed[k][col];
-            }
-        }
-    }
-    return output;
 }
 
 }  // namespace transformer_ckks::linear

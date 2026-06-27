@@ -1,11 +1,9 @@
 #pragma once
 
-#include "algorithm2.hpp"
-#include "linear/linear_QKV.hpp"
-#include "matrix.hpp"
-#include "seal_low_level.hpp"
-
-#include <seal/seal.h>
+#include "gpu_rlwe_pipeline.hpp"
+#include "linear/conversion_profile.hpp"
+#include "linear/mpc_types.hpp"
+#include "ptct_timing.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,10 +33,11 @@ struct MultiHeadAttentionProfile {
 
 struct MultiHeadAttentionResult {
     MpcMatrixShares output_transposed;
-    std::vector<seal::Ciphertext> output_coeff_rlwe;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     ckks_matrix::GpuPackedRlweCiphertexts output_gpu_coeff_rlwe;
-#endif
+
+    bool has_gpu_coeff_rlwe() const {
+        return !output_gpu_coeff_rlwe.ciphertexts.empty();
+    }
 
     ConversionProfile input_mpc_to_coeff_rlwe;
     ckks_matrix::PtCtTimingStats input_decomp;
@@ -54,38 +53,28 @@ MultiHeadAttentionConfig bert_base_128_multi_head_attention_config();
 std::size_t multi_head_attention_rows_per_ciphertext(
     const MultiHeadAttentionConfig& config);
 
-seal::SEALContext make_multi_head_attention_context(
-    const MultiHeadAttentionConfig& config);
+using MultiHeadAttentionRuntimeContext = ckks_matrix::GpuCkksBackend;
 
-std::vector<ckks_matrix::ModPackSwitchingKey>
-create_multi_head_attention_modpack_keys(
-    const seal::SEALContext& context,
-    const seal::SecretKey& secret_key,
-    const MultiHeadAttentionConfig& config);
+struct MultiHeadAttentionKeyBundle {
+    std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+};
 
 MultiHeadAttentionResult run_multi_head_attention(
     const MultiHeadAttentionConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const MultiHeadAttentionRuntimeContext& runtime_context,
+    const MultiHeadAttentionKeyBundle& key_bundle,
     const MpcMatrixShares& attention_head_transposed_shares,
-    const HostMatrix& output_weight_transposed,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const HostMatrix& output_weight_transposed);
 
 MultiHeadAttentionResult run_bert_large_128_multi_head_attention(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const MultiHeadAttentionRuntimeContext& runtime_context,
+    const MultiHeadAttentionKeyBundle& key_bundle,
     const MpcMatrixShares& attention_head_transposed_shares,
     const HostMatrix& output_weight_transposed);
 
 MultiHeadAttentionResult run_bert_large_256_multi_head_attention(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const MultiHeadAttentionRuntimeContext& runtime_context,
+    const MultiHeadAttentionKeyBundle& key_bundle,
     const MpcMatrixShares& attention_head_transposed_shares,
     const HostMatrix& output_weight_transposed);
 

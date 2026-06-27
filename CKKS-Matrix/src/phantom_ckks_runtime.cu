@@ -1,0 +1,214 @@
+#include "phantom_ckks_runtime.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <iterator>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+
+namespace ckks_matrix::phantom_runtime {
+namespace {
+
+void check_cuda_runtime(cudaError_t status, const char* label) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(
+            std::string(label) + ": " + cudaGetErrorString(status));
+    }
+}
+
+std::vector<std::uint32_t> make_galois_elts(
+    std::size_t poly_modulus_degree,
+    const std::vector<int>& rotation_steps) {
+    std::vector<std::uint32_t> elts;
+    elts.reserve(rotation_steps.size());
+    for (const int step : rotation_steps) {
+        elts.push_back(phantom::util::get_elt_from_step(
+            step, poly_modulus_degree));
+    }
+    std::sort(elts.begin(), elts.end());
+    elts.erase(std::unique(elts.begin(), elts.end()), elts.end());
+    return elts;
+}
+
+}  // namespace
+
+phantom::EncryptionParameters make_phantom_ckks_encryption_parameters(
+    const PhantomCkksParameters& parameters) {
+    if (parameters.poly_modulus_degree == 0) {
+        throw std::invalid_argument("poly_modulus_degree must be non-zero");
+    }
+    if (parameters.coeff_modulus_bits.size() < 2) {
+        throw std::invalid_argument("CKKS requires at least two coefficient moduli");
+    }
+    if (parameters.special_modulus_size >= parameters.coeff_modulus_bits.size()) {
+        throw std::invalid_argument(
+            "special_modulus_size must be smaller than coeff_modulus_bits size");
+    }
+
+    phantom::EncryptionParameters parms(phantom::scheme_type::ckks);
+    parms.set_poly_modulus_degree(parameters.poly_modulus_degree);
+    parms.set_coeff_modulus(phantom::arith::CoeffModulus::Create(
+        parameters.poly_modulus_degree, parameters.coeff_modulus_bits));
+    parms.set_special_modulus_size(parameters.special_modulus_size);
+    parms.set_galois_elts(make_galois_elts(
+        parameters.poly_modulus_degree, parameters.rotation_steps));
+    return parms;
+}
+
+PhantomCkksRuntime::PhantomCkksRuntime(
+    const PhantomCkksParameters& parameters)
+    : parameters_(parameters),
+      encryption_parameters_(make_phantom_ckks_encryption_parameters(parameters)),
+      context_(encryption_parameters_),
+      secret_key_(context_),
+      encoder_(context_) {
+    if (parameters_.generate_public_key) {
+        public_key_ = secret_key_.gen_publickey(context_);
+    }
+    if (parameters_.generate_evaluation_keys) {
+        relin_key_ = secret_key_.gen_relinkey(context_);
+        galois_key_ = secret_key_.create_galois_keys(context_);
+    }
+}
+
+std::size_t PhantomCkksRuntime::slot_count() const {
+    return encoder_.slot_count();
+}
+
+std::vector<std::uint32_t> PhantomCkksRuntime::galois_elts_for_rotation_steps()
+    const {
+    return make_galois_elts(
+        parameters_.poly_modulus_degree, parameters_.rotation_steps);
+}
+
+PhantomPlaintext PhantomCkksRuntime::encode(
+    const std::vector<double>& values,
+    double scale,
+    std::size_t chain_index) {
+    PhantomPlaintext plaintext;
+    encoder_.encode(context_, values, scale, plaintext, chain_index);
+    return plaintext;
+}
+
+std::vector<double> PhantomCkksRuntime::decode(
+    const PhantomPlaintext& plaintext) {
+    std::vector<double> values;
+    encoder_.decode(context_, plaintext, values);
+    return values;
+}
+
+PhantomCiphertext PhantomCkksRuntime::encrypt_symmetric(
+    const PhantomPlaintext& plaintext) const {
+    PhantomCiphertext ciphertext;
+    secret_key_.encrypt_symmetric(context_, plaintext, ciphertext);
+    return ciphertext;
+}
+
+PhantomCiphertext PhantomCkksRuntime::encrypt_asymmetric(
+    const PhantomPlaintext& plaintext) {
+    PhantomCiphertext ciphertext;
+    public_key_.encrypt_asymmetric(context_, plaintext, ciphertext);
+    return ciphertext;
+}
+
+PhantomPlaintext PhantomCkksRuntime::decrypt(
+    const PhantomCiphertext& ciphertext) {
+    PhantomPlaintext plaintext;
+    secret_key_.decrypt(context_, ciphertext, plaintext);
+    return plaintext;
+}
+
+std::vector<double> PhantomCkksRuntime::decrypt_decode(
+    const PhantomCiphertext& ciphertext) {
+    return decode(decrypt(ciphertext));
+}
+
+std::vector<std::uint8_t> PhantomCkksRuntime::save_secret_key() const {
+    std::ostringstream stream(std::ios::out | std::ios::binary);
+    secret_key_.save(stream);
+    const std::string payload = stream.str();
+    return std::vector<std::uint8_t>(payload.begin(), payload.end());
+}
+
+void PhantomCkksRuntime::load_secret_key(
+    const std::vector<std::uint8_t>& payload) {
+    const std::string bytes(payload.begin(), payload.end());
+    std::istringstream stream(bytes, std::ios::in | std::ios::binary);
+    secret_key_.load(stream);
+    if (!stream) {
+        throw std::runtime_error("failed to load Phantom secret key payload");
+    }
+    if (parameters_.generate_public_key) {
+        public_key_ = secret_key_.gen_publickey(context_);
+    }
+    if (parameters_.generate_evaluation_keys) {
+        relin_key_ = secret_key_.gen_relinkey(context_);
+        galois_key_ = secret_key_.create_galois_keys(context_);
+    }
+}
+
+gpu::GpuCkksContext make_gpu_ckks_context_from_phantom(
+    const PhantomContext& context,
+    std::size_t chain_index) {
+    const auto& context_data = context.get_context_data(chain_index);
+    const auto& parms = context_data.parms();
+    const auto& coeff_modulus = parms.coeff_modulus();
+
+    std::vector<std::uint64_t> coeff_moduli;
+    coeff_moduli.reserve(coeff_modulus.size());
+    for (const auto& modulus : coeff_modulus) {
+        coeff_moduli.push_back(modulus.value());
+    }
+    return gpu::make_gpu_ckks_context_from_moduli(
+        parms.poly_modulus_degree(), coeff_moduli);
+}
+
+gpu::GpuDeviceRlweCiphertext import_phantom_ciphertext_to_gpu(
+    const PhantomCiphertext& ciphertext) {
+    if (ciphertext.size() == 0 || ciphertext.data() == nullptr) {
+        throw std::invalid_argument("cannot import an empty Phantom ciphertext");
+    }
+    gpu::GpuDeviceRlweCiphertext imported(
+        ciphertext.size(),
+        ciphertext.poly_modulus_degree(),
+        ciphertext.coeff_modulus_size());
+    imported.is_ntt_form = ciphertext.is_ntt_form();
+    imported.scale = ciphertext.scale();
+    check_cuda_runtime(
+        cudaMemcpy(
+            imported.data(),
+            ciphertext.data(),
+            imported.word_count() * sizeof(std::uint64_t),
+            cudaMemcpyDeviceToDevice),
+        "copy Phantom ciphertext to Hippo GPU ciphertext");
+    return imported;
+}
+
+void export_gpu_ciphertext_to_phantom(
+    const PhantomContext& context,
+    const gpu::GpuDeviceRlweCiphertext& ciphertext,
+    std::size_t chain_index,
+    PhantomCiphertext& destination) {
+    if (ciphertext.empty() || ciphertext.component_count() == 0) {
+        throw std::invalid_argument("cannot export an empty GPU ciphertext");
+    }
+    destination.resize(
+        context, chain_index, ciphertext.component_count(), cudaStreamPerThread);
+    destination.set_scale(ciphertext.scale);
+    destination.set_ntt_form(ciphertext.is_ntt_form);
+    check_cuda_runtime(
+        cudaMemcpyAsync(
+            destination.data(),
+            ciphertext.data(),
+            ciphertext.word_count() * sizeof(std::uint64_t),
+            cudaMemcpyDeviceToDevice,
+            cudaStreamPerThread),
+        "copy Hippo GPU ciphertext to Phantom ciphertext");
+    check_cuda_runtime(
+        cudaStreamSynchronize(cudaStreamPerThread),
+        "synchronize Phantom ciphertext export");
+}
+
+}  // namespace ckks_matrix::phantom_runtime

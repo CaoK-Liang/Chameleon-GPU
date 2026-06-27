@@ -1,10 +1,9 @@
 #pragma once
 
-#include "algorithm2.hpp"
-#include "linear/linear_QKV.hpp"
-#include "rlwe_batch_ccmm.hpp"
-
-#include <seal/seal.h>
+#include "gpu_rlwe_pipeline.hpp"
+#include "linear/conversion_profile.hpp"
+#include "linear/mpc_types.hpp"
+#include "rlwe_batch_ccmm_types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -39,10 +38,11 @@ struct LinearScoreChunkProfile {
 
 struct LinearScoreResult {
     MpcScoreShares scores;
-    std::vector<seal::Ciphertext> score_sinc_columns;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     ckks_matrix::GpuPackedRlweCiphertexts score_gpu_sinc_columns;
-#endif
+
+    bool has_gpu_sinc_columns() const {
+        return !score_gpu_sinc_columns.ciphertexts.empty();
+    }
     ConversionProfile mpc_to_sinc;
     ConversionProfile sinc_to_mpc;
     std::vector<LinearScoreChunkProfile> chunks;
@@ -55,43 +55,31 @@ LinearScoreConfig bert_large_256_score_config();
 LinearScoreConfig bert_base_64_score_config();
 LinearScoreConfig bert_base_128_score_config();
 
-seal::SEALContext make_linear_score_context(const LinearScoreConfig& config);
-
 std::vector<std::uint32_t> linear_score_galois_elts(
     const LinearScoreConfig& config);
 
-void create_linear_score_keys(
-    const seal::SEALContext& context,
-    seal::KeyGenerator& keygen,
-    const LinearScoreConfig& config,
-    seal::GaloisKeys& galois_keys,
-    seal::RelinKeys& relin_keys);
+using LinearScoreRuntimeContext = ckks_matrix::GpuCkksBackend;
+
+struct LinearScoreKeyBundle {
+    ckks_matrix::GpuRlweEvaluationKeys evaluation_keys;
+};
 
 LinearScoreResult run_linear_score(
     const LinearScoreConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
+    const LinearScoreRuntimeContext& runtime_context,
+    const LinearScoreKeyBundle& key_bundle,
     const MpcMatrixShares& q_transposed_shares,
     const MpcMatrixShares& k_transposed_shares);
 
 LinearScoreResult run_bert_large_128_linear_score(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
+    const LinearScoreRuntimeContext& runtime_context,
+    const LinearScoreKeyBundle& key_bundle,
     const MpcMatrixShares& q_transposed_shares,
     const MpcMatrixShares& k_transposed_shares);
 
 LinearScoreResult run_bert_large_256_linear_score(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
+    const LinearScoreRuntimeContext& runtime_context,
+    const LinearScoreKeyBundle& key_bundle,
     const MpcMatrixShares& q_transposed_shares,
     const MpcMatrixShares& k_transposed_shares);
 

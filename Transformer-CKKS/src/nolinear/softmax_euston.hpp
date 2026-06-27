@@ -1,16 +1,11 @@
 #pragma once
 
+#include "gpu_rlwe_pipeline.hpp"
 #include "linear/mpc_types.hpp"
-
-#include <seal/seal.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-
-namespace ckks_matrix {
-class GpuCkksBackend;
-}
 
 namespace transformer_ckks::nolinear {
 
@@ -66,37 +61,32 @@ EustonSoftmaxConfig bert_large_128_euston_softmax_config();
 EustonSoftmaxConfig bert_base_64_euston_softmax_config();
 EustonSoftmaxConfig bert_base_128_euston_softmax_config();
 
-seal::SEALContext make_euston_softmax_context(
-    const EustonSoftmaxConfig& config);
+using EustonSoftmaxRuntimeContext = ckks_matrix::GpuCkksBackend;
 
-void create_euston_softmax_keys(
-    const seal::SEALContext& context,
-    seal::KeyGenerator& keygen,
-    seal::GaloisKeys& galois_keys,
-    seal::RelinKeys& relin_keys,
+struct EustonSoftmaxKeyBundle {
+    ckks_matrix::GpuRlweEvaluationKeys evaluation_keys;
+};
+
+std::vector<std::uint32_t> euston_softmax_galois_elts(
     const EustonSoftmaxConfig& config);
 
 EustonSoftmaxResult run_euston_softmax(
     const EustonSoftmaxConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
-    const std::vector<linear::HostMatrix>& shifted_scores,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const EustonSoftmaxRuntimeContext& runtime_context,
+    const EustonSoftmaxKeyBundle& key_bundle,
+    const std::vector<linear::HostMatrix>& shifted_scores);
 
 EustonSoftmaxResult run_euston_softmax_mpc(
     const EustonSoftmaxConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
-    const linear::MpcScoreShares& shifted_score_shares,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const EustonSoftmaxRuntimeContext& runtime_context,
+    const EustonSoftmaxKeyBundle& key_bundle,
+    const linear::MpcScoreShares& shifted_score_shares);
 
 std::vector<linear::HostMatrix> reference_euston_softmax(
+    const std::vector<linear::HostMatrix>& shifted_scores,
+    const EustonSoftmaxConfig& config);
+
+std::vector<linear::HostMatrix> reference_euston_softmax_approx(
     const std::vector<linear::HostMatrix>& shifted_scores,
     const EustonSoftmaxConfig& config);
 

@@ -7,6 +7,14 @@
 
 namespace ckks_matrix::gpu {
 
+struct GpuRlweSwitchKey {
+    GpuCkksContext key_context;
+    GpuCkksContext switch_context;
+    std::size_t switch_component_count = 1;
+    std::size_t key_component_count = 2;
+    std::vector<std::uint64_t> flattened_key_ntt;
+};
+
 void gpu_rns_add_inplace(
     const GpuCkksContext& context,
     std::vector<std::uint64_t>& lhs,
@@ -151,6 +159,23 @@ GpuDeviceRlweCiphertext gpu_extract_rlwe_components(
 GpuDeviceRlweCiphertext gpu_apply_galois_ntt_rlwe(
     const GpuDeviceRlweCiphertext& ciphertext_ntt,
     const GpuDeviceUint64Buffer& permutation_table);
+
+void gpu_keyswitch_rlwe_components_ntt_inplace(
+    const GpuCkksContext& current_context,
+    const GpuRlweSwitchKey& switching_key,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    GpuDeviceRlweCiphertext& accumulator_ntt);
+
+GpuDeviceRlweCiphertext gpu_relinearize_rlwe_ciphertext_ntt(
+    const GpuCkksContext& current_context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuRlweSwitchKey& relin_key);
+
+GpuDeviceRlweCiphertext gpu_apply_galois_ntt_rlwe_keyswitched(
+    const GpuCkksContext& current_context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceUint64Buffer& permutation_table,
+    const GpuRlweSwitchKey& galois_key);
 
 void gpu_zero_rlwe_component(
     GpuDeviceRlweCiphertext& ciphertext,

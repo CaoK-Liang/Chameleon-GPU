@@ -1,5 +1,6 @@
 #include "rlwe_batch_ccmm.hpp"
 
+#include "algorithm2.hpp"
 #include "blas_ppmm.hpp"
 #if defined(CKKS_MATRIX_USE_CUDA_PPMM)
 #include "cuda_ppmm.hpp"

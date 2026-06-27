@@ -13,11 +13,13 @@ list(PREPEND CMAKE_PREFIX_PATH "${PROJECT_R_LOCAL_PREFIX}")
 
 find_package(OpenMP)
 
-option(HIPPO_ENABLE_SEAL_LEGACY "Build legacy SEAL-backed CKKS-Matrix targets" ON)
-option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" OFF)
-option(HIPPO_USE_OPENBLAS "Enable CPU OpenBLAS fallback backend" ON)
-set(HIPPO_CUDA_ARCHITECTURES "86;89" CACHE STRING
-    "CUDA architectures for Hippo GPU kernels; 86 matches A10, 89 matches Ada GPUs such as L20/L40")
+option(HIPPO_ENABLE_SEAL_LEGACY "Build legacy SEAL-backed CKKS-Matrix targets" OFF)
+option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" ON)
+option(HIPPO_USE_OPENBLAS "Enable CPU OpenBLAS fallback backend" OFF)
+option(HIPPO_USE_PHANTOM "Build PhantomFHE-backed no-SEAL CKKS runtime targets" ON)
+set(PHANTOM_ROOT "/root/phantom-fhe-main" CACHE PATH "PhantomFHE source root")
+set(HIPPO_CUDA_ARCHITECTURES "90" CACHE STRING
+    "CUDA architectures for Hippo GPU kernels; 90 matches H800/H100 Hopper GPUs")
 if(HIPPO_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
@@ -29,9 +31,29 @@ if(HIPPO_ENABLE_CUDA)
     set(CKKS_MATRIX_CUDA_CPP_SOURCES
         src/gpu_ckks_backend.cpp
         src/gpu_ckks_context.cpp
+        src/gpu_mlwe_pipeline.cpp
         src/native_gpu_ckks_backend.cpp
         src/seal_gpu_ckks_backend.cpp)
     message(STATUS "Hippo CUDA PP-MM enabled, architectures=${HIPPO_CUDA_ARCHITECTURES}")
+endif()
+
+if(HIPPO_USE_PHANTOM)
+    if(NOT HIPPO_ENABLE_CUDA)
+        message(FATAL_ERROR "HIPPO_USE_PHANTOM=ON requires HIPPO_ENABLE_CUDA=ON")
+    endif()
+    if(NOT EXISTS "${PHANTOM_ROOT}/CMakeLists.txt")
+        message(FATAL_ERROR "PhantomFHE source root not found: ${PHANTOM_ROOT}")
+    endif()
+    set(PHANTOM_ENABLE_EXAMPLE OFF CACHE BOOL "Build PhantomFHE examples" FORCE)
+    set(PHANTOM_ENABLE_BENCH OFF CACHE BOOL "Build PhantomFHE benchmarks" FORCE)
+    set(PHANTOM_ENABLE_TEST OFF CACHE BOOL "Build PhantomFHE tests" FORCE)
+    set(PHANTOM_ENABLE_PYTHON_BINDING OFF CACHE BOOL "Build PhantomFHE python binding" FORCE)
+    include_directories(BEFORE "${PHANTOM_ROOT}/include")
+    add_subdirectory("${PHANTOM_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/phantom-fhe")
+    target_include_directories(Phantom PUBLIC "${PHANTOM_ROOT}/include")
+    set_target_properties(Phantom PROPERTIES
+        CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+    message(STATUS "PhantomFHE runtime enabled: ${PHANTOM_ROOT}")
 endif()
 
 if(HIPPO_USE_OPENBLAS)
@@ -154,6 +176,43 @@ if(HIPPO_ENABLE_CUDA)
     endif()
     set_target_properties(demo_gpu_ckks_core_correctness PROPERTIES
         CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+
+    add_executable(demo_gpu_ckks_evaluator_no_seal_correctness
+        demo/demo_gpu_ckks_evaluator_no_seal_correctness.cpp
+        src/gpu_ckks_context.cpp
+        src/gpu_ckks_core.cu)
+    target_include_directories(demo_gpu_ckks_evaluator_no_seal_correctness PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(demo_gpu_ckks_evaluator_no_seal_correctness PRIVATE
+        CUDA::cudart)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_libraries(demo_gpu_ckks_evaluator_no_seal_correctness PRIVATE supc++)
+    endif()
+    set_target_properties(demo_gpu_ckks_evaluator_no_seal_correctness PROPERTIES
+        CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+
+    if(HIPPO_USE_PHANTOM)
+        add_executable(demo_phantom_ckks_runtime_no_seal
+            demo/demo_phantom_ckks_runtime_no_seal.cu
+            src/phantom_ckks_runtime.cu
+            src/phantom_gpu_ckks_backend.cu
+            src/native_gpu_ckks_backend.cpp
+            src/gpu_ckks_context.cpp
+            src/gpu_ckks_core.cu)
+        target_include_directories(demo_phantom_ckks_runtime_no_seal PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${PHANTOM_ROOT}/include")
+        target_compile_definitions(demo_phantom_ckks_runtime_no_seal PRIVATE
+            CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
+        target_link_libraries(demo_phantom_ckks_runtime_no_seal PRIVATE
+            Phantom
+            CUDA::cudart)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_link_libraries(demo_phantom_ckks_runtime_no_seal PRIVATE supc++)
+        endif()
+        set_target_properties(demo_phantom_ckks_runtime_no_seal PROPERTIES
+            CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+    endif()
 
     if(HIPPO_ENABLE_SEAL_LEGACY)
         add_executable(demo_gpu_seal_ntt_compat
@@ -279,6 +338,10 @@ endif()
 if(HIPPO_ENABLE_CUDA)
     add_test(NAME demo_cuda_ppmm_correctness COMMAND demo_cuda_ppmm_correctness)
     add_test(NAME demo_gpu_ckks_core_correctness COMMAND demo_gpu_ckks_core_correctness)
+    add_test(NAME demo_gpu_ckks_evaluator_no_seal_correctness COMMAND demo_gpu_ckks_evaluator_no_seal_correctness)
+    if(HIPPO_USE_PHANTOM)
+        add_test(NAME demo_phantom_ckks_runtime_no_seal COMMAND demo_phantom_ckks_runtime_no_seal)
+    endif()
     if(HIPPO_ENABLE_SEAL_LEGACY)
         add_test(NAME demo_gpu_seal_ntt_compat COMMAND demo_gpu_seal_ntt_compat)
         add_test(NAME demo_gpu_rescale_ntt_compat COMMAND demo_gpu_rescale_ntt_compat)

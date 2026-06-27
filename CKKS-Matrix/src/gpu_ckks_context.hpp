@@ -193,6 +193,17 @@ GpuCkksContext make_gpu_ckks_context_from_moduli(
     std::size_t poly_modulus_degree,
     const std::vector<std::uint64_t>& coeff_moduli);
 
+GpuCkksContext make_gpu_ckks_context_from_moduli(
+    std::size_t poly_modulus_degree,
+    const std::vector<std::uint64_t>& coeff_moduli,
+    const std::vector<int>& coeff_modulus_bits);
+
+GpuCkksContext make_gpu_ckks_context_extend_moduli(
+    std::size_t poly_modulus_degree,
+    const std::vector<std::uint64_t>& coeff_moduli_prefix,
+    const std::vector<int>& coeff_modulus_bits_prefix,
+    int extra_modulus_bits);
+
 std::uint64_t add_mod_u64(std::uint64_t a, std::uint64_t b, std::uint64_t modulus);
 std::uint64_t sub_mod_u64(std::uint64_t a, std::uint64_t b, std::uint64_t modulus);
 std::uint64_t multiply_mod_u64(std::uint64_t a, std::uint64_t b, std::uint64_t modulus);

@@ -1,5 +1,5 @@
-#include "nolinear/softmax_euston.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "nolinear/softmax_euston_seal_compat.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 
 #include <seal/seal.h>
 

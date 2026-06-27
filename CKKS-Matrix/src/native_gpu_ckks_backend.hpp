@@ -25,6 +25,7 @@ public:
     const char* backend_name() const noexcept override;
 
     GpuBackendParmsId first_parms_id() const override;
+    GpuBackendParmsId next_parms_id(GpuBackendParmsId parms_id) const override;
     GpuCkksLevelInfo level_info(GpuBackendParmsId parms_id) const override;
     const gpu::GpuCkksContext& gpu_context(GpuBackendParmsId parms_id) const override;
 

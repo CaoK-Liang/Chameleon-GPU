@@ -1,16 +1,11 @@
 #pragma once
 
+#include "gpu_rlwe_pipeline.hpp"
 #include "linear/mpc_types.hpp"
-
-#include <seal/seal.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <vector>
-
-namespace ckks_matrix {
-class GpuCkksBackend;
-}
 
 namespace transformer_ckks::nolinear {
 
@@ -73,25 +68,20 @@ EustonLayerNormConfig bert_large_256_euston_layernorm_config();
 EustonLayerNormConfig bert_base_64_euston_layernorm_config();
 EustonLayerNormConfig bert_base_128_euston_layernorm_config();
 
-seal::SEALContext make_euston_layernorm_context(
-    const EustonLayerNormConfig& config);
+using EustonLayerNormRuntimeContext = ckks_matrix::GpuCkksBackend;
 
-void create_euston_layernorm_keys(
-    const seal::SEALContext& context,
-    seal::KeyGenerator& keygen,
-    seal::GaloisKeys& galois_keys,
-    seal::RelinKeys& relin_keys,
+struct EustonLayerNormKeyBundle {
+    ckks_matrix::GpuRlweEvaluationKeys evaluation_keys;
+};
+
+std::vector<std::uint32_t> euston_layernorm_galois_elts(
     const EustonLayerNormConfig& config);
 
 EustonLayerNormResult run_euston_layernorm(
     const EustonLayerNormConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
-    const linear::MpcMatrixShares& input_transposed_shares,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const EustonLayerNormRuntimeContext& runtime_context,
+    const EustonLayerNormKeyBundle& key_bundle,
+    const linear::MpcMatrixShares& input_transposed_shares);
 
 linear::HostMatrix open_layernorm_shares(
     const linear::MpcMatrixShares& shares);

@@ -2,6 +2,11 @@
 #include "demo_encoder_layer.cpp"
 #undef main
 
+#include "runtime/two_party_share_refresh.hpp"
+#if !HIPPO_ENABLE_SEAL_COMPAT && HIPPO_ENABLE_PHANTOM
+#include "phantom_gpu_ckks_backend.hpp"
+#endif
+
 #include <utility>
 
 namespace {
@@ -36,40 +41,100 @@ double sum_stage_ms(const std::vector<StageSummary>& stages) {
     return total;
 }
 
-linear::MpcMatrixShares refresh_wrapped_matrix_for_demo(
+linear::MpcMatrixShares refresh_wrapped_matrix_two_party(
     runtime::TwoPartyRuntime* two_party,
     const linear::MpcMatrixShares& shares,
-    const std::string& label,
     std::uint64_t seed,
     double mask_amplitude,
     double wrap_period,
     double wrap_threshold,
     double& refresh_ms,
     std::uint64_t& refresh_comm_bytes) {
-    refresh_ms = 0.0;
-    refresh_comm_bytes = 0;
-    if (!two_party) {
-        return shares;
+    runtime::MatrixShareRefreshResult refreshed =
+        runtime::refresh_matrix_shares_two_party(
+            two_party, shares, seed, mask_amplitude,
+            wrap_period, wrap_threshold);
+    refresh_ms = refreshed.wall_ms;
+    refresh_comm_bytes = refreshed.comm_bytes;
+    return std::move(refreshed.shares);
+}
+
+#if !HIPPO_ENABLE_SEAL_COMPAT
+struct NoSealBackendSetup {
+    ckks_matrix::NativeGpuCkksBackend backend;
+    std::vector<int> secret_values;
+#if HIPPO_ENABLE_PHANTOM
+    std::shared_ptr<ckks_matrix::phantom_runtime::PhantomCkksRuntime>
+        phantom_runtime;
+    std::vector<std::uint8_t> serialized_secret_key;
+#endif
+
+    NoSealBackendSetup(
+        ckks_matrix::NativeGpuCkksBackend runtime_backend,
+        std::vector<int> recovered_secret_values
+#if HIPPO_ENABLE_PHANTOM
+        ,
+        std::shared_ptr<ckks_matrix::phantom_runtime::PhantomCkksRuntime>
+            phantom,
+        std::vector<std::uint8_t> secret_payload
+#endif
+        )
+        : backend(std::move(runtime_backend)),
+          secret_values(std::move(recovered_secret_values))
+#if HIPPO_ENABLE_PHANTOM
+          ,
+          phantom_runtime(std::move(phantom)),
+          serialized_secret_key(std::move(secret_payload))
+#endif
+    {}
+};
+
+NoSealBackendSetup make_no_seal_backend_setup(
+    runtime::TwoPartyRuntime* two_party,
+    std::size_t poly_modulus_degree,
+    const std::vector<int>& coeff_modulus_bits,
+    std::uint64_t secret_seed) {
+#if HIPPO_ENABLE_PHANTOM
+    ckks_matrix::phantom_runtime::PhantomCkksParameters parameters;
+    parameters.poly_modulus_degree = poly_modulus_degree;
+    parameters.coeff_modulus_bits = coeff_modulus_bits;
+    parameters.coeff_modulus_bits.push_back(coeff_modulus_bits.back());
+    parameters.special_modulus_size = 1;
+    parameters.generate_public_key = false;
+    parameters.generate_evaluation_keys = false;
+
+    if (two_party && two_party->enabled() && !two_party->is_alice()) {
+        std::vector<std::uint8_t> payload = two_party->recv_bytes();
+        auto bundle =
+            ckks_matrix::phantom_runtime::make_phantom_sourced_native_gpu_backend(
+                parameters, payload);
+        return NoSealBackendSetup(
+            std::move(bundle.backend), std::move(bundle.secret_values),
+            std::move(bundle.phantom_runtime),
+            std::move(bundle.serialized_secret_key));
     }
 
-    const auto start = Clock::now();
-    const std::uint64_t comm_before = two_party->comm_bytes();
-    linear::MpcMatrixShares full =
-        two_party->reconstruct_matrix_shares_for_compat(shares, label.c_str());
-    HostMatrix opened = open_shares(full);
-    for (auto& row : opened) {
-        for (double& value : row) {
-            if (std::abs(value) > wrap_threshold) {
-                value = std::remainder(value, wrap_period);
-            }
-        }
+    auto bundle =
+        ckks_matrix::phantom_runtime::make_phantom_sourced_native_gpu_backend(
+            parameters);
+    if (two_party && two_party->enabled()) {
+        two_party->send_bytes(bundle.serialized_secret_key);
     }
-    linear::MpcMatrixShares reshared =
-        make_matrix_shares(opened, seed, mask_amplitude);
-    refresh_ms = elapsed_ms(start);
-    refresh_comm_bytes = two_party->comm_bytes() - comm_before;
-    return runtime::keep_local_matrix_share(reshared, two_party->party());
+    return NoSealBackendSetup(
+        std::move(bundle.backend), std::move(bundle.secret_values),
+        std::move(bundle.phantom_runtime),
+        std::move(bundle.serialized_secret_key));
+#else
+    std::vector<int> secret_values =
+        runtime::make_no_seal_secret_values(
+            poly_modulus_degree, secret_seed);
+    ckks_matrix::NativeGpuCkksBackend backend =
+        runtime::make_no_seal_native_gpu_backend_from_secret(
+            poly_modulus_degree, coeff_modulus_bits, secret_values);
+    return NoSealBackendSetup(std::move(backend), std::move(secret_values));
+#endif
 }
+#endif
 
 }  // namespace
 
@@ -255,6 +320,7 @@ int main(int argc, char** argv) {
                   << '\n';
 
         const auto setup_start = Clock::now();
+#if HIPPO_ENABLE_SEAL_COMPAT
         seal::SEALContext qkv_context = linear::make_linear_qkv_context(qkv_config);
         seal::KeyGenerator qkv_keygen(qkv_context);
         seal::SecretKey qkv_secret_key = qkv_keygen.secret_key();
@@ -399,6 +465,120 @@ int main(int argc, char** argv) {
                                              fc2_public_key);
         runtime::sync_seal_vector_from_alice(two_party.get(), fc2_context,
                                              fc2_modpack_keys);
+#else
+        const std::uint64_t qkv_secret_seed =
+            qkv_config.mask_seed ^ 0x51564b5f4e534cULL;
+        const std::uint64_t score_secret_seed =
+            score_config.mask_seed ^ 0x53434f52454e534cULL;
+        const std::uint64_t softmax_secret_seed =
+            0x534f46544e534cULL;
+        const std::uint64_t attention_secret_seed =
+            attention_config.mask_seed ^ 0x4154544e4e534cULL;
+        const std::uint64_t mha_secret_seed =
+            mha_config.mask_seed ^ 0x4d48414e534cULL;
+        const std::uint64_t layernorm_secret_seed =
+            layernorm_config.mask_seed ^ 0x4c4e4e534cULL;
+        const std::uint64_t fc1_secret_seed =
+            fc1_config.mask_seed ^ 0x4643314e534cULL;
+        const std::uint64_t gelu_secret_seed =
+            gelu_config.mask_seed ^ 0x47454c554e534cULL;
+        const std::uint64_t fc2_secret_seed =
+            fc2_config.mask_seed ^ 0x4643324e534cULL;
+        auto qkv_setup = make_no_seal_backend_setup(
+            two_party.get(), qkv_config.poly_modulus_degree,
+            qkv_config.coeff_modulus_bits, qkv_secret_seed);
+        auto score_setup = make_no_seal_backend_setup(
+            two_party.get(), score_config.poly_modulus_degree,
+            score_config.coeff_modulus_bits, score_secret_seed);
+        auto softmax_setup = make_no_seal_backend_setup(
+            two_party.get(), softmax_config.poly_modulus_degree,
+            softmax_config.coeff_modulus_bits, softmax_secret_seed);
+        auto attention_setup = make_no_seal_backend_setup(
+            two_party.get(), attention_config.poly_modulus_degree,
+            attention_config.coeff_modulus_bits, attention_secret_seed);
+        auto mha_setup = make_no_seal_backend_setup(
+            two_party.get(), mha_config.poly_modulus_degree,
+            mha_config.coeff_modulus_bits, mha_secret_seed);
+        auto layernorm_setup = make_no_seal_backend_setup(
+            two_party.get(), layernorm_config.poly_modulus_degree,
+            layernorm_config.coeff_modulus_bits, layernorm_secret_seed);
+        auto fc1_setup = make_no_seal_backend_setup(
+            two_party.get(), fc1_config.poly_modulus_degree,
+            fc1_config.coeff_modulus_bits, fc1_secret_seed);
+        auto gelu_setup = make_no_seal_backend_setup(
+            two_party.get(), gelu_config.poly_modulus_degree,
+            gelu_config.coeff_modulus_bits, gelu_secret_seed);
+        auto fc2_setup = make_no_seal_backend_setup(
+            two_party.get(), fc2_config.poly_modulus_degree,
+            fc2_config.coeff_modulus_bits, fc2_secret_seed);
+
+        auto& qkv_context = qkv_setup.backend;
+        auto& score_context = score_setup.backend;
+        auto& softmax_context = softmax_setup.backend;
+        auto& attention_context = attention_setup.backend;
+        auto& mha_context = mha_setup.backend;
+        auto& layernorm_context = layernorm_setup.backend;
+        auto& fc1_context = fc1_setup.backend;
+        auto& gelu_context = gelu_setup.backend;
+        auto& fc2_context = fc2_setup.backend;
+        const auto& qkv_secret_values = qkv_setup.secret_values;
+        const auto& score_secret_values = score_setup.secret_values;
+        const auto& softmax_secret_values = softmax_setup.secret_values;
+        const auto& attention_secret_values = attention_setup.secret_values;
+        const auto& mha_secret_values = mha_setup.secret_values;
+        const auto& layernorm_secret_values = layernorm_setup.secret_values;
+        const auto& fc1_secret_values = fc1_setup.secret_values;
+        const auto& gelu_secret_values = gelu_setup.secret_values;
+        const auto& fc2_secret_values = fc2_setup.secret_values;
+        linear::LinearQkvKeyBundle qkv_modpack_keys{
+            runtime::make_no_seal_modpack_switching_keys(
+                qkv_context, linear::rows_per_ciphertext(qkv_config),
+                qkv_secret_values,
+                qkv_config.mask_seed ^ 0x514b564d504bULL)};
+        linear::LinearScoreKeyBundle score_key_bundle{
+            runtime::make_no_seal_rlwe_evaluation_keys(
+                score_context, linear::linear_score_galois_elts(score_config),
+                score_secret_values,
+                score_config.mask_seed ^ 0x53434f524b4559ULL)};
+        nolinear::EustonSoftmaxKeyBundle softmax_key_bundle{
+            runtime::make_no_seal_rlwe_evaluation_keys(
+                softmax_context,
+                nolinear::euston_softmax_galois_elts(softmax_config),
+                softmax_secret_values,
+                0x534f46544b4559ULL)};
+        linear::AttentionHeadKeyBundle attention_key_bundle{
+            runtime::make_no_seal_rlwe_evaluation_keys(
+                attention_context,
+                linear::attention_head_galois_elts(attention_config),
+                attention_secret_values,
+                attention_config.mask_seed ^ 0x4154544b4559ULL)};
+        linear::MultiHeadAttentionKeyBundle mha_modpack_keys{
+            runtime::make_no_seal_modpack_switching_keys(
+                mha_context,
+                linear::multi_head_attention_rows_per_ciphertext(mha_config),
+                mha_secret_values,
+                mha_config.mask_seed ^ 0x4d48414d504bULL)};
+        nolinear::EustonLayerNormKeyBundle layernorm_key_bundle{
+            runtime::make_no_seal_rlwe_evaluation_keys(
+                layernorm_context,
+                nolinear::euston_layernorm_galois_elts(layernorm_config),
+                layernorm_secret_values,
+                layernorm_config.mask_seed ^ 0x4c4e4b4559ULL)};
+        linear::LinearFc1KeyBundle fc1_modpack_keys{
+            runtime::make_no_seal_modpack_switching_keys(
+                fc1_context, linear::linear_fc1_rows_per_ciphertext(fc1_config),
+                fc1_secret_values,
+                fc1_config.mask_seed ^ 0x4643314d504bULL)};
+        nolinear::MoaiGeluKeyBundle gelu_key_bundle{
+            runtime::make_no_seal_rlwe_evaluation_keys(
+                gelu_context, {}, gelu_secret_values,
+                gelu_config.mask_seed ^ 0x47454c554b4559ULL)};
+        linear::LinearFc2KeyBundle fc2_modpack_keys{
+            runtime::make_no_seal_modpack_switching_keys(
+                fc2_context, linear::linear_fc2_rows_per_ciphertext(fc2_config),
+                fc2_secret_values,
+                fc2_config.mask_seed ^ 0x4643324d504bULL)};
+#endif
         if (two_party) {
             runtime::warmup_sci_bridge_runtime();
         }
@@ -409,7 +589,7 @@ int main(int argc, char** argv) {
         const ckks_matrix::GpuCkksBackend* softmax_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* layernorm_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* gelu_gpu_backend_ptr = nullptr;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+#if HIPPO_ENABLE_SEAL_COMPAT && defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
         ckks_matrix::NativeGpuCkksBackend qkv_gpu_backend =
             make_native_gpu_backend_from_seal(qkv_context, qkv_secret_key);
         ckks_matrix::NativeGpuCkksBackend mha_gpu_backend =
@@ -536,6 +716,9 @@ int main(int argc, char** argv) {
             const std::vector<HostMatrix> softmax_reference =
                 nolinear::reference_euston_softmax(
                     score_reference, softmax_config);
+            const std::vector<HostMatrix> softmax_approx_reference =
+                nolinear::reference_euston_softmax_approx(
+                    score_reference, softmax_config);
             const HostMatrix attention_reference =
                 linear::reference_attention_head_from_transposed_softmax_v(
                     softmax_reference, v_reference, attention_config);
@@ -592,10 +775,16 @@ int main(int argc, char** argv) {
                           << '\n';
                 std::cerr << "[encoder24] layer " << layer << " QKV\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             linear::LinearQkvResult qkv = linear::run_linear_qkv(
                 qkv_config, qkv_context, qkv_public_key, qkv_secret_key,
                 qkv_modpack_keys, state_shares, qkv_weights,
                 qkv_gpu_backend_ptr);
+#else
+            linear::LinearQkvResult qkv = linear::run_linear_qkv(
+                qkv_config, qkv_context, qkv_modpack_keys,
+                state_shares, qkv_weights);
+#endif
             layer_stages.push_back({"QKV", qkv.total_ms, qkv_comm(qkv)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -606,7 +795,24 @@ int main(int argc, char** argv) {
                           << " V max_abs p0=" << max_abs_matrix(qkv.v.p0)
                           << " p1=" << max_abs_matrix(qkv.v.p1)
                           << '\n';
-                if (two_party) {
+                if (!two_party) {
+                    const ErrorStats q_error =
+                        compare_matrices(open_shares(qkv.q), q_reference);
+                    const ErrorStats k_error =
+                        compare_matrices(open_shares(qkv.k), k_reference);
+                    const ErrorStats v_error =
+                        compare_matrices(open_shares(qkv.v), v_reference);
+                    std::cerr << "[encoder24] layer " << layer
+                              << " Q/K/V mse_vs_reference="
+                              << q_error.mse << '/'
+                              << k_error.mse << '/'
+                              << v_error.mse
+                              << " max_abs_error="
+                              << q_error.max_abs_error << '/'
+                              << k_error.max_abs_error << '/'
+                              << v_error.max_abs_error
+                              << '\n';
+                } else {
                     linear::MpcMatrixShares q_check =
                         two_party->reconstruct_matrix_shares_for_compat(
                             qkv.q, "encoder24 Q debug");
@@ -639,12 +845,28 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Attention score\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             linear::LinearScoreResult score = linear::run_linear_score(
                 score_config, score_context, score_public_key, score_secret_key,
                 score_galois_keys, score_relin_keys, qkv.q, qkv.k);
+#else
+            linear::LinearScoreResult score = linear::run_linear_score(
+                score_config, score_context, score_key_bundle, qkv.q, qkv.k);
+#endif
             layer_stages.push_back({"Attention score", score.total_ms,
                                     linear_score_comm(score)});
-            if (verbose && two_party) {
+            if (verbose && !two_party) {
+                const ErrorStats score_error =
+                    compare_score_matrices(
+                        linear::open_score_shares(score.scores),
+                        score_reference);
+                std::cerr << "[encoder24] layer " << layer
+                          << " score mse_vs_reference="
+                          << score_error.mse
+                          << " max_abs_error="
+                          << score_error.max_abs_error
+                          << '\n';
+            } else if (verbose && two_party) {
                 linear::MpcScoreShares score_check =
                     two_party->reconstruct_score_shares_for_compat(
                         score.scores, "encoder24 score debug");
@@ -664,22 +886,28 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " softmax_euston\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             nolinear::EustonSoftmaxResult softmax =
                 nolinear::run_euston_softmax_mpc(
                     softmax_config, softmax_context, softmax_public_key,
                     softmax_secret_key, softmax_galois_keys, softmax_relin_keys,
                     score.scores, softmax_gpu_backend_ptr);
+#else
+            nolinear::EustonSoftmaxResult softmax =
+                nolinear::run_euston_softmax_mpc(
+                    softmax_config, softmax_context, softmax_key_bundle,
+                    score.scores);
+#endif
             layer_stages.push_back({"softmax_euston", softmax.total_ms,
                                     softmax_comm(softmax)});
-            if (verbose && two_party) {
-                linear::MpcScoreShares softmax_check =
-                    two_party->reconstruct_score_shares_for_compat(
-                        softmax.probabilities_mpc,
-                        "encoder24 softmax debug");
+            if (verbose && !two_party) {
                 const auto softmax_open =
-                    linear::open_score_shares(softmax_check);
+                    linear::open_score_shares(softmax.probabilities_mpc);
                 const ErrorStats softmax_error =
                     compare_score_matrices(softmax_open, softmax_reference);
+                const ErrorStats softmax_approx_error =
+                    compare_score_matrices(
+                        softmax_open, softmax_approx_reference);
                 double softmax_max_abs = 0.0;
                 for (const auto& matrix : softmax_open) {
                     softmax_max_abs =
@@ -688,10 +916,43 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " softmax open max_abs="
                           << softmax_max_abs
-                          << " mse_vs_reference="
+                          << " mse_vs_exact_reference="
                           << softmax_error.mse
                           << " max_abs_error="
                           << softmax_error.max_abs_error
+                          << " mse_vs_euston_approx="
+                          << softmax_approx_error.mse
+                          << " approx_max_abs_error="
+                          << softmax_approx_error.max_abs_error
+                          << '\n';
+            } else if (verbose && two_party) {
+                linear::MpcScoreShares softmax_check =
+                    two_party->reconstruct_score_shares_for_compat(
+                        softmax.probabilities_mpc,
+                        "encoder24 softmax debug");
+                const auto softmax_open =
+                    linear::open_score_shares(softmax_check);
+                const ErrorStats softmax_error =
+                    compare_score_matrices(softmax_open, softmax_reference);
+                const ErrorStats softmax_approx_error =
+                    compare_score_matrices(
+                        softmax_open, softmax_approx_reference);
+                double softmax_max_abs = 0.0;
+                for (const auto& matrix : softmax_open) {
+                    softmax_max_abs =
+                        std::max(softmax_max_abs, max_abs_matrix(matrix));
+                }
+                std::cerr << "[encoder24] layer " << layer
+                          << " softmax open max_abs="
+                          << softmax_max_abs
+                          << " mse_vs_exact_reference="
+                          << softmax_error.mse
+                          << " max_abs_error="
+                          << softmax_error.max_abs_error
+                          << " mse_vs_euston_approx="
+                          << softmax_approx_error.mse
+                          << " approx_max_abs_error="
+                          << softmax_approx_error.max_abs_error
                           << '\n';
             }
 
@@ -699,13 +960,32 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Attention head\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             linear::AttentionHeadResult attention = linear::run_attention_head(
                 attention_config, attention_context, attention_public_key,
                 attention_secret_key, attention_galois_keys, attention_relin_keys,
                 softmax.probabilities_mpc, qkv.v);
+#else
+            linear::AttentionHeadResult attention = linear::run_attention_head(
+                attention_config, attention_context, attention_key_bundle,
+                softmax.probabilities_mpc, qkv.v);
+#endif
             layer_stages.push_back({"Attention head", attention.total_ms,
                                     attention_head_comm(attention)});
-            if (verbose && two_party) {
+            if (verbose && !two_party) {
+                const HostMatrix attention_open =
+                    open_shares(attention.output_transposed);
+                const ErrorStats attention_error =
+                    compare_matrices(attention_open, attention_reference);
+                std::cerr << "[encoder24] layer " << layer
+                          << " attention open max_abs="
+                          << max_abs_matrix(attention_open)
+                          << " mse_vs_reference="
+                          << attention_error.mse
+                          << " max_abs_error="
+                          << attention_error.max_abs_error
+                          << '\n';
+            } else if (verbose && two_party) {
                 linear::MpcMatrixShares attention_check =
                     two_party->reconstruct_matrix_shares_for_compat(
                         attention.output_transposed,
@@ -727,10 +1007,16 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Multi-head attention\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             linear::MultiHeadAttentionResult mha = linear::run_multi_head_attention(
                 mha_config, mha_context, mha_public_key, mha_secret_key,
                 mha_modpack_keys, attention.output_transposed,
                 mha_weight_transposed, mha_gpu_backend_ptr);
+#else
+            linear::MultiHeadAttentionResult mha = linear::run_multi_head_attention(
+                mha_config, mha_context, mha_modpack_keys,
+                attention.output_transposed, mha_weight_transposed);
+#endif
             layer_stages.push_back({"Multi-head attention", mha.total_ms,
                                     multi_head_comm(mha)});
             if (verbose) {
@@ -740,7 +1026,20 @@ int main(int argc, char** argv) {
                           << " p1="
                           << max_abs_matrix(mha.output_transposed.p1)
                           << '\n';
-                if (two_party) {
+                if (!two_party) {
+                    const HostMatrix mha_open =
+                        open_shares(mha.output_transposed);
+                    const ErrorStats mha_error =
+                        compare_matrices(mha_open, mha_reference);
+                    std::cerr << "[encoder24] layer " << layer
+                              << " MHA open max_abs="
+                              << max_abs_matrix(mha_open)
+                              << " mse_vs_reference="
+                              << mha_error.mse
+                              << " max_abs_error="
+                              << mha_error.max_abs_error
+                              << '\n';
+                } else {
                     linear::MpcMatrixShares mha_check =
                         two_party->reconstruct_matrix_shares_for_compat(
                             mha.output_transposed,
@@ -762,17 +1061,16 @@ int main(int argc, char** argv) {
             if (two_party) {
                 double refresh_ms = 0.0;
                 std::uint64_t refresh_comm = 0;
-                mha.output_transposed = refresh_wrapped_matrix_for_demo(
+                mha.output_transposed = refresh_wrapped_matrix_two_party(
                     two_party.get(), mha.output_transposed,
-                    "encoder24 MHA demo wrap refresh",
                     0x4d48415245465200ULL + layer,
                     share_mask_amplitude, std::ldexp(1.0, 20), 1024.0,
                     refresh_ms, refresh_comm);
-                layer_stages.push_back({"MHA demo wrap refresh",
+                layer_stages.push_back({"MHA two-party share refresh",
                                         refresh_ms, refresh_comm});
                 if (verbose) {
                     std::cerr << "[encoder24] layer " << layer
-                              << " MHA refresh ms=" << refresh_ms
+                              << " MHA share refresh ms=" << refresh_ms
                               << " comm_MB=" << bytes_to_mb(refresh_comm)
                               << '\n';
                 }
@@ -793,7 +1091,21 @@ int main(int argc, char** argv) {
                           << max_abs_matrix(attn_residual.p0)
                           << " p1=" << max_abs_matrix(attn_residual.p1)
                           << '\n';
-                if (two_party) {
+                if (!two_party) {
+                    const HostMatrix residual_open =
+                        open_shares(attn_residual);
+                    const ErrorStats residual_error =
+                        compare_matrices(residual_open,
+                                         attn_residual_reference);
+                    std::cerr << "[encoder24] layer " << layer
+                              << " attention residual open max_abs="
+                              << max_abs_matrix(residual_open)
+                              << " mse_vs_reference="
+                              << residual_error.mse
+                              << " max_abs_error="
+                              << residual_error.max_abs_error
+                              << '\n';
+                } else {
                     linear::MpcMatrixShares residual_check =
                         two_party->reconstruct_matrix_shares_for_compat(
                             attn_residual,
@@ -817,12 +1129,19 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm 1\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             nolinear::EustonLayerNormResult layernorm1 =
                 nolinear::run_euston_layernorm(
                     layernorm1_config, layernorm_context, layernorm_public_key,
                     layernorm_secret_key, layernorm_galois_keys,
                     layernorm_relin_keys, attn_residual,
                     layernorm_gpu_backend_ptr);
+#else
+            nolinear::EustonLayerNormResult layernorm1 =
+                nolinear::run_euston_layernorm(
+                    layernorm1_config, layernorm_context,
+                    layernorm_key_bundle, attn_residual);
+#endif
             layer_stages.push_back({"LayerNorm 1", layernorm1.total_ms,
                                     layernorm_comm(layernorm1)});
             if (verbose) {
@@ -832,15 +1151,36 @@ int main(int argc, char** argv) {
                           << " p1="
                           << max_abs_matrix(layernorm1.normalized_mpc.p1)
                           << '\n';
+                if (!two_party) {
+                    const HostMatrix layernorm1_open =
+                        open_shares(layernorm1.normalized_mpc);
+                    const ErrorStats layernorm1_error =
+                        compare_matrices(layernorm1_open,
+                                         layernorm1_reference);
+                    std::cerr << "[encoder24] layer " << layer
+                              << " LayerNorm1 open max_abs="
+                              << max_abs_matrix(layernorm1_open)
+                              << " mse_vs_reference="
+                              << layernorm1_error.mse
+                              << " max_abs_error="
+                              << layernorm1_error.max_abs_error
+                              << '\n';
+                }
             }
 
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " FC1\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             linear::LinearFc1Result fc1 = linear::run_linear_fc1(
                 fc1_config, fc1_context, fc1_public_key, fc1_secret_key,
                 fc1_modpack_keys, layernorm1.normalized_mpc,
                 fc1_weight_transposed, fc1_gpu_backend_ptr);
+#else
+            linear::LinearFc1Result fc1 = linear::run_linear_fc1(
+                fc1_config, fc1_context, fc1_modpack_keys,
+                layernorm1.normalized_mpc, fc1_weight_transposed);
+#endif
             layer_stages.push_back({"FC1", fc1.total_ms, fc1_comm(fc1)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -849,23 +1189,42 @@ int main(int argc, char** argv) {
                           << " p1="
                           << max_abs_matrix(fc1.output_transposed.p1)
                           << '\n';
+                if (!two_party) {
+                    const ErrorStats fc1_error =
+                        compare_matrices(
+                            open_shares(fc1.output_transposed),
+                            fc1_reference);
+                    std::cerr << "[encoder24] layer " << layer
+                              << " FC1 mse_vs_reference="
+                              << fc1_error.mse
+                              << " max_abs_error="
+                              << fc1_error.max_abs_error
+                              << '\n';
+                }
             }
 
             if (two_party) {
                 double refresh_ms = 0.0;
                 std::uint64_t refresh_comm = 0;
-                fc1.output_transposed = refresh_wrapped_matrix_for_demo(
+                fc1.output_transposed = refresh_wrapped_matrix_two_party(
                     two_party.get(), fc1.output_transposed,
-                    "encoder24 FC1 demo wrap refresh",
                     0x4643315245465200ULL + layer,
-                    share_mask_amplitude, std::ldexp(1.0, 16), 1024.0,
+                    share_mask_amplitude, std::ldexp(1.0, 20), 10.0,
                     refresh_ms, refresh_comm);
-                layer_stages.push_back({"FC1 demo wrap refresh",
+                layer_stages.push_back({"FC1 two-party share refresh",
                                         refresh_ms, refresh_comm});
                 if (verbose) {
+                    const HostMatrix fc1_refresh_open =
+                        open_shares(fc1.output_transposed);
                     std::cerr << "[encoder24] layer " << layer
-                              << " FC1 refresh ms=" << refresh_ms
+                              << " FC1 share refresh ms=" << refresh_ms
                               << " comm_MB=" << bytes_to_mb(refresh_comm)
+                              << " p0="
+                              << max_abs_matrix(fc1.output_transposed.p0)
+                              << " p1="
+                              << max_abs_matrix(fc1.output_transposed.p1)
+                              << " open="
+                              << max_abs_matrix(fc1_refresh_open)
                               << '\n';
                 }
             }
@@ -873,10 +1232,16 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " GELU\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             nolinear::MoaiGeluResult gelu = nolinear::run_moai_gelu(
                 gelu_config, gelu_context, gelu_public_key, gelu_secret_key,
                 gelu_galois_keys, gelu_relin_keys, fc1.output_transposed,
                 gelu_gpu_backend_ptr);
+#else
+            nolinear::MoaiGeluResult gelu = nolinear::run_moai_gelu(
+                gelu_config, gelu_context, gelu_key_bundle,
+                fc1.output_transposed);
+#endif
             layer_stages.push_back({"GELU", gelu.total_ms, gelu_comm(gelu)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -889,10 +1254,16 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " FC2\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             linear::LinearFc2Result fc2 = linear::run_linear_fc2(
                 fc2_config, fc2_context, fc2_public_key, fc2_secret_key,
                 fc2_modpack_keys, gelu.gelu_mpc, fc2_weight_transposed,
                 fc2_gpu_backend_ptr);
+#else
+            linear::LinearFc2Result fc2 = linear::run_linear_fc2(
+                fc2_config, fc2_context, fc2_modpack_keys,
+                gelu.gelu_mpc, fc2_weight_transposed);
+#endif
             layer_stages.push_back({"FC2", fc2.total_ms, fc2_comm(fc2)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -906,17 +1277,16 @@ int main(int argc, char** argv) {
             if (two_party) {
                 double refresh_ms = 0.0;
                 std::uint64_t refresh_comm = 0;
-                fc2.output_transposed = refresh_wrapped_matrix_for_demo(
+                fc2.output_transposed = refresh_wrapped_matrix_two_party(
                     two_party.get(), fc2.output_transposed,
-                    "encoder24 FC2 demo wrap refresh",
                     0x4643325245465200ULL + layer,
                     share_mask_amplitude, std::ldexp(1.0, 20), 1024.0,
                     refresh_ms, refresh_comm);
-                layer_stages.push_back({"FC2 demo wrap refresh",
+                layer_stages.push_back({"FC2 two-party share refresh",
                                         refresh_ms, refresh_comm});
                 if (verbose) {
                     std::cerr << "[encoder24] layer " << layer
-                              << " FC2 refresh ms=" << refresh_ms
+                              << " FC2 share refresh ms=" << refresh_ms
                               << " comm_MB=" << bytes_to_mb(refresh_comm)
                               << '\n';
                 }
@@ -943,12 +1313,19 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm 2\n";
             }
+#if HIPPO_ENABLE_SEAL_COMPAT
             nolinear::EustonLayerNormResult layernorm2 =
                 nolinear::run_euston_layernorm(
                     layernorm2_config, layernorm_context, layernorm_public_key,
                     layernorm_secret_key, layernorm_galois_keys,
                     layernorm_relin_keys, ffn_residual,
                     layernorm_gpu_backend_ptr);
+#else
+            nolinear::EustonLayerNormResult layernorm2 =
+                nolinear::run_euston_layernorm(
+                    layernorm2_config, layernorm_context,
+                    layernorm_key_bundle, ffn_residual);
+#endif
             layer_stages.push_back({"LayerNorm 2", layernorm2.total_ms,
                                     layernorm_comm(layernorm2)});
             if (verbose) {

@@ -1,11 +1,9 @@
 #pragma once
 
-#include "algorithm2.hpp"
-#include "linear/linear_QKV.hpp"
-#include "matrix.hpp"
-#include "seal_low_level.hpp"
-
-#include <seal/seal.h>
+#include "gpu_rlwe_pipeline.hpp"
+#include "linear/conversion_profile.hpp"
+#include "linear/mpc_types.hpp"
+#include "ptct_timing.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,10 +34,11 @@ struct LinearFc1Profile {
 
 struct LinearFc1Result {
     MpcMatrixShares output_transposed;
-    std::vector<seal::Ciphertext> output_coeff_rlwe;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     ckks_matrix::GpuPackedRlweCiphertexts output_gpu_coeff_rlwe;
-#endif
+
+    bool has_gpu_coeff_rlwe() const {
+        return !output_gpu_coeff_rlwe.ciphertexts.empty();
+    }
 
     ConversionProfile input_mpc_to_coeff_rlwe;
     ckks_matrix::PtCtTimingStats input_decomp;
@@ -55,38 +54,28 @@ LinearFc1Config bert_base_128_linear_fc1_config();
 std::size_t linear_fc1_rows_per_ciphertext(
     const LinearFc1Config& config);
 
-seal::SEALContext make_linear_fc1_context(
-    const LinearFc1Config& config);
+using LinearFc1RuntimeContext = ckks_matrix::GpuCkksBackend;
 
-std::vector<ckks_matrix::ModPackSwitchingKey>
-create_linear_fc1_modpack_keys(
-    const seal::SEALContext& context,
-    const seal::SecretKey& secret_key,
-    const LinearFc1Config& config);
+struct LinearFc1KeyBundle {
+    std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+};
 
 LinearFc1Result run_linear_fc1(
     const LinearFc1Config& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearFc1RuntimeContext& runtime_context,
+    const LinearFc1KeyBundle& key_bundle,
     const MpcMatrixShares& layernorm_transposed_shares,
-    const HostMatrix& fc1_weight_transposed,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const HostMatrix& fc1_weight_transposed);
 
 LinearFc1Result run_bert_large_128_linear_fc1(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearFc1RuntimeContext& runtime_context,
+    const LinearFc1KeyBundle& key_bundle,
     const MpcMatrixShares& layernorm_transposed_shares,
     const HostMatrix& fc1_weight_transposed);
 
 LinearFc1Result run_bert_large_256_linear_fc1(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearFc1RuntimeContext& runtime_context,
+    const LinearFc1KeyBundle& key_bundle,
     const MpcMatrixShares& layernorm_transposed_shares,
     const HostMatrix& fc1_weight_transposed);
 

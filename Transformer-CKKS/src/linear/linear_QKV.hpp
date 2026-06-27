@@ -1,31 +1,16 @@
 #pragma once
 
-#include "algorithm2.hpp"
+#include "gpu_rlwe_pipeline.hpp"
+#include "linear/conversion_profile.hpp"
 #include "linear/mpc_types.hpp"
-#include "matrix.hpp"
-#include "seal_low_level.hpp"
-
-#include <seal/seal.h>
+#include "ptct_timing.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace ckks_matrix {
-class GpuCkksBackend;
-}
-
 namespace transformer_ckks::linear {
-
-struct ConversionProfile {
-    std::uint64_t online_comm_bytes = 0;
-    std::uint64_t offline_comm_bytes = 0;
-    std::uint64_t total_comm_bytes = 0;
-    double online_ms = 0.0;
-    double offline_ms = 0.0;
-    double total_ms = 0.0;
-};
 
 struct LinearQkvConfig {
     std::size_t sequence_length = 128;
@@ -63,14 +48,15 @@ struct LinearQkvResult {
     MpcMatrixShares v;
 
     // Coefficient-packed CKKS outputs before the final CKKS->MPC bridge.
-    std::vector<seal::Ciphertext> q_coeff_rlwe;
-    std::vector<seal::Ciphertext> k_coeff_rlwe;
-    std::vector<seal::Ciphertext> v_coeff_rlwe;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     ckks_matrix::GpuPackedRlweCiphertexts q_gpu_coeff_rlwe;
     ckks_matrix::GpuPackedRlweCiphertexts k_gpu_coeff_rlwe;
     ckks_matrix::GpuPackedRlweCiphertexts v_gpu_coeff_rlwe;
-#endif
+
+    bool has_gpu_coeff_rlwe() const {
+        return !q_gpu_coeff_rlwe.ciphertexts.empty() &&
+               !k_gpu_coeff_rlwe.ciphertexts.empty() &&
+               !v_gpu_coeff_rlwe.ciphertexts.empty();
+    }
 
     ConversionProfile input_mpc_to_coeff_rlwe;
     ckks_matrix::PtCtTimingStats shared_input_decomp;
@@ -89,36 +75,28 @@ LinearQkvConfig bert_base_128_config();
 
 std::size_t rows_per_ciphertext(const LinearQkvConfig& config);
 
-seal::SEALContext make_linear_qkv_context(const LinearQkvConfig& config);
+using LinearQkvRuntimeContext = ckks_matrix::GpuCkksBackend;
 
-std::vector<ckks_matrix::ModPackSwitchingKey> create_linear_qkv_modpack_keys(
-    const seal::SEALContext& context,
-    const seal::SecretKey& secret_key,
-    const LinearQkvConfig& config);
+struct LinearQkvKeyBundle {
+    std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+};
 
 LinearQkvResult run_linear_qkv(
     const LinearQkvConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearQkvRuntimeContext& runtime_context,
+    const LinearQkvKeyBundle& key_bundle,
     const MpcMatrixShares& input_transposed_shares,
-    const LinearQkvWeights& weights,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const LinearQkvWeights& weights);
 
 LinearQkvResult run_bert_large_128_linear_qkv(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearQkvRuntimeContext& runtime_context,
+    const LinearQkvKeyBundle& key_bundle,
     const MpcMatrixShares& input_transposed_shares,
     const LinearQkvWeights& weights);
 
 LinearQkvResult run_bert_large_256_linear_qkv(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearQkvRuntimeContext& runtime_context,
+    const LinearQkvKeyBundle& key_bundle,
     const MpcMatrixShares& input_transposed_shares,
     const LinearQkvWeights& weights);
 

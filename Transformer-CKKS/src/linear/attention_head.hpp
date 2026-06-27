@@ -1,9 +1,9 @@
 #pragma once
 
-#include "algorithm2.hpp"
-#include "linear/linear_score.hpp"
-
-#include <seal/seal.h>
+#include "gpu_rlwe_pipeline.hpp"
+#include "linear/conversion_profile.hpp"
+#include "linear/mpc_types.hpp"
+#include "rlwe_batch_ccmm_types.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,10 +38,12 @@ struct AttentionHeadChunkProfile {
 
 struct AttentionHeadResult {
     MpcMatrixShares output_transposed;
-    std::vector<seal::Ciphertext> output_sinc_columns;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     ckks_matrix::GpuPackedRlweCiphertexts output_gpu_sinc_columns;
-#endif
+
+    bool has_gpu_sinc_columns() const {
+        return !output_gpu_sinc_columns.ciphertexts.empty();
+    }
+
     ConversionProfile mpc_to_sinc;
     ConversionProfile sinc_to_mpc;
     std::vector<AttentionHeadChunkProfile> chunks;
@@ -54,43 +56,31 @@ AttentionHeadConfig bert_large_256_attention_head_config();
 AttentionHeadConfig bert_base_64_attention_head_config();
 AttentionHeadConfig bert_base_128_attention_head_config();
 
-seal::SEALContext make_attention_head_context(const AttentionHeadConfig& config);
-
 std::vector<std::uint32_t> attention_head_galois_elts(
     const AttentionHeadConfig& config);
 
-void create_attention_head_keys(
-    const seal::SEALContext& context,
-    seal::KeyGenerator& keygen,
-    const AttentionHeadConfig& config,
-    seal::GaloisKeys& galois_keys,
-    seal::RelinKeys& relin_keys);
+using AttentionHeadRuntimeContext = ckks_matrix::GpuCkksBackend;
+
+struct AttentionHeadKeyBundle {
+    ckks_matrix::GpuRlweEvaluationKeys evaluation_keys;
+};
 
 AttentionHeadResult run_attention_head(
     const AttentionHeadConfig& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
+    const AttentionHeadRuntimeContext& runtime_context,
+    const AttentionHeadKeyBundle& key_bundle,
     const MpcScoreShares& softmax_transposed_shares,
     const MpcMatrixShares& v_transposed_shares);
 
 AttentionHeadResult run_bert_large_128_attention_head(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
+    const AttentionHeadRuntimeContext& runtime_context,
+    const AttentionHeadKeyBundle& key_bundle,
     const MpcScoreShares& softmax_transposed_shares,
     const MpcMatrixShares& v_transposed_shares);
 
 AttentionHeadResult run_bert_large_256_attention_head(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const seal::GaloisKeys& galois_keys,
-    const seal::RelinKeys& relin_keys,
+    const AttentionHeadRuntimeContext& runtime_context,
+    const AttentionHeadKeyBundle& key_bundle,
     const MpcScoreShares& softmax_transposed_shares,
     const MpcMatrixShares& v_transposed_shares);
 

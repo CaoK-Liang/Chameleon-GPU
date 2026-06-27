@@ -1,8 +1,8 @@
-#include "nolinear/gelu_moai.hpp"
+#include "nolinear/gelu_moai_seal_compat.hpp"
 
 #include "nolinear/gpu_evaluator_bridge.hpp"
 #include "runtime/coefficient_bridge.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 #include "seal_compat.hpp"
 
 #if defined(_OPENMP)
@@ -257,14 +257,14 @@ std::vector<seal::Ciphertext> mpc_to_half_packed_slot_rlwe(
         seal::Plaintext p0_plain;
         seal::Ciphertext encrypted;
         if (runtime && !runtime->is_alice()) {
-            encrypted = runtime->recv_seal_object<seal::Ciphertext>(context);
+            encrypted = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
         } else {
             local_encoder.encode(p0_pair, parms_id, scale, p0_plain);
             local_encryptor.encrypt(p0_plain, encrypted);
             transfer_comm_bytes[transfer] = static_cast<std::uint64_t>(
                 encrypted.save_size(seal::compr_mode_type::none));
             if (runtime && runtime->is_alice()) {
-                runtime->send_seal_object(encrypted);
+                transformer_ckks::runtime::send_seal_object(*runtime, encrypted);
                 return;
             }
         }
@@ -352,11 +352,17 @@ void square_rescale_to(const seal::SEALContext& context,
                        const seal::RelinKeys& relin_keys,
                        const seal::Ciphertext& src,
                        double target_scale,
-                       seal::Ciphertext& dst) {
+    seal::Ciphertext& dst) {
     dst = src;
-    if (try_gpu_square_rescale_inplace(
-            context, dst, relin_keys, target_scale, true))
-        return;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    if (gpu_nonlinear_eval_enabled()) {
+        const auto gpu_eval_keys =
+            make_gpu_nonlinear_relin_keys(context, relin_keys);
+        if (try_gpu_square_rescale_inplace(
+                context, dst, gpu_eval_keys, target_scale, true))
+            return;
+    }
+#endif
     evaluator.square(src, dst);
     evaluator.relinearize_inplace(dst, relin_keys);
     evaluator.rescale_to_next_inplace(dst);
@@ -372,12 +378,18 @@ void multiply_rescale_to(const seal::SEALContext& context,
                          seal::Ciphertext& dst) {
     evaluator.mod_switch_to_inplace(lhs, rhs.parms_id());
     seal::Ciphertext product_lhs = lhs;
-    if (try_gpu_multiply_rescale_inplace(
-            context, evaluator, product_lhs, rhs, relin_keys,
-            target_scale, true)) {
-        dst = std::move(product_lhs);
-        return;
+#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+    if (gpu_nonlinear_eval_enabled()) {
+        const auto gpu_eval_keys =
+            make_gpu_nonlinear_relin_keys(context, relin_keys);
+        if (try_gpu_multiply_rescale_inplace(
+                context, evaluator, product_lhs, rhs, gpu_eval_keys,
+                target_scale, true)) {
+            dst = std::move(product_lhs);
+            return;
+        }
     }
+#endif
     lhs.scale() = target_scale;
     rhs.scale() = target_scale;
     evaluator.multiply(lhs, rhs, dst);
@@ -561,7 +573,7 @@ ckks_matrix::GpuPackedRlweCiphertexts multiply_plain_rescale_gpu(
 
 ckks_matrix::GpuPackedRlweCiphertexts eval_moai_gelu_polynomial_gpu(
     const seal::SEALContext& context,
-    const seal::RelinKeys& relin_keys,
+    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
     const MoaiGeluConfig& config,
     const std::vector<seal::Ciphertext>& input,
     MoaiGeluStage& stage) {
@@ -578,65 +590,65 @@ ckks_matrix::GpuPackedRlweCiphertexts eval_moai_gelu_polynomial_gpu(
         target_scale);
 
     x_n[2] = gpu_square_rescale_packed(
-        context, x_n[1], relin_keys, target_scale, true);
+        context, x_n[1], evaluation_keys, target_scale, true);
     x_n[4] = gpu_square_rescale_packed(
-        context, x_n[2], relin_keys, target_scale, true);
+        context, x_n[2], evaluation_keys, target_scale, true);
     x_n[8] = gpu_square_rescale_packed(
-        context, x_n[4], relin_keys, target_scale, true);
+        context, x_n[4], evaluation_keys, target_scale, true);
     x_n[16] = gpu_square_rescale_packed(
-        context, x_n[8], relin_keys, target_scale, true);
+        context, x_n[8], evaluation_keys, target_scale, true);
 
     for (int i = 2; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 1)] =
             gpu_multiply_rescale_packed(
                 context, x_n[1], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     for (int i = 4; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 2)] =
             gpu_multiply_rescale_packed(
                 context, x_n[2], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     for (int i = 4; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 3)] =
             gpu_multiply_rescale_packed(
                 context, x_n[3], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     for (int i = 8; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 4)] =
             gpu_multiply_rescale_packed(
                 context, x_n[4], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     for (int i = 8; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 5)] =
             gpu_multiply_rescale_packed(
                 context, x_n[5], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     for (int i = 8; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 6)] =
             gpu_multiply_rescale_packed(
                 context, x_n[6], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     for (int i = 8; i < 17; i *= 2) {
         x_n[static_cast<std::size_t>(i + 7)] =
             gpu_multiply_rescale_packed(
                 context, x_n[7], x_n[static_cast<std::size_t>(i)],
-                relin_keys, target_scale, true);
+                evaluation_keys, target_scale, true);
     }
 
     x_n[24] = gpu_multiply_rescale_packed(
-        context, x_n[8], x_n[16], relin_keys, target_scale, true);
+        context, x_n[8], x_n[16], evaluation_keys, target_scale, true);
 
     ckks_matrix::GpuPackedRlweCiphertexts result;
     for (int i = 1; i < 25; ++i) {
@@ -772,7 +784,7 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares(
 
             seal::Ciphertext packed;
             if (runtime && runtime->is_alice()) {
-                packed = runtime->recv_seal_object<seal::Ciphertext>(context);
+                packed = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             } else {
                 seal::Plaintext mask_plain;
                 encoder.encode(mask_slots, ciphertexts[ct_index].parms_id(),
@@ -796,7 +808,7 @@ linear::MpcMatrixShares slot_rlwe_to_mpc_shares(
                     static_cast<std::uint64_t>(
                         packed.save_size(seal::compr_mode_type::none));
                 if (runtime) {
-                    runtime->send_seal_object(packed);
+                    transformer_ckks::runtime::send_seal_object(*runtime, packed);
                 }
                 stage.online_comm_bytes += packed_bytes;
             }
@@ -1004,32 +1016,6 @@ double exact_gelu_scalar(double x) {
 
 }  // namespace
 
-MoaiGeluConfig bert_large_128_moai_gelu_config() {
-    MoaiGeluConfig config;
-    config.sequence_length = 128;
-    return config;
-}
-
-MoaiGeluConfig bert_large_256_moai_gelu_config() {
-    MoaiGeluConfig config;
-    config.sequence_length = 256;
-    return config;
-}
-
-MoaiGeluConfig bert_base_64_moai_gelu_config() {
-    MoaiGeluConfig config;
-    config.sequence_length = 64;
-    config.intermediate_size = 3072;
-    return config;
-}
-
-MoaiGeluConfig bert_base_128_moai_gelu_config() {
-    MoaiGeluConfig config;
-    config.sequence_length = 128;
-    config.intermediate_size = 3072;
-    return config;
-}
-
 seal::SEALContext make_moai_gelu_context(
     const MoaiGeluConfig& config) {
     validate_config(config);
@@ -1085,8 +1071,10 @@ MoaiGeluResult run_moai_gelu(
 
 #if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     if (gpu_nonlinear_eval_enabled()) {
+        const auto gpu_eval_keys =
+            make_gpu_nonlinear_relin_keys(context, relin_keys);
         auto gelu_gpu =
-            eval_moai_gelu_polynomial_gpu(context, relin_keys, config,
+            eval_moai_gelu_polynomial_gpu(context, gpu_eval_keys, config,
                                           input_cts, result.he_polynomial);
         result.gelu_mpc = gpu_backend
             ? slot_rlwe_to_mpc_shares_gpu(
@@ -1111,52 +1099,6 @@ MoaiGeluResult run_moai_gelu(
     result.gelu = open_moai_gelu_shares(result.gelu_mpc);
     result.total_ms = elapsed_ms(total_start);
     return result;
-}
-
-linear::HostMatrix open_moai_gelu_shares(
-    const linear::MpcMatrixShares& shares) {
-    const std::size_t rows = ckks_matrix::row_count(shares.p0);
-    const std::size_t cols = ckks_matrix::col_count(shares.p0);
-    validate_matrix_shape(shares.p1, rows, cols, "GELU p1");
-    HostMatrix opened = shares.p0;
-    for (std::size_t row = 0; row < rows; ++row) {
-        for (std::size_t col = 0; col < cols; ++col) {
-            opened[row][col] += shares.p1[row][col];
-        }
-    }
-    return opened;
-}
-
-linear::HostMatrix reference_moai_gelu_polynomial(
-    const linear::HostMatrix& input_transposed,
-    const MoaiGeluConfig& config) {
-    validate_config(config);
-    validate_matrix_shape(input_transposed, config.intermediate_size,
-                          config.sequence_length, "GELU reference input");
-    HostMatrix output(config.intermediate_size,
-                      std::vector<double>(config.sequence_length, 0.0));
-    for (std::size_t row = 0; row < config.intermediate_size; ++row) {
-        for (std::size_t col = 0; col < config.sequence_length; ++col) {
-            output[row][col] = eval_moai_poly_scalar(input_transposed[row][col]);
-        }
-    }
-    return output;
-}
-
-linear::HostMatrix reference_exact_gelu(
-    const linear::HostMatrix& input_transposed,
-    const MoaiGeluConfig& config) {
-    validate_config(config);
-    validate_matrix_shape(input_transposed, config.intermediate_size,
-                          config.sequence_length, "GELU exact reference input");
-    HostMatrix output(config.intermediate_size,
-                      std::vector<double>(config.sequence_length, 0.0));
-    for (std::size_t row = 0; row < config.intermediate_size; ++row) {
-        for (std::size_t col = 0; col < config.sequence_length; ++col) {
-            output[row][col] = exact_gelu_scalar(input_transposed[row][col]);
-        }
-    }
-    return output;
 }
 
 }  // namespace transformer_ckks::nolinear

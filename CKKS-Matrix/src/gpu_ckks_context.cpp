@@ -296,4 +296,44 @@ GpuCkksContext make_gpu_ckks_context_from_moduli(
     return build_context_from_moduli(poly_modulus_degree, coeff_moduli, {});
 }
 
+GpuCkksContext make_gpu_ckks_context_from_moduli(
+    std::size_t poly_modulus_degree,
+    const std::vector<std::uint64_t>& coeff_moduli,
+    const std::vector<int>& coeff_modulus_bits) {
+    return build_context_from_moduli(
+        poly_modulus_degree, coeff_moduli, coeff_modulus_bits);
+}
+
+GpuCkksContext make_gpu_ckks_context_extend_moduli(
+    std::size_t poly_modulus_degree,
+    const std::vector<std::uint64_t>& coeff_moduli_prefix,
+    const std::vector<int>& coeff_modulus_bits_prefix,
+    int extra_modulus_bits) {
+    if (coeff_moduli_prefix.empty()) {
+        throw std::invalid_argument("GPU CKKS context extension needs a prefix");
+    }
+    if (extra_modulus_bits <= 0 || extra_modulus_bits > 62) {
+        throw std::invalid_argument("invalid GPU CKKS extension modulus bit count");
+    }
+    std::vector<int> bits = coeff_modulus_bits_prefix;
+    if (bits.empty()) {
+        bits.reserve(coeff_moduli_prefix.size());
+        for (const std::uint64_t modulus : coeff_moduli_prefix) {
+            bits.push_back(bit_count_u64(modulus));
+        }
+    }
+    if (bits.size() != coeff_moduli_prefix.size()) {
+        throw std::invalid_argument(
+            "GPU CKKS extension prefix bit metadata shape mismatch");
+    }
+
+    std::unordered_set<std::uint64_t> used(
+        coeff_moduli_prefix.begin(), coeff_moduli_prefix.end());
+    std::vector<std::uint64_t> moduli = coeff_moduli_prefix;
+    moduli.push_back(
+        find_ntt_prime(extra_modulus_bits, poly_modulus_degree, used));
+    bits.push_back(extra_modulus_bits);
+    return build_context_from_moduli(poly_modulus_degree, moduli, bits);
+}
+
 }  // namespace ckks_matrix::gpu

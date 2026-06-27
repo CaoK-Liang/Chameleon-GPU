@@ -1,11 +1,9 @@
 #pragma once
 
-#include "algorithm2.hpp"
-#include "linear/linear_QKV.hpp"
-#include "matrix.hpp"
-#include "seal_low_level.hpp"
-
-#include <seal/seal.h>
+#include "gpu_rlwe_pipeline.hpp"
+#include "linear/conversion_profile.hpp"
+#include "linear/mpc_types.hpp"
+#include "ptct_timing.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,10 +34,11 @@ struct LinearFc2Profile {
 
 struct LinearFc2Result {
     MpcMatrixShares output_transposed;
-    std::vector<seal::Ciphertext> output_coeff_rlwe;
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
     ckks_matrix::GpuPackedRlweCiphertexts output_gpu_coeff_rlwe;
-#endif
+
+    bool has_gpu_coeff_rlwe() const {
+        return !output_gpu_coeff_rlwe.ciphertexts.empty();
+    }
 
     ConversionProfile input_mpc_to_coeff_rlwe;
     ckks_matrix::PtCtTimingStats input_decomp;
@@ -55,38 +54,28 @@ LinearFc2Config bert_base_128_linear_fc2_config();
 std::size_t linear_fc2_rows_per_ciphertext(
     const LinearFc2Config& config);
 
-seal::SEALContext make_linear_fc2_context(
-    const LinearFc2Config& config);
+using LinearFc2RuntimeContext = ckks_matrix::GpuCkksBackend;
 
-std::vector<ckks_matrix::ModPackSwitchingKey>
-create_linear_fc2_modpack_keys(
-    const seal::SEALContext& context,
-    const seal::SecretKey& secret_key,
-    const LinearFc2Config& config);
+struct LinearFc2KeyBundle {
+    std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+};
 
 LinearFc2Result run_linear_fc2(
     const LinearFc2Config& config,
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearFc2RuntimeContext& runtime_context,
+    const LinearFc2KeyBundle& key_bundle,
     const MpcMatrixShares& gelu_transposed_shares,
-    const HostMatrix& fc2_weight_transposed,
-    const ckks_matrix::GpuCkksBackend* gpu_backend = nullptr);
+    const HostMatrix& fc2_weight_transposed);
 
 LinearFc2Result run_bert_large_128_linear_fc2(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearFc2RuntimeContext& runtime_context,
+    const LinearFc2KeyBundle& key_bundle,
     const MpcMatrixShares& gelu_transposed_shares,
     const HostMatrix& fc2_weight_transposed);
 
 LinearFc2Result run_bert_large_256_linear_fc2(
-    const seal::SEALContext& context,
-    const seal::PublicKey& public_key,
-    const seal::SecretKey& secret_key,
-    const std::vector<ckks_matrix::ModPackSwitchingKey>& modpack_switching_keys,
+    const LinearFc2RuntimeContext& runtime_context,
+    const LinearFc2KeyBundle& key_bundle,
     const MpcMatrixShares& gelu_transposed_shares,
     const HostMatrix& fc2_weight_transposed);
 

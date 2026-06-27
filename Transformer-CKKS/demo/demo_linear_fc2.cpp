@@ -1,5 +1,5 @@
-#include "linear/linear_fc2.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "linear/linear_fc2_seal_compat.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 
 #include <seal/seal.h>
 

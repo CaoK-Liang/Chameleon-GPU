@@ -6,10 +6,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" OFF)
-option(HIPPO_USE_OPENBLAS "Enable CPU OpenBLAS fallback backend" ON)
-set(HIPPO_CUDA_ARCHITECTURES "86;89" CACHE STRING
-    "CUDA architectures for Hippo GPU kernels; 86 matches A10, 89 matches Ada GPUs such as L20/L40")
+option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" ON)
+option(HIPPO_USE_OPENBLAS "Enable CPU OpenBLAS fallback backend" OFF)
+option(HIPPO_ENABLE_SEAL_COMPAT
+    "Enable legacy SEAL/HEXL compatibility targets and APIs" OFF)
+set(HIPPO_CUDA_ARCHITECTURES "90" CACHE STRING
+    "CUDA architectures for Hippo GPU kernels; 90 matches H800/H100 Hopper GPUs")
 if(HIPPO_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
@@ -22,35 +24,55 @@ if(NOT HIPPO_USE_OPENBLAS AND NOT HIPPO_ENABLE_CUDA)
 endif()
 set(HIPPO_PHANTOM_FHE_ROOT "/root/phantom-fhe-main" CACHE PATH
     "PhantomFHE source or install root for later CKKS evaluator GPU prototyping")
-option(HIPPO_ENABLE_PHANTOM "Enable PhantomFHE dependency discovery for prototype evaluator backend" OFF)
+option(HIPPO_ENABLE_PHANTOM "Enable PhantomFHE as the no-SEAL CKKS runtime/key source" ON)
 if(HIPPO_ENABLE_PHANTOM)
     if(NOT HIPPO_ENABLE_CUDA)
         message(FATAL_ERROR "HIPPO_ENABLE_PHANTOM requires HIPPO_ENABLE_CUDA=ON")
     endif()
-    find_path(PHANTOM_FHE_INCLUDE_DIR
-        NAMES phantom.h
-        PATHS "${HIPPO_PHANTOM_FHE_ROOT}/include"
-        NO_DEFAULT_PATH)
-    find_library(PHANTOM_FHE_LIBRARY
-        NAMES Phantom
-        PATHS
-            "${HIPPO_PHANTOM_FHE_ROOT}/build/lib"
-            "${HIPPO_PHANTOM_FHE_ROOT}/build/release/lib"
-            "${HIPPO_PHANTOM_FHE_ROOT}/lib"
-        NO_DEFAULT_PATH)
-    if(NOT PHANTOM_FHE_INCLUDE_DIR)
-        message(FATAL_ERROR "PhantomFHE headers not found below ${HIPPO_PHANTOM_FHE_ROOT}/include")
+    if(EXISTS "${HIPPO_PHANTOM_FHE_ROOT}/CMakeLists.txt")
+        set(PHANTOM_ENABLE_EXAMPLE OFF CACHE BOOL "Build PhantomFHE examples" FORCE)
+        set(PHANTOM_ENABLE_BENCH OFF CACHE BOOL "Build PhantomFHE benchmarks" FORCE)
+        set(PHANTOM_ENABLE_TEST OFF CACHE BOOL "Build PhantomFHE tests" FORCE)
+        set(PHANTOM_ENABLE_PYTHON_BINDING OFF CACHE BOOL "Build PhantomFHE python binding" FORCE)
+        set(PHANTOM_USE_CUDA_PTX ON CACHE BOOL "Enable Phantom CUDA PTX" FORCE)
+        include_directories(BEFORE "${HIPPO_PHANTOM_FHE_ROOT}/include")
+        add_subdirectory(
+            "${HIPPO_PHANTOM_FHE_ROOT}"
+            "${CMAKE_CURRENT_BINARY_DIR}/phantom-fhe")
+        target_include_directories(Phantom PUBLIC "${HIPPO_PHANTOM_FHE_ROOT}/include")
+        set_target_properties(Phantom PROPERTIES
+            CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+        set(HIPPO_PHANTOM_TARGET Phantom)
+        set(HIPPO_PHANTOM_INCLUDE_DIR "${HIPPO_PHANTOM_FHE_ROOT}/include")
+        message(STATUS "PhantomFHE source runtime enabled: ${HIPPO_PHANTOM_FHE_ROOT}")
+    else()
+        find_path(PHANTOM_FHE_INCLUDE_DIR
+            NAMES phantom.h
+            PATHS "${HIPPO_PHANTOM_FHE_ROOT}/include"
+            NO_DEFAULT_PATH)
+        find_library(PHANTOM_FHE_LIBRARY
+            NAMES Phantom
+            PATHS
+                "${HIPPO_PHANTOM_FHE_ROOT}/build/lib"
+                "${HIPPO_PHANTOM_FHE_ROOT}/build/release/lib"
+                "${HIPPO_PHANTOM_FHE_ROOT}/lib"
+            NO_DEFAULT_PATH)
+        if(NOT PHANTOM_FHE_INCLUDE_DIR)
+            message(FATAL_ERROR "PhantomFHE headers not found below ${HIPPO_PHANTOM_FHE_ROOT}/include")
+        endif()
+        if(NOT PHANTOM_FHE_LIBRARY)
+            message(FATAL_ERROR
+                "PhantomFHE library not found. Build it first under ${HIPPO_PHANTOM_FHE_ROOT}/build, "
+                "then reconfigure with HIPPO_ENABLE_PHANTOM=ON.")
+        endif()
+        add_library(PhantomFHE::Phantom SHARED IMPORTED)
+        set_target_properties(PhantomFHE::Phantom PROPERTIES
+            IMPORTED_LOCATION "${PHANTOM_FHE_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${PHANTOM_FHE_INCLUDE_DIR}")
+        set(HIPPO_PHANTOM_TARGET PhantomFHE::Phantom)
+        set(HIPPO_PHANTOM_INCLUDE_DIR "${PHANTOM_FHE_INCLUDE_DIR}")
+        message(STATUS "PhantomFHE detected: ${PHANTOM_FHE_LIBRARY}")
     endif()
-    if(NOT PHANTOM_FHE_LIBRARY)
-        message(FATAL_ERROR
-            "PhantomFHE library not found. Build it first under ${HIPPO_PHANTOM_FHE_ROOT}/build, "
-            "then reconfigure with HIPPO_ENABLE_PHANTOM=ON.")
-    endif()
-    add_library(PhantomFHE::Phantom SHARED IMPORTED)
-    set_target_properties(PhantomFHE::Phantom PROPERTIES
-        IMPORTED_LOCATION "${PHANTOM_FHE_LIBRARY}"
-        INTERFACE_INCLUDE_DIRECTORIES "${PHANTOM_FHE_INCLUDE_DIR}")
-    message(STATUS "PhantomFHE detected: ${PHANTOM_FHE_LIBRARY}")
 endif()
 
 get_filename_component(HIPPO_DEFAULT_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
@@ -61,17 +83,26 @@ set(EUSTON_SEAL_BS_PREFIX
     CACHE PATH "Euston patched SEAL-4.1-bs prefix")
 option(USE_EUSTON_SEAL_BS "Use Euston patched SEAL 4.1-bs" ON)
 
-if(USE_EUSTON_SEAL_BS)
-    list(PREPEND CMAKE_PREFIX_PATH
-        "${EUSTON_SEAL_BS_PREFIX}"
-        "${PROJECT_R_LOCAL_PREFIX}")
-    find_package(SEAL 4.1 CONFIG REQUIRED)
+if(HIPPO_ENABLE_SEAL_COMPAT)
+    if(USE_EUSTON_SEAL_BS)
+        list(PREPEND CMAKE_PREFIX_PATH
+            "${EUSTON_SEAL_BS_PREFIX}"
+            "${PROJECT_R_LOCAL_PREFIX}")
+        find_package(SEAL 4.1 CONFIG REQUIRED)
+    else()
+        list(PREPEND CMAKE_PREFIX_PATH "${PROJECT_R_LOCAL_PREFIX}")
+        find_package(SEAL 4.3 CONFIG REQUIRED)
+    endif()
+    find_package(HEXL CONFIG REQUIRED)
 else()
-    list(PREPEND CMAKE_PREFIX_PATH "${PROJECT_R_LOCAL_PREFIX}")
-    find_package(SEAL 4.3 CONFIG REQUIRED)
+    if(NOT HIPPO_ENABLE_CUDA)
+        message(FATAL_ERROR
+            "HIPPO_ENABLE_SEAL_COMPAT=OFF requires HIPPO_ENABLE_CUDA=ON")
+    endif()
+    message(STATUS
+        "SEAL compatibility disabled; configuring Transformer no-SEAL migration boundary targets only")
 endif()
 
-find_package(HEXL CONFIG REQUIRED)
 find_package(OpenMP)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
@@ -130,6 +161,7 @@ if(HIPPO_ENABLE_CUDA)
     set(CKKS_MATRIX_CUDA_CPP_SOURCES
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_backend.cpp"
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_context.cpp"
+        "${CKKS_MATRIX_SRC_DIR}/gpu_mlwe_pipeline.cpp"
         "${CKKS_MATRIX_SRC_DIR}/native_gpu_ckks_backend.cpp"
         "${CKKS_MATRIX_SRC_DIR}/seal_gpu_ckks_backend.cpp")
 endif()
@@ -150,6 +182,12 @@ set(CKKS_MATRIX_SOURCES
 set(CKKS_MATRIX_NOLINEAR_SOURCES ${CKKS_MATRIX_LIGHT_SOURCES})
 if(HIPPO_ENABLE_CUDA)
     set(CKKS_MATRIX_NOLINEAR_SOURCES ${CKKS_MATRIX_SOURCES})
+endif()
+set(CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES)
+if(HIPPO_ENABLE_PHANTOM)
+    list(APPEND CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES
+        "${CKKS_MATRIX_SRC_DIR}/phantom_ckks_runtime.cu"
+        "${CKKS_MATRIX_SRC_DIR}/phantom_gpu_ckks_backend.cu")
 endif()
 
 option(TRANSFORMER_CKKS_USE_EZPC_SCI "Enable EzPC/SCI two-party support" ON)
@@ -188,9 +226,22 @@ if(TRANSFORMER_CKKS_USE_EZPC_SCI)
 endif()
 
 function(configure_transformer_demo target_name)
+    if(NOT HIPPO_ENABLE_SEAL_COMPAT)
+        target_include_directories(${target_name} BEFORE PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/no_seal_include")
+    endif()
+
     target_include_directories(${target_name} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CKKS_MATRIX_SRC_DIR}")
+
+    target_compile_definitions(${target_name} PRIVATE
+        HIPPO_ENABLE_SEAL_COMPAT=$<BOOL:${HIPPO_ENABLE_SEAL_COMPAT}>
+        HIPPO_ENABLE_PHANTOM=$<BOOL:${HIPPO_ENABLE_PHANTOM}>)
+    if(NOT HIPPO_ENABLE_SEAL_COMPAT)
+        target_compile_definitions(${target_name} PRIVATE
+            HIPPO_NO_SEAL_COMPAT=1)
+    endif()
 
     if(HIPPO_USE_OPENBLAS)
         target_include_directories(${target_name} PRIVATE
@@ -211,8 +262,11 @@ function(configure_transformer_demo target_name)
     endif()
     if(HIPPO_ENABLE_CUDA)
         target_compile_definitions(${target_name} PRIVATE
-            CKKS_MATRIX_USE_CUDA_PPMM=1
-            CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
+            CKKS_MATRIX_USE_CUDA_PPMM=1)
+        if(HIPPO_ENABLE_SEAL_COMPAT)
+            target_compile_definitions(${target_name} PRIVATE
+                CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
+        endif()
     endif()
     if(TRANSFORMER_CKKS_USE_EZPC_SCI)
         target_include_directories(${target_name} PRIVATE
@@ -232,12 +286,16 @@ function(configure_transformer_demo target_name)
     endif()
 
     target_link_libraries(${target_name} PRIVATE
-        SEAL::seal
-        HEXL::hexl
         OpenSSL::SSL
         OpenSSL::Crypto
         gmp
         Threads::Threads)
+
+    if(HIPPO_ENABLE_SEAL_COMPAT)
+        target_link_libraries(${target_name} PRIVATE
+            SEAL::seal
+            HEXL::hexl)
+    endif()
 
     if(HIPPO_USE_OPENBLAS)
         target_link_libraries(${target_name} PRIVATE
@@ -256,6 +314,13 @@ function(configure_transformer_demo target_name)
             CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
     endif()
 
+    if(HIPPO_ENABLE_PHANTOM)
+        target_include_directories(${target_name} PRIVATE
+            "${HIPPO_PHANTOM_INCLUDE_DIR}")
+        target_link_libraries(${target_name} PRIVATE
+            ${HIPPO_PHANTOM_TARGET})
+    endif()
+
     if(TRANSFORMER_CKKS_USE_EZPC_SCI)
         target_link_libraries(${target_name} PRIVATE
             EzPC::SCI-OT
@@ -266,7 +331,7 @@ function(configure_transformer_demo target_name)
             EzPC::SCI-FloatingPoint)
     endif()
 
-    if(USE_EUSTON_SEAL_BS)
+    if(HIPPO_ENABLE_SEAL_COMPAT AND USE_EUSTON_SEAL_BS)
         target_compile_definitions(${target_name} PRIVATE
             TRANSFORMER_CKKS_USE_EUSTON_SEAL_BS=1)
     endif()
@@ -285,44 +350,52 @@ function(configure_transformer_demo target_name)
     endif()
 endfunction()
 
+if(HIPPO_ENABLE_SEAL_COMPAT)
 add_library(transformer_ckks_linear_qkv STATIC
     src/linear/linear_QKV.cpp
+    src/linear/linear_QKV_runtime.cpp
     ${CKKS_MATRIX_SOURCES}
     "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
 configure_transformer_demo(transformer_ckks_linear_qkv)
 
 add_library(transformer_ckks_linear_score STATIC
     src/linear/linear_score.cpp
+    src/linear/linear_score_runtime.cpp
     ${CKKS_MATRIX_SOURCES}
     "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
 configure_transformer_demo(transformer_ckks_linear_score)
 
 add_library(transformer_ckks_attention_head STATIC
     src/linear/attention_head.cpp
+    src/linear/attention_head_runtime.cpp
     ${CKKS_MATRIX_SOURCES}
     "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
 configure_transformer_demo(transformer_ckks_attention_head)
 
 add_library(transformer_ckks_multi_head_attention STATIC
     src/linear/multi_head_attention.cpp
+    src/linear/multi_head_attention_runtime.cpp
     ${CKKS_MATRIX_SOURCES}
     "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
 configure_transformer_demo(transformer_ckks_multi_head_attention)
 
 add_library(transformer_ckks_linear_fc1 STATIC
     src/linear/linear_fc1.cpp
+    src/linear/linear_fc1_runtime.cpp
     ${CKKS_MATRIX_SOURCES}
     "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
 configure_transformer_demo(transformer_ckks_linear_fc1)
 
 add_library(transformer_ckks_linear_fc2 STATIC
     src/linear/linear_fc2.cpp
+    src/linear/linear_fc2_runtime.cpp
     ${CKKS_MATRIX_SOURCES}
     "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
 configure_transformer_demo(transformer_ckks_linear_fc2)
 
 add_library(transformer_ckks_nolinear_softmax_euston STATIC
     src/nolinear/softmax_euston.cpp
+    src/nolinear/softmax_euston_runtime.cpp
     ${CKKS_MATRIX_NOLINEAR_SOURCES})
 configure_transformer_demo(transformer_ckks_nolinear_softmax_euston)
 if(TRANSFORMER_CKKS_SOFTMAX_COMPILE_ARCH)
@@ -332,11 +405,13 @@ endif()
 
 add_library(transformer_ckks_nolinear_layernorm_euston STATIC
     src/nolinear/layernorm_euston.cpp
+    src/nolinear/layernorm_euston_runtime.cpp
     ${CKKS_MATRIX_NOLINEAR_SOURCES})
 configure_transformer_demo(transformer_ckks_nolinear_layernorm_euston)
 
 add_library(transformer_ckks_nolinear_gelu_moai STATIC
     src/nolinear/gelu_moai.cpp
+    src/nolinear/gelu_moai_runtime.cpp
     ${CKKS_MATRIX_NOLINEAR_SOURCES})
 configure_transformer_demo(transformer_ckks_nolinear_gelu_moai)
 
@@ -528,3 +603,28 @@ target_link_libraries(demo_encoder_24layer PRIVATE
     transformer_ckks_linear_fc1
     transformer_ckks_nolinear_gelu_moai
     transformer_ckks_linear_fc2)
+else()
+add_executable(demo_encoder_24layer
+    demo/demo_encoder_24layer.cpp
+    src/linear/linear_QKV_runtime.cpp
+    src/linear/attention_head_runtime.cpp
+    src/linear/linear_fc1_runtime.cpp
+    src/linear/linear_fc2_runtime.cpp
+    src/linear/linear_score_runtime.cpp
+    src/linear/multi_head_attention_runtime.cpp
+    src/nolinear/gelu_moai_runtime.cpp
+    src/nolinear/layernorm_euston_runtime.cpp
+    src/nolinear/softmax_euston_runtime.cpp
+    "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_backend.cpp"
+    "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_context.cpp"
+    "${CKKS_MATRIX_SRC_DIR}/native_gpu_ckks_backend.cpp"
+    "${CKKS_MATRIX_SRC_DIR}/gpu_mlwe_pipeline.cpp"
+    "${CKKS_MATRIX_SRC_DIR}/cuda_ppmm.cu"
+    "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_core.cu"
+    "${CKKS_MATRIX_SRC_DIR}/modular_arith.cpp"
+    ${CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES}
+    ${CKKS_MATRIX_LIGHT_SOURCES})
+configure_transformer_demo(demo_encoder_24layer)
+target_compile_definitions(demo_encoder_24layer PRIVATE
+    CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
+endif()

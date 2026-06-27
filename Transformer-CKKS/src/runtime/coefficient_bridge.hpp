@@ -9,7 +9,7 @@
 #include "linear/linear_QKV.hpp"
 #include "modular_arith.hpp"
 #include "runtime/sci_bridge.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 #include "seal_helpers.hpp"
 
 #include <seal/seal.h>
@@ -477,7 +477,7 @@ inline CoeffRlweBridgeResult mpc_to_coeff_rlwe_bridge(
         const auto online_start = detail::Clock::now();
         if (runtime && !runtime->is_alice()) {
             seal::Ciphertext encrypted =
-                runtime->recv_seal_object<seal::Ciphertext>(context);
+                transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             if (!encrypted.is_ntt_form()) {
                 throw std::runtime_error("P1 received non-NTT MPC->coeff-RLWE ciphertext");
             }
@@ -491,7 +491,7 @@ inline CoeffRlweBridgeResult mpc_to_coeff_rlwe_bridge(
             result.profile.online_comm_bytes += static_cast<std::uint64_t>(
                 encrypted.save_size(seal::compr_mode_type::none));
             if (runtime && runtime->is_alice()) {
-                runtime->send_seal_object(encrypted);
+                transformer_ckks::runtime::send_seal_object(*runtime, encrypted);
                 result.profile.online_ms += detail::elapsed_ms(online_start);
                 continue;
             }
@@ -557,7 +557,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
     for (std::size_t strip = 0; strip < expected_count; ++strip) {
         if (runtime->is_alice()) {
             seal::Ciphertext masked =
-                runtime->recv_seal_object<seal::Ciphertext>(context);
+                transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             const auto parms_id = masked.parms_id();
             const auto data = context.get_context_data(parms_id);
             if (!data) {
@@ -624,7 +624,7 @@ inline linear::MpcMatrixShares coeff_rlwe_to_mpc_bridge(
             detail::add_ntt_plain_to_ct0(masked, mask_ntt, moduli, ring_degree);
             profile.online_comm_bytes += static_cast<std::uint64_t>(
                 masked.save_size(seal::compr_mode_type::none));
-            runtime->send_seal_object(masked);
+            transformer_ckks::runtime::send_seal_object(*runtime, masked);
 
             const std::uint64_t modulus = moduli.front();
             PendingFieldToRing& strip_pending = pending[strip];

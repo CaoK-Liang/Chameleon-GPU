@@ -1,5 +1,5 @@
-#include "linear/attention_head.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "linear/attention_head_seal_compat.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 
 #include <seal/seal.h>
 

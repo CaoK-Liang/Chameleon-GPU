@@ -35,6 +35,7 @@ public:
     virtual const char* backend_name() const noexcept = 0;
 
     virtual GpuBackendParmsId first_parms_id() const = 0;
+    virtual GpuBackendParmsId next_parms_id(GpuBackendParmsId parms_id) const = 0;
     virtual GpuCkksLevelInfo level_info(GpuBackendParmsId parms_id) const = 0;
     virtual const gpu::GpuCkksContext& gpu_context(GpuBackendParmsId parms_id) const = 0;
 

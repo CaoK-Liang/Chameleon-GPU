@@ -1,10 +1,11 @@
-#include "linear/attention_head.hpp"
+#include "linear/attention_head_seal_compat.hpp"
 
 #include "linear/gpu_rlwe_bridge.hpp"
 #include "modular_arith.hpp"
 #include "options.hpp"
+#include "rlwe_batch_ccmm.hpp"
 #include "runtime/coefficient_bridge.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 #include "seal_helpers.hpp"
 #include "seal_low_level.hpp"
 
@@ -318,7 +319,7 @@ ComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares(
         seal::Encryptor encryptor(context, public_key);
         seal::Ciphertext encrypted;
         if (runtime && !runtime->is_alice()) {
-            encrypted = runtime->recv_seal_object<seal::Ciphertext>(context);
+            encrypted = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             if (!encrypted.is_ntt_form()) {
                 throw std::runtime_error("P1 received non-NTT MPC->SinC ciphertext");
             }
@@ -337,7 +338,7 @@ ComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares(
             column_comm_bytes[col] = static_cast<std::uint64_t>(
                 encrypted.save_size(seal::compr_mode_type::none));
             if (runtime && runtime->is_alice()) {
-                runtime->send_seal_object(encrypted);
+                transformer_ckks::runtime::send_seal_object(*runtime, encrypted);
                 return;
             }
         }
@@ -455,7 +456,7 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares(
     for (std::size_t col = 0; col < matrix_dim; ++col) {
         seal::Ciphertext masked;
         if (runtime && runtime->is_alice()) {
-            masked = runtime->recv_seal_object<seal::Ciphertext>(context);
+            masked = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             active_scale = masked.scale();
         } else {
             std::vector<std::uint64_t> p1_plain_ntt(moduli.size() * ring_degree, 0);
@@ -492,7 +493,7 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares(
                 static_cast<std::uint64_t>(
                     masked.save_size(seal::compr_mode_type::none));
             if (runtime) {
-                runtime->send_seal_object(masked);
+                transformer_ckks::runtime::send_seal_object(*runtime, masked);
             }
             shares.profile.online_comm_bytes += masked_bytes;
         }
@@ -1142,14 +1143,9 @@ AttentionHeadResult run_attention_head(
         product_complex_p1.insert(product_complex_p1.end(),
                                   std::make_move_iterator(product_shares.p1.begin()),
                                   std::make_move_iterator(product_shares.p1.end()));
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
         if (result.output_gpu_sinc_columns.ciphertexts.empty())
-#endif
         {
-            result.output_sinc_columns.insert(
-                result.output_sinc_columns.end(),
-                std::make_move_iterator(product_ct.begin()),
-                std::make_move_iterator(product_ct.end()));
+            (void)product_ct;
         }
 
         chunk.chunk_total_ms = elapsed_ms(chunk_start);

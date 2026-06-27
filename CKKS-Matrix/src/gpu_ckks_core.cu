@@ -3082,6 +3082,73 @@ GpuDeviceRlweCiphertext gpu_apply_galois_ntt_rlwe(
     return output;
 }
 
+void gpu_keyswitch_rlwe_components_ntt_inplace(
+    const GpuCkksContext& current_context,
+    const GpuRlweSwitchKey& switching_key,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    GpuDeviceRlweCiphertext& accumulator_ntt) {
+    const auto& switch_context =
+        switching_key.switch_context.coeff_moduli.empty()
+            ? switching_key.key_context
+            : switching_key.switch_context;
+    gpu_keyswitch_batched_accumulate_device(
+        current_context, switching_key.key_context, switch_context, targets_ntt,
+        switching_key.flattened_key_ntt, accumulator_ntt,
+        switching_key.switch_component_count,
+        switching_key.key_component_count);
+}
+
+GpuDeviceRlweCiphertext gpu_relinearize_rlwe_ciphertext_ntt(
+    const GpuCkksContext& current_context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuRlweSwitchKey& relin_key) {
+    if (ciphertext_ntt.empty())
+        throw std::invalid_argument("device RLWE relinearize input is empty");
+    if (!ciphertext_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE relinearize expects NTT input");
+    if (ciphertext_ntt.poly_modulus_degree() != current_context.poly_modulus_degree ||
+        ciphertext_ntt.tower_count() != current_context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE relinearize shape mismatch");
+    if (ciphertext_ntt.component_count() < 2)
+        throw std::invalid_argument("device RLWE relinearize input has too few components");
+    if (ciphertext_ntt.component_count() == 2)
+        return gpu_clone_rlwe_ciphertext(ciphertext_ntt);
+    if (ciphertext_ntt.component_count() != 3)
+        throw std::invalid_argument("device RLWE relinearize currently supports size-3 input");
+
+    auto accumulator = gpu_extract_rlwe_components(ciphertext_ntt, 0, 2);
+    auto target = gpu_extract_rlwe_components(ciphertext_ntt, 2, 1);
+    gpu_keyswitch_rlwe_components_ntt_inplace(
+        current_context, relin_key, target, accumulator);
+    accumulator.scale = ciphertext_ntt.scale;
+    return accumulator;
+}
+
+GpuDeviceRlweCiphertext gpu_apply_galois_ntt_rlwe_keyswitched(
+    const GpuCkksContext& current_context,
+    const GpuDeviceRlweCiphertext& ciphertext_ntt,
+    const GpuDeviceUint64Buffer& permutation_table,
+    const GpuRlweSwitchKey& galois_key) {
+    if (ciphertext_ntt.empty())
+        throw std::invalid_argument("device RLWE key-switched Galois input is empty");
+    if (!ciphertext_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE key-switched Galois expects NTT input");
+    if (ciphertext_ntt.component_count() != 2)
+        throw std::invalid_argument("device RLWE key-switched Galois expects size-2 input");
+    if (ciphertext_ntt.poly_modulus_degree() != current_context.poly_modulus_degree ||
+        ciphertext_ntt.tower_count() != current_context.coeff_moduli.size())
+        throw std::invalid_argument("device RLWE key-switched Galois shape mismatch");
+
+    auto transformed = gpu_apply_galois_ntt_rlwe(ciphertext_ntt, permutation_table);
+    auto accumulator = gpu_extract_rlwe_components(transformed, 0, 2);
+    gpu_zero_rlwe_component(accumulator, 1);
+    auto target = gpu_extract_rlwe_components(transformed, 1, 1);
+    gpu_keyswitch_rlwe_components_ntt_inplace(
+        current_context, galois_key, target, accumulator);
+    accumulator.scale = ciphertext_ntt.scale;
+    return accumulator;
+}
+
 void gpu_zero_rlwe_component(
     GpuDeviceRlweCiphertext& ciphertext,
     std::size_t component) {

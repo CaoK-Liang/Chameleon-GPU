@@ -3,8 +3,6 @@
 #include "linear/mpc_types.hpp"
 #include "matrix.hpp"
 
-#include <seal/seal.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +10,6 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -297,65 +294,6 @@ public:
         return std::string(bytes.begin(), bytes.end());
     }
 
-    template <typename SealObject>
-    void send_seal_object(const SealObject& object) {
-        std::ostringstream stream(std::ios::binary);
-        object.save(stream, seal::compr_mode_type::none);
-        const std::string payload = stream.str();
-        send_bytes(std::vector<std::uint8_t>(payload.begin(), payload.end()));
-    }
-
-    template <typename SealObject>
-    SealObject recv_seal_object(const seal::SEALContext& context) {
-        SealObject object;
-        const std::vector<std::uint8_t> bytes = recv_bytes();
-        const std::string payload(bytes.begin(), bytes.end());
-        std::istringstream stream(payload, std::ios::binary);
-        object.load(context, stream);
-        return object;
-    }
-
-    template <typename SealObject>
-    void send_seal_vector(const std::vector<SealObject>& objects) {
-        std::vector<std::uint8_t> packed;
-        append_u64(packed, static_cast<std::uint64_t>(objects.size()));
-        for (const SealObject& object : objects) {
-            std::ostringstream stream(std::ios::binary);
-            object.save(stream, seal::compr_mode_type::none);
-            const std::string payload = stream.str();
-            append_u64(packed, static_cast<std::uint64_t>(payload.size()));
-            packed.insert(packed.end(), payload.begin(), payload.end());
-        }
-        send_bytes(packed);
-    }
-
-    template <typename SealObject>
-    std::vector<SealObject> recv_seal_vector(const seal::SEALContext& context) {
-        const std::vector<std::uint8_t> packed = recv_bytes();
-        std::size_t offset = 0;
-        const std::uint64_t count = read_u64(packed, offset);
-        std::vector<SealObject> objects;
-        objects.reserve(static_cast<std::size_t>(count));
-        for (std::uint64_t i = 0; i < count; ++i) {
-            const std::uint64_t size = read_u64(packed, offset);
-            if (size > packed.size() - offset) {
-                throw std::runtime_error("batched SEAL payload is truncated");
-            }
-            SealObject object;
-            const std::string payload(
-                reinterpret_cast<const char*>(packed.data() + offset),
-                static_cast<std::size_t>(size));
-            std::istringstream stream(payload, std::ios::binary);
-            object.load(context, stream);
-            objects.push_back(std::move(object));
-            offset += static_cast<std::size_t>(size);
-        }
-        if (offset != packed.size()) {
-            throw std::runtime_error("batched SEAL payload has trailing bytes");
-        }
-        return objects;
-    }
-
     void send_matrix(const ckks_matrix::HostMatrix& matrix) {
         require_io();
         const std::uint64_t rows =
@@ -495,24 +433,6 @@ public:
     }
 
 private:
-    static void append_u64(std::vector<std::uint8_t>& out, std::uint64_t value) {
-        for (int i = 0; i < 8; ++i) {
-            out.push_back(static_cast<std::uint8_t>((value >> (8 * i)) & 0xffU));
-        }
-    }
-
-    static std::uint64_t read_u64(const std::vector<std::uint8_t>& in,
-                                  std::size_t& offset) {
-        if (in.size() - offset < 8) {
-            throw std::runtime_error("batched SEAL payload is missing a length field");
-        }
-        std::uint64_t value = 0;
-        for (int i = 0; i < 8; ++i) {
-            value |= static_cast<std::uint64_t>(in[offset++]) << (8 * i);
-        }
-        return value;
-    }
-
     void require_io() const {
         if (!io_) {
             throw std::runtime_error("two-party runtime is not connected");
@@ -534,34 +454,6 @@ inline TwoPartyRuntime* active_runtime() {
 
 inline bool has_active_runtime() {
     return active_runtime() != nullptr && active_runtime()->enabled();
-}
-
-template <typename SealObject>
-inline void sync_seal_object_from_alice(TwoPartyRuntime* runtime,
-                                        const seal::SEALContext& context,
-                                        SealObject& object) {
-    if (!runtime) {
-        return;
-    }
-    if (runtime->is_alice()) {
-        runtime->send_seal_object(object);
-    } else {
-        object = runtime->recv_seal_object<SealObject>(context);
-    }
-}
-
-template <typename SealObject>
-inline void sync_seal_vector_from_alice(TwoPartyRuntime* runtime,
-                                        const seal::SEALContext& context,
-                                        std::vector<SealObject>& objects) {
-    if (!runtime) {
-        return;
-    }
-    if (runtime->is_alice()) {
-        runtime->send_seal_vector(objects);
-    } else {
-        objects = runtime->recv_seal_vector<SealObject>(context);
-    }
 }
 
 class ScopedActiveRuntime {

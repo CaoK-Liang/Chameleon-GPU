@@ -1,10 +1,11 @@
-#include "linear/linear_score.hpp"
+#include "linear/linear_score_seal_compat.hpp"
 
 #include "linear/gpu_rlwe_bridge.hpp"
 #include "modular_arith.hpp"
 #include "options.hpp"
+#include "rlwe_batch_ccmm.hpp"
 #include "runtime/coefficient_bridge.hpp"
-#include "runtime/two_party_runtime.hpp"
+#include "runtime/two_party_runtime_seal_compat.hpp"
 #include "seal_helpers.hpp"
 #include "seal_low_level.hpp"
 
@@ -318,7 +319,7 @@ ComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares(
         seal::Encryptor encryptor(context, public_key);
         seal::Ciphertext encrypted;
         if (runtime && !runtime->is_alice()) {
-            encrypted = runtime->recv_seal_object<seal::Ciphertext>(context);
+            encrypted = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             if (!encrypted.is_ntt_form()) {
                 throw std::runtime_error("P1 received non-NTT MPC->SinC ciphertext");
             }
@@ -337,7 +338,7 @@ ComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares(
             column_comm_bytes[col] = static_cast<std::uint64_t>(
                 encrypted.save_size(seal::compr_mode_type::none));
             if (runtime && runtime->is_alice()) {
-                runtime->send_seal_object(encrypted);
+                transformer_ckks::runtime::send_seal_object(*runtime, encrypted);
                 return;
             }
         }
@@ -455,7 +456,7 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares(
     for (std::size_t col = 0; col < matrix_dim; ++col) {
         seal::Ciphertext masked;
         if (runtime && runtime->is_alice()) {
-            masked = runtime->recv_seal_object<seal::Ciphertext>(context);
+            masked = transformer_ckks::runtime::recv_seal_object<seal::Ciphertext>(*runtime, context);
             active_scale = masked.scale();
         } else {
             std::vector<std::uint64_t> p1_plain_ntt(moduli.size() * ring_degree, 0);
@@ -492,7 +493,7 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares(
                 static_cast<std::uint64_t>(
                     masked.save_size(seal::compr_mode_type::none));
             if (runtime) {
-                runtime->send_seal_object(masked);
+                transformer_ckks::runtime::send_seal_object(*runtime, masked);
             }
             shares.profile.online_comm_bytes += masked_bytes;
         }
@@ -985,36 +986,6 @@ void validate_score_config(const LinearScoreConfig& config) {
 
 }  // namespace
 
-LinearScoreConfig bert_large_128_score_config() {
-    LinearScoreConfig config;
-    config.sequence_length = 128;
-    return config;
-}
-
-LinearScoreConfig bert_large_256_score_config() {
-    LinearScoreConfig config;
-    config.sequence_length = 256;
-    return config;
-}
-
-LinearScoreConfig bert_base_64_score_config() {
-    LinearScoreConfig config;
-    config.sequence_length = 64;
-    config.hidden_size = kBertBaseHiddenSize;
-    config.num_heads = kBertBaseHeads;
-    config.head_dim = kBertBaseHeadDim;
-    config.poly_modulus_degree = 4096;
-    config.coeff_modulus_bits = {38, 32, 38};
-    config.scale_bits = 32;
-    return config;
-}
-
-LinearScoreConfig bert_base_128_score_config() {
-    LinearScoreConfig config = bert_base_64_score_config();
-    config.sequence_length = 128;
-    return config;
-}
-
 seal::SEALContext make_linear_score_context(const LinearScoreConfig& config) {
     validate_score_config(config);
     ckks_matrix::Options options;
@@ -1022,13 +993,6 @@ seal::SEALContext make_linear_score_context(const LinearScoreConfig& config) {
     options.scale_bits = static_cast<std::uint32_t>(config.scale_bits);
     options.coeff_modulus_bits = config.coeff_modulus_bits;
     return ckks_matrix::make_ckks_context(options);
-}
-
-std::vector<std::uint32_t> linear_score_galois_elts(
-    const LinearScoreConfig& config) {
-    validate_score_config(config);
-    return ckks_matrix::rlwe_batch_cmt_galois_elts(
-        config.poly_modulus_degree, config.block_dim);
 }
 
 void create_linear_score_keys(
@@ -1192,16 +1156,6 @@ LinearScoreResult run_linear_score(
         product_complex_p1.insert(product_complex_p1.end(),
                                   std::make_move_iterator(product_shares.p1.begin()),
                                   std::make_move_iterator(product_shares.p1.end()));
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-        if (result.score_gpu_sinc_columns.ciphertexts.empty())
-#endif
-        {
-            result.score_sinc_columns.insert(
-                result.score_sinc_columns.end(),
-                std::make_move_iterator(product_ct.begin()),
-                std::make_move_iterator(product_ct.end()));
-        }
-
         chunk.chunk_total_ms = elapsed_ms(chunk_start);
         result.chunks.push_back(std::move(chunk));
     }
@@ -1240,55 +1194,6 @@ LinearScoreResult run_bert_large_256_linear_score(
     return run_linear_score(bert_large_256_score_config(), context, public_key,
                             secret_key, galois_keys, relin_keys,
                             q_transposed_shares, k_transposed_shares);
-}
-
-std::vector<HostMatrix> open_score_shares(const MpcScoreShares& shares) {
-    if (shares.p0.size() != shares.p1.size()) {
-        throw std::invalid_argument("score share head count mismatch");
-    }
-    std::vector<HostMatrix> opened = shares.p0;
-    for (std::size_t head = 0; head < opened.size(); ++head) {
-        const std::size_t rows = ckks_matrix::row_count(opened[head]);
-        const std::size_t cols = ckks_matrix::col_count(opened[head]);
-        validate_matrix_shape(shares.p1[head], rows, cols, "score p1 head");
-        for (std::size_t row = 0; row < rows; ++row) {
-            for (std::size_t col = 0; col < cols; ++col) {
-                opened[head][row][col] += shares.p1[head][row][col];
-            }
-        }
-    }
-    return opened;
-}
-
-std::vector<HostMatrix> reference_scores_from_transposed_qk(
-    const HostMatrix& q_transposed,
-    const HostMatrix& k_transposed,
-    const LinearScoreConfig& config) {
-    validate_score_config(config);
-    validate_matrix_shape(q_transposed, config.hidden_size, config.sequence_length,
-                          "reference Q^T");
-    validate_matrix_shape(k_transposed, config.hidden_size, config.sequence_length,
-                          "reference K^T");
-    std::vector<HostMatrix> scores(
-        config.num_heads,
-        HostMatrix(config.sequence_length,
-                   std::vector<double>(config.sequence_length, 0.0)));
-    for (std::size_t head = 0; head < config.num_heads; ++head) {
-        const std::size_t head_base = head * config.head_dim;
-        for (std::size_t key = 0; key < config.sequence_length; ++key) {
-            for (std::size_t feature = 0; feature < config.head_dim; ++feature) {
-                const double k_value = k_transposed[head_base + feature][key];
-                if (k_value == 0.0) {
-                    continue;
-                }
-                for (std::size_t query = 0; query < config.sequence_length; ++query) {
-                    scores[head][key][query] +=
-                        k_value * q_transposed[head_base + feature][query];
-                }
-            }
-        }
-    }
-    return scores;
 }
 
 }  // namespace transformer_ckks::linear
