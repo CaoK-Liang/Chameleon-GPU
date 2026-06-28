@@ -1,70 +1,54 @@
 # CKKS-Matrix Benchmarks
 
-This directory contains benchmark helpers for Hippo's CKKS-Matrix backend.
+This directory contains benchmark helpers for Hippo-GPU CKKS-Matrix operator
+experiments. Full encoder profiling is driven from the repository-level H800
+scripts.
 
-The scripts are intended for operator-level experiments rather than full
-Transformer inference. For full BERT encoder runs, use
-`Transformer-CKKS/run_project_r_all_networks_bert.sh`.
-
-## Baseline Benchmark
+## Recommended H800 Profiling
 
 ```bash
-cd /root/Project-R-main/CKKS-Matrix
-THREADS=8 RUN_ID=my_run ./benchmarks/run_benchmarks.sh
+cd /root/Hippo-GPU-main
+scripts/profile_h800_modpack.sh
 ```
 
-The script configures a Release build, builds the benchmark targets, and runs:
+The script configures a no-SEAL/no-OpenBLAS Transformer build, builds
+`demo_no_seal_linear_modpack_correctness` and `demo_encoder_24layer`, runs the
+ModPack correctness demo, and records one-layer encoder timing.
 
-```text
-ctest --output-on-failure
-demo_4
-demo_4_MLWE
+## CKKS-Matrix Demos
+
+```bash
+cd /root/Hippo-GPU-main/CKKS-Matrix
+cmake --build build-h800-phantom-no-seal \
+  --target demo_cuda_ppmm_correctness \
+           demo_gpu_ckks_evaluator_no_seal_correctness \
+           demo_phantom_ckks_runtime_no_seal \
+  --parallel 112
+```
+
+Run:
+
+```bash
+./build-h800-phantom-no-seal/demo_cuda_ppmm_correctness
+./build-h800-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
+./build-h800-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
 ```
 
 ## Output Layout
 
-Results are written under:
+Profiling scripts write under the selected build directory, for example:
 
 ```text
-benchmarks/results/<RUN_ID>/
+Transformer-CKKS/build-h800-modpack-profile/profile/
 ```
 
-Files:
+Typical files:
 
 ```text
-command_runs.csv   Configure/build/test/demo command status and wall time.
-ctest.csv          CTest status and duration.
-metrics.csv        Parsed timing, max error, and MSE from demo output.
-metadata.csv       Run label, timestamp, thread count, and git commit.
-raw/               Raw logs for local inspection.
+demo_encoder_24layer.log
+demo_no_seal_linear_modpack_correctness.log
+profile_summary.txt
 ```
 
-`raw/` is local output and should not be committed.
-
-## Thread Sweeps
-
-Examples:
-
-```bash
-THREADS=16 RUN_ID=t16 ./benchmarks/run_benchmarks.sh
-THREADS=32 RUN_ID=t32 ./benchmarks/run_benchmarks.sh
-THREADS=64 RUN_ID=t64 ./benchmarks/run_benchmarks.sh
-```
-
-For full Transformer runs on the current evaluation machine, prefer:
-
-```text
---he-threads=64
---mpc-threads=32
-OMP_NUM_THREADS=64
-OPENBLAS_NUM_THREADS=64
-```
-
-## Transpose Tables
-
-The helper scripts below reproduce the local RLWE/MLWE transpose tables:
-
-```bash
-./benchmarks/run_rlwe_transpose_table2.sh
-./benchmarks/run_mlwe_transpose_table2.sh
-```
+Use `--he-threads` and `--mpc-threads` for encoder runs. The GPU delivery path
+does not use `OPENBLAS_NUM_THREADS`.

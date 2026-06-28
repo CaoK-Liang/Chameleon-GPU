@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <complex>
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
@@ -32,6 +33,18 @@ std::vector<std::uint32_t> make_galois_elts(
     return elts;
 }
 
+std::vector<std::uint32_t> make_configured_galois_elts(
+    const PhantomCkksParameters& parameters) {
+    std::vector<std::uint32_t> elts =
+        make_galois_elts(parameters.poly_modulus_degree,
+                         parameters.rotation_steps);
+    elts.insert(elts.end(), parameters.galois_elts.begin(),
+                parameters.galois_elts.end());
+    std::sort(elts.begin(), elts.end());
+    elts.erase(std::unique(elts.begin(), elts.end()), elts.end());
+    return elts;
+}
+
 }  // namespace
 
 phantom::EncryptionParameters make_phantom_ckks_encryption_parameters(
@@ -52,8 +65,7 @@ phantom::EncryptionParameters make_phantom_ckks_encryption_parameters(
     parms.set_coeff_modulus(phantom::arith::CoeffModulus::Create(
         parameters.poly_modulus_degree, parameters.coeff_modulus_bits));
     parms.set_special_modulus_size(parameters.special_modulus_size);
-    parms.set_galois_elts(make_galois_elts(
-        parameters.poly_modulus_degree, parameters.rotation_steps));
+    parms.set_galois_elts(make_configured_galois_elts(parameters));
     return parms;
 }
 
@@ -92,10 +104,37 @@ PhantomPlaintext PhantomCkksRuntime::encode(
     return plaintext;
 }
 
+PhantomPlaintext PhantomCkksRuntime::encode_complex(
+    const std::vector<std::complex<double>>& values,
+    double scale,
+    std::size_t chain_index) {
+    std::vector<cuDoubleComplex> phantom_values;
+    phantom_values.reserve(values.size());
+    for (const auto& value : values) {
+        phantom_values.push_back(
+            make_cuDoubleComplex(value.real(), value.imag()));
+    }
+    PhantomPlaintext plaintext;
+    encoder_.encode(context_, phantom_values, scale, plaintext, chain_index);
+    return plaintext;
+}
+
 std::vector<double> PhantomCkksRuntime::decode(
     const PhantomPlaintext& plaintext) {
     std::vector<double> values;
     encoder_.decode(context_, plaintext, values);
+    return values;
+}
+
+std::vector<std::complex<double>> PhantomCkksRuntime::decode_complex(
+    const PhantomPlaintext& plaintext) {
+    std::vector<cuDoubleComplex> phantom_values;
+    encoder_.decode(context_, plaintext, phantom_values);
+    std::vector<std::complex<double>> values;
+    values.reserve(phantom_values.size());
+    for (const auto& value : phantom_values) {
+        values.emplace_back(value.x, value.y);
+    }
     return values;
 }
 

@@ -39,38 +39,65 @@ cmake -S "${ROOT}/Transformer-CKKS" \
   -DPROJECT_R_ROOT="${ROOT}" \
   -DHIPPO_ENABLE_CUDA=ON \
   -DHIPPO_USE_OPENBLAS=OFF \
-  -DHIPPO_ENABLE_SEAL_COMPAT=OFF \
   -DHIPPO_ENABLE_PHANTOM="${HIPPO_ENABLE_PHANTOM}" \
   -DHIPPO_PHANTOM_FHE_ROOT="${PHANTOM_ROOT}" \
   -DHIPPO_CUDA_ARCHITECTURES="${ARCH}" \
   -DCMAKE_CUDA_ARCHITECTURES="${ARCH}" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
-cmake --build "${BUILD}" --target demo_encoder_24layer --parallel "${JOBS}"
+targets=(
+  demo_encoder_24layer
+  demo_no_seal_linear_qkv
+  demo_no_seal_linear_fc1
+  demo_no_seal_linear_fc2
+  demo_no_seal_linear_modpack_correctness
+  demo_no_seal_linear_score
+  demo_no_seal_attention_head
+  demo_no_seal_multi_head_attention
+  demo_no_seal_softmax_euston
+  demo_no_seal_layernorm_euston
+  demo_no_seal_gelu_moai
+)
 
-demo="${BUILD}/demo_encoder_24layer"
+cmake --build "${BUILD}" --target "${targets[@]}" --parallel "${JOBS}"
+
 forbidden_pattern='libseal|libhexl|libopenblas|libblas\.so|liblapack|-lseal|-lhexl|-lopenblas|-lblas|-llapack|SEAL::seal|HEXL::hexl'
 
-forbidden_links="$(ldd "${demo}" | egrep -i "${forbidden_pattern}" || true)"
-if [[ -n "${forbidden_links}" ]]; then
-  echo "demo_encoder_24layer links forbidden legacy libraries:" >&2
-  echo "${forbidden_links}" >&2
-  exit 1
-fi
+for target in "${targets[@]}"; do
+  forbidden_links="$(ldd "${BUILD}/${target}" | egrep -i "${forbidden_pattern}" || true)"
+  if [[ -n "${forbidden_links}" ]]; then
+    echo "${target} links forbidden legacy libraries:" >&2
+    echo "${forbidden_links}" >&2
+    exit 1
+  fi
+done
 
-forbidden_build_refs="$(egrep -R -n -i "${forbidden_pattern}" "${BUILD}/build.ninja" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
+forbidden_build_refs="$(egrep -R -n -i "${forbidden_pattern}" "${BUILD}/build.ninja" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
 if [[ -n "${forbidden_build_refs}" ]]; then
   echo "no-SEAL build graph contains forbidden legacy library references:" >&2
   echo "${forbidden_build_refs}" >&2
   exit 1
 fi
 
-if [[ "${HIPPO_ENABLE_PHANTOM}" == "ON" ]]; then
-  if ! ldd "${demo}" | grep -F 'libPhantom.so' >/dev/null; then
-    echo "HIPPO_ENABLE_PHANTOM=ON but demo_encoder_24layer does not link libPhantom.so" >&2
-    exit 1
-  fi
+forbidden_source_refs="$(egrep -R -n -i \
+  '/SEAL-|include/SEAL|seal[/]seal[.]h|seal_gpu_ckks_backend\.cpp|seal_helpers\.cpp|seal_low_level\.cpp|rlwe_transpose\.cpp|mlwe_transpose\.cpp|blas_ppmm\.cpp' \
+  "${BUILD}/build.ninja" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
+if [[ -n "${forbidden_source_refs}" ]]; then
+  echo "no-SEAL build graph contains forbidden SEAL/OpenBLAS compatibility sources or includes:" >&2
+  echo "${forbidden_source_refs}" >&2
+  exit 1
 fi
+
+if [[ "${HIPPO_ENABLE_PHANTOM}" == "ON" ]]; then
+  for target in "${targets[@]}"; do
+    if ! ldd "${BUILD}/${target}" | grep -F 'libPhantom.so' >/dev/null; then
+      echo "HIPPO_ENABLE_PHANTOM=ON but ${target} does not link libPhantom.so" >&2
+      exit 1
+    fi
+  done
+fi
+
+"${BUILD}/demo_no_seal_linear_modpack_correctness"
 
 echo "Transformer no-SEAL dependency gate passed:"
 echo "  build=${BUILD}"

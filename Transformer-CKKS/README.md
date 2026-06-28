@@ -1,21 +1,28 @@
 # Hippo Transformer-CKKS
 
-`Transformer-CKKS` is the main Hippo implementation for privacy-preserving
-Transformer encoder inference. It connects CKKS matrix multiplication kernels,
-HE approximations for nonlinear operators, and an EzPC/SCI two-party runtime.
+`Transformer-CKKS` is the end-to-end Hippo-GPU Transformer encoder inference
+path. The default build is a no-SEAL, no-OpenBLAS GPU build: CKKS context/key
+material comes from PhantomFHE, encrypted matrix work uses Hippo CUDA kernels
+and cuBLAS, and two-party share conversion uses the Hippo/EzPC-SCI runtime.
 
-The code currently evaluates continuous encoder blocks:
+The inference flow is intentionally kept aligned with the CPU Hippo project in
+`/root/Hippo-main`; the migration changes the FHE/linear-algebra backend, not
+the encoder-stage order.
 
-- `bert-base`, sequence length 64, 12 encoder layers.
-- `bert-base`, sequence length 128, 12 encoder layers.
-- `bert-large`, sequence length 128, 24 encoder layers.
+## Supported Encoder Cases
 
-The current implementation does not yet include embedding lookup, attention
-masking, pooler, or classifier heads.
+```text
+bert-base   seq=64    12 encoder layers
+bert-base   seq=128   12 encoder layers
+bert-large  seq=128   24 encoder layers
+```
 
-## Pipeline
+The current demo evaluates continuous encoder blocks. Embedding lookup,
+attention masks, pooler, and classifier heads are outside this demo path.
 
-Each encoder layer is measured in the following stages:
+## Encoder Pipeline
+
+Each layer runs the same stage order as the CPU implementation:
 
 ```text
 QKV
@@ -30,91 +37,132 @@ FC2
 LayerNorm 2
 ```
 
-High-level data flow:
+Runtime mapping in the GPU build:
 
-- Linear layers use MPC shares at the public API boundary and CKKS/coefficient
-  RLWE internally.
-- `QKV`, `Multi-head attention`, `FC1`, and `FC2` use PT-CT matrix
-  multiplication.
-- `Attention score` and `Attention head` use the CKKS-Matrix SinC/batch-CCMM
-  path.
-- `softmax_euston`, `layernorm_euston`, and `gelu_moai` use HE approximations
-  derived from Euston/MOAI-style nonlinear operators.
-- `coeff-RLWE -> MPC` conversion uses the batched SCI field-to-ring bridge in
-  two-party mode.
+- `QKV`, `FC1`, `FC2`, and `Multi-head attention` use MPC shares at the
+  boundary, GPU coefficient-RLWE internally, CUDA/cuBLAS PT-CT multiplication,
+  Hippo GPU ModPack, and raw GPU-RLWE-to-MPC share refresh.
+- `Attention score` and `Attention head` use the no-SEAL SinC/batch-CCMM path
+  with Phantom-owned context/key material and Hippo GPU key-switch helpers.
+- `softmax_euston`, `layernorm_euston`, and `gelu_moai` run encrypted slot-RLWE
+  approximations through the Phantom/Hippo GPU evaluator bridge.
+- Two-party mode serializes explicit Hippo raw-RLWE payloads and SCI messages;
+  it does not synchronize SEAL objects.
 
 ## Source Layout
 
 ```text
 src/linear/
-  linear_QKV.*              Q/K/V projection.
-  linear_score.*            Attention score K * Q^T.
-  attention_head.*          Softmax * V attention head.
-  multi_head_attention.*    Output projection after attention heads.
-  linear_fc1.*              First FFN layer.
-  linear_fc2.*              Second FFN layer.
-  mpc_types.hpp             Share containers and per-stage stats.
+  linear_QKV.*                    Q/K/V projection.
+  linear_score.*                  Attention score K * Q^T.
+  attention_head.*                Softmax * V attention head.
+  multi_head_attention.*          Output projection after attention heads.
+  linear_fc1.*                    First FFN layer.
+  linear_fc2.*                    Second FFN layer.
+  no_seal_sinc_runtime.*          Shared SinC encryption/CCMM/share bridge.
+  mpc_types.hpp                   Share containers and per-stage stats.
 
 src/nolinear/
-  softmax_euston.*          HE softmax approximation.
-  layernorm_euston.*        HE LayerNorm approximation.
-  gelu_moai.*               HE GELU polynomial approximation.
+  softmax_euston.*                Encrypted softmax approximation.
+  layernorm_euston.*              Encrypted LayerNorm approximation.
+  gelu_moai.*                     Encrypted GELU polynomial approximation.
+  no_seal_gpu_evaluator.hpp       Phantom/Hippo evaluator dispatch.
 
 src/runtime/
-  two_party_runtime.hpp     Alice/Bob socket runtime and SEAL object sync.
-  sci_bridge.hpp            EzPC/SCI field-to-ring bridge.
-  coefficient_bridge.hpp    MPC share <-> coefficient RLWE bridge.
+  no_seal_ckks_runtime.hpp        Phantom/Hippo runtime context and key bundle.
+  gpu_coefficient_bridge.hpp      MPC <-> coefficient-RLWE bridge.
+  gpu_slot_bridge.hpp             MPC <-> slot-RLWE bridge.
+  two_party_runtime.hpp           Alice/Bob socket runtime.
+  sci_bridge.hpp                  EzPC/SCI field-to-ring bridge.
 
 demo/
-  demo_encoder_layer.cpp    Single encoder layer.
-  demo_encoder_24layer.cpp  Continuous multi-layer encoder path.
-  demo_linear_*.cpp         Isolated linear-operator measurements.
-  demo_nolinear_*.cpp       Isolated nonlinear-operator measurements.
+  demo_encoder_24layer.cpp        Continuous multi-layer encoder path.
+  demo_no_seal_operator_smoke.cpp Operator smoke target body.
+  demo_no_seal_linear_modpack_correctness.cpp
+                                  QKV/FC/MHA ModPack correctness gate.
 ```
 
 ## Dependencies
 
-Recommended local layout:
+Default local layout:
 
 ```text
-/root/Project-R-main/local
-    SEAL 4.3 + HEXL.
-/root/Project-R-main/local-seal41-bs
-    patched SEAL 4.1-bs + HEXL 1.2.4.
-/root/Project-R-main/EzPC/SCI/build/install
-    EzPC/SCI libraries for --2pc builds. If EzPC is not included in the clone,
-    fetch https://github.com/mpc-msri/EzPC.git into /root/Project-R-main/EzPC.
+/root/Hippo-GPU-main              This repository.
+/root/phantom-fhe-main            PhantomFHE source tree.
+/root/Hippo-GPU-main/EzPC/SCI/build/install
+                                  EzPC/SCI install prefix for --2pc builds.
 ```
 
-`third_party/SEAL-4.1-bs` is included in the Hippo repository. Build it into
-`local-seal41-bs` before configuring Transformer-CKKS with
-`USE_EUSTON_SEAL_BS=ON`.
+Required system tools:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  build-essential gcc-11 g++-11 cmake ninja-build git pkg-config \
+  libssl-dev libgmp-dev libmpfr-dev \
+  autoconf automake libtool texinfo yasm nasm
+```
+
+CUDA must provide `nvcc` and cuBLAS. On the H800/H100 migration machine, use
+compute capability `90`:
+
+```bash
+export HIPPO_ROOT=/root/Hippo-GPU-main
+export PHANTOM_ROOT=/root/phantom-fhe-main
+export CUDA_BIN=/usr/local/cuda/bin
+export HIPPO_CUDA_ARCHITECTURES=90
+export PATH="$CUDA_BIN:$PATH"
+```
+
+The default GPU build must not find, link, or require SEAL, HEXL, OpenBLAS,
+BLAS, or LAPACK.
 
 ## Build Standalone Mode
 
-Standalone mode is useful for local functional checks. It does not support
-`--2pc`.
+Standalone mode runs one process and does not support `--2pc`.
 
 ```bash
-export HIPPO_ROOT=/root/Project-R-main
 cd "$HIPPO_ROOT/Transformer-CKKS"
 
-cmake -S . -B build -G Ninja \
+cmake -S . -B build-h800-no-seal -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
+  -DCMAKE_CUDA_COMPILER="$CUDA_BIN/nvcc" \
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-11 \
   -DPROJECT_R_ROOT="$HIPPO_ROOT" \
-  -DPROJECT_R_LOCAL_PREFIX="$HIPPO_ROOT/local" \
-  -DEUSTON_SEAL_BS_PREFIX="$HIPPO_ROOT/local-seal41-bs" \
-  -DUSE_EUSTON_SEAL_BS=ON \
+  -DHIPPO_ENABLE_CUDA=ON \
+  -DHIPPO_USE_OPENBLAS=OFF \
+  -DHIPPO_ENABLE_PHANTOM=ON \
+  -DHIPPO_PHANTOM_FHE_ROOT="$PHANTOM_ROOT" \
+  -DHIPPO_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
+  -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
-cmake --build build --target demo_encoder_layer demo_encoder_24layer --parallel 64
+cmake --build build-h800-no-seal \
+  --target demo_encoder_24layer demo_no_seal_linear_modpack_correctness \
+  --parallel 112
 ```
 
-Run BERT-base-128 for 12 continuous encoder layers:
+If PhantomFHE is added as a source subdirectory, the shared library is under
+the build tree:
 
 ```bash
-OMP_NUM_THREADS=64 OPENBLAS_NUM_THREADS=64 \
-./build/demo_encoder_24layer \
+export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-h800-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
+```
+
+Run a one-layer smoke test:
+
+```bash
+./build-h800-no-seal/demo_encoder_24layer \
+  --model=bert-base --seq=64 --layers=1 \
+  --he-threads=32 --mpc-threads=32
+```
+
+Run a full supported configuration:
+
+```bash
+./build-h800-no-seal/demo_encoder_24layer \
   --model=bert-base --seq=128 --layers=12 \
   --he-threads=64 --mpc-threads=32 \
   --hidden-std=1.0 --weight-std=0.02 --share-mask-std=0.003
@@ -122,155 +170,116 @@ OMP_NUM_THREADS=64 OPENBLAS_NUM_THREADS=64 \
 
 ## Build Two-Party Mode
 
-Two-party mode requires EzPC/SCI and must use a separate `build-sci` directory.
+Two-party mode requires EzPC/SCI. The consolidated script can build and verify
+the loopback configuration:
 
 ```bash
-export HIPPO_ROOT=/root/Project-R-main
+cd "$HIPPO_ROOT"
+scripts/verify_h800_transformer_no_seal_sci_loopback.sh
+```
+
+Manual build:
+
+```bash
 cd "$HIPPO_ROOT/Transformer-CKKS"
 
-cmake -S . -B build-sci -G Ninja \
+cmake -S . -B build-h800-no-seal-sci -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
+  -DCMAKE_CUDA_COMPILER="$CUDA_BIN/nvcc" \
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-11 \
   -DPROJECT_R_ROOT="$HIPPO_ROOT" \
-  -DPROJECT_R_LOCAL_PREFIX="$HIPPO_ROOT/local" \
-  -DEUSTON_SEAL_BS_PREFIX="$HIPPO_ROOT/local-seal41-bs" \
-  -DUSE_EUSTON_SEAL_BS=ON \
+  -DHIPPO_ENABLE_CUDA=ON \
+  -DHIPPO_USE_OPENBLAS=OFF \
+  -DHIPPO_ENABLE_PHANTOM=ON \
+  -DHIPPO_PHANTOM_FHE_ROOT="$PHANTOM_ROOT" \
+  -DHIPPO_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
+  -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=ON \
   -DEZPC_ROOT="$HIPPO_ROOT/EzPC" \
   -DSCI_INSTALL_PREFIX="$HIPPO_ROOT/EzPC/SCI/build/install"
 
-cmake --build build-sci --target demo_encoder_layer demo_encoder_24layer --parallel 64
+cmake --build build-h800-no-seal-sci --target demo_encoder_24layer --parallel 112
 ```
 
-If `--2pc` is used with a non-SCI build, the program exits with:
-
-```text
-two-party runtime requires EzPC/SCI support
-```
-
-## Two-Party Execution
-
-Alice is the server and listens first. Bob is the client and connects to Alice.
-The main protocol uses `--port`; the SCI bridge uses `port + 10000`.
-
-Alice:
+Alice is the server; Bob is the client. The SCI bridge uses `port + 10000`.
 
 ```bash
-cd /root/Project-R-main/Transformer-CKKS
-OMP_NUM_THREADS=64 OPENBLAS_NUM_THREADS=64 \
-./build-sci/demo_encoder_24layer \
+# Alice
+./build-h800-no-seal-sci/demo_encoder_24layer \
   --2pc --party=1 --port=18000 \
-  --model=bert-base --seq=128 --layers=12 \
-  --he-threads=64 --mpc-threads=32 \
-  --hidden-std=1.0 --weight-std=0.02 --share-mask-std=0.003
+  --model=bert-base --seq=64 --layers=1 \
+  --he-threads=64 --mpc-threads=32
 ```
 
-Bob:
-
 ```bash
-cd /root/Project-R-main/Transformer-CKKS
-OMP_NUM_THREADS=64 OPENBLAS_NUM_THREADS=64 \
-./build-sci/demo_encoder_24layer \
+# Bob
+./build-h800-no-seal-sci/demo_encoder_24layer \
   --2pc --party=2 --ip=127.0.0.1 --port=18000 \
-  --model=bert-base --seq=128 --layers=12 \
-  --he-threads=64 --mpc-threads=32 \
-  --hidden-std=1.0 --weight-std=0.02 --share-mask-std=0.003
+  --model=bert-base --seq=64 --layers=1 \
+  --he-threads=64 --mpc-threads=32
 ```
 
-For two physical machines, replace `127.0.0.1` with Alice's IP address and open
-both `port` and `port + 10000`.
+For two machines, replace `127.0.0.1` with Alice's IP address and open both
+`port` and `port + 10000`.
 
-## Network Benchmark Script
+## No-SEAL Operator Targets
 
-Run all default Project-R/Hippo Transformer cases:
+The dependency gate builds these operator demos without SEAL/OpenBLAS:
+
+```text
+demo_no_seal_linear_qkv
+demo_no_seal_linear_fc1
+demo_no_seal_linear_fc2
+demo_no_seal_linear_modpack_correctness
+demo_no_seal_linear_score
+demo_no_seal_attention_head
+demo_no_seal_multi_head_attention
+demo_no_seal_softmax_euston
+demo_no_seal_layernorm_euston
+demo_no_seal_gelu_moai
+```
+
+Run the full build/link/source dependency gate:
 
 ```bash
-cd /root/Project-R-main/Transformer-CKKS
-sudo ./run_project_r_all_networks_bert.sh
+cd "$HIPPO_ROOT"
+scripts/verify_h800_transformer_no_seal_dependency_gate.sh
 ```
 
-The script runs these model cases:
-
-```text
-bert_base_seq64     bert-base, seq=64, 12 layers
-bert_base_seq128    bert-base, seq=128, 12 layers
-bert_large_seq128   bert-large, seq=128, 24 layers
-```
-
-and these network cases:
-
-```text
-NONE  no tc qdisc
-LAN   delay 0.25ms, rate 1gbit
-WAN1  delay 2ms,    rate 400mbit
-WAN2  delay 40ms,   rate 400mbit
-WAN3  delay 2ms,    rate 100mbit
-WAN4  delay 40ms,   rate 100mbit
-```
-
-`tc netem delay` is one-way delay on loopback.
-
-Outputs are written to:
-
-```text
-/root/Project-R-main/OUTPUT/project_r_all_networks_<timestamp>/
-```
-
-Key files:
-
-```text
-project_r_all_networks_results.tsv
-project_r_all_networks_stages.tsv
-project_r_all_networks_summary.txt
-driver.log
-run_manifest.txt
-```
-
-## RTT Test Labels
-
-The lower-level runner also supports:
-
-```text
-RTT20  delay 20ms, rate 400mbit
-RTT60  delay 60ms, rate 400mbit
-```
-
-Example:
+Layer sweep:
 
 ```bash
-sudo env \
-  OUTPUT_DIR=/root/Project-R-main/OUTPUT/rtt_test \
-  RUN_NETWORKS="RTT20 RTT60" \
-  RUN_MODELS="bert_base_seq128" \
-  ./run_encoder_multilayer_netbench.sh
+LAYERS_LIST="4 8 12 24" scripts/verify_h800_transformer_no_seal_layer_sweep.sh
 ```
 
-## Threading
+## Profiling
 
-Recommended settings on the evaluation server:
+The ModPack/UA/UB profiling entry point is:
 
-```text
---he-threads=64
---mpc-threads=32
-OMP_NUM_THREADS=64
-OPENBLAS_NUM_THREADS=64
+```bash
+cd "$HIPPO_ROOT"
+scripts/profile_h800_modpack.sh
 ```
 
-HE work runs mainly on Alice. MPC/SCI work is performed by both parties; using
-32 MPC threads per party keeps the two-party run near a combined 64-thread
-budget.
+Recent H800 one-layer `bert-base seq=64` profiling showed the UA all-RNS-towers
+path reducing measured encoder time from about `7875 ms` to `7614 ms`. The
+largest stage deltas were QKV, FC1, and FC2.
 
 ## Output Counters
 
-The two-party logs include:
+The encoder demo reports total time, per-stage time, communication, and error
+metrics. Important fields include:
 
 ```text
-total(measured) ... comm_MB=...
-two_party_socket_comm_MB=... rounds=...
-main_runtime_rounds=...
+total(measured)
+stage=...
+comm_MB=...
+two_party_socket_comm_MB=...
 sci_f2r_rounds=...
-sci_f2r_calls=...
+mse=...
+max_abs=...
 ```
 
-`stage_comm` is logical per-stage accounting. `socket_comm` is measured socket
-traffic in the Hippo runtime. For publication tables, use one metric consistently
-and state which one is reported.
+For comparison tables, keep the same metric definition across CPU and GPU runs.

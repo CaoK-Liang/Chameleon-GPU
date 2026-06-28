@@ -573,7 +573,6 @@ AttentionHeadResult run_bert_large_256_attention_head(
         softmax_transposed_shares, v_transposed_shares);
 }
 
-#if !HIPPO_ENABLE_SEAL_COMPAT
 AttentionHeadConfig bert_large_128_attention_head_config() {
     AttentionHeadConfig config;
     config.sequence_length = 128;
@@ -680,6 +679,5 @@ HostMatrix reference_attention_head_from_transposed_softmax_v(
     }
     return output;
 }
-#endif
 
 }  // namespace transformer_ckks::linear

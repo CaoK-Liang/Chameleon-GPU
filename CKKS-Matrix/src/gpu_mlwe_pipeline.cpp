@@ -85,20 +85,6 @@ std::shared_ptr<gpu::GpuDeviceMlweMatrixCiphertext> require_device_state(
     return upload_mlwe_state_to_device(backend, state);
 }
 
-gpu::GpuDeviceRnsPolynomial rescale_device_coeff_poly_to_next_coeff(
-    const GpuCkksBackend& backend,
-    GpuBackendParmsId parms_id,
-    gpu::GpuDeviceRnsPolynomial coeff_poly) {
-    const GpuBackendParmsId next_parms_id = backend.next_parms_id(parms_id);
-    const auto& current_context = backend.gpu_context(parms_id);
-    const auto& next_context = backend.gpu_context(next_parms_id);
-    gpu::gpu_forward_seal_ntt_inplace(current_context, coeff_poly);
-    auto rescaled = gpu::gpu_rescale_ntt_poly_to_next_device(
-        current_context, coeff_poly);
-    gpu::gpu_inverse_seal_ntt_inplace(next_context, rescaled);
-    return rescaled;
-}
-
 void validate_linear_mlwe_inputs(
     const GpuCkksLevelInfo& level,
     const GpuMlweMatrixCiphertext& state,
@@ -118,6 +104,55 @@ void validate_linear_mlwe_inputs(
         state.cols != shape.ciphertext_cols) {
         throw std::invalid_argument("GPU MLWE PT-CT shape mismatch");
     }
+}
+
+bool same_gpu_context_moduli(
+    const gpu::GpuCkksContext& lhs,
+    const gpu::GpuCkksContext& rhs) {
+    return lhs.poly_modulus_degree == rhs.poly_modulus_degree &&
+           lhs.coeff_moduli == rhs.coeff_moduli;
+}
+
+const gpu::GpuCkksContext& effective_switch_context(
+    const HippoGpuModPackSwitchingKey& key) {
+    return key.switch_context.coeff_moduli.empty()
+               ? key.key_context
+               : key.switch_context;
+}
+
+gpu::GpuDeviceUint64Buffer upload_batched_modpack_switching_keys(
+    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    std::size_t rows_per_ciphertext,
+    std::size_t key_component_count,
+    const gpu::GpuCkksContext& key_context,
+    const gpu::GpuCkksContext& switch_context) {
+    std::size_t total_words = 0;
+    for (std::size_t component = 0; component < rows_per_ciphertext;
+         ++component) {
+        const auto& key = switching_keys[component];
+        if (key.switch_component_count != 1) {
+            throw std::invalid_argument(
+                "GPU MLWE ModPack expects one switching key per MLWE component");
+        }
+        if (key.key_component_count != key_component_count ||
+            !same_gpu_context_moduli(key.key_context, key_context) ||
+            !same_gpu_context_moduli(effective_switch_context(key), switch_context)) {
+            throw std::invalid_argument(
+                "GPU MLWE ModPack switching key contexts do not match");
+        }
+        total_words += key.flattened_key_ntt.size();
+    }
+
+    std::vector<std::uint64_t> flattened_keys;
+    flattened_keys.reserve(total_words);
+    for (std::size_t component = 0; component < rows_per_ciphertext;
+         ++component) {
+        const auto& key = switching_keys[component];
+        flattened_keys.insert(
+            flattened_keys.end(), key.flattened_key_ntt.begin(),
+            key.flattened_key_ntt.end());
+    }
+    return gpu::gpu_upload_u64_buffer(flattened_keys);
 }
 
 }  // namespace
@@ -225,14 +260,11 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
 
     {
         const auto ua_start = std::chrono::steady_clock::now();
-        for (std::size_t tower = 0; tower < current_level.coeff_moduli.size();
-             ++tower) {
-            cuda_ppmm::compute_ua_tower_device_to_device(
-                input_device_state->a_tower_data(tower), encoded_u,
-                reducers[tower], device_products.a_tower_data(tower),
-                shape.plaintext_rows, shape.shared_dim,
-                current_level.poly_modulus_degree);
-        }
+        cuda_ppmm::compute_ua_all_towers_device_to_device(
+            input_device_state->a_data(), encoded_u, reducers,
+            device_products.a_data(), current_level.coeff_moduli.size(),
+            shape.plaintext_rows, shape.shared_dim,
+            current_level.poly_modulus_degree);
         const long long micros = elapsed_micros(ua_start);
         if (timings != nullptr) {
             timings->ua_micros = micros;
@@ -259,25 +291,12 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
     }
     const std::size_t strip_count = result.rows / rows_per_ciphertext;
     const auto rescale_start = std::chrono::steady_clock::now();
+    const auto& current_gpu_context = backend.gpu_context(state.parms_id);
+    const auto& next_gpu_context = backend.gpu_context(next_parms_id);
     for (std::size_t strip = 0; strip < strip_count; ++strip) {
-        auto b_coeff = gpu::gpu_pack_mlwe_b_strip_to_device_coeff_poly(
-            device_products, strip, rows_per_ciphertext);
-        auto b_rescaled = rescale_device_coeff_poly_to_next_coeff(
-            backend, state.parms_id, std::move(b_coeff));
-        gpu::gpu_unpack_device_coeff_poly_to_mlwe_b_strip(
-            b_rescaled, *result.device_state, strip, rows_per_ciphertext);
-
-        for (std::size_t component = 0; component < rows_per_ciphertext;
-             ++component) {
-            auto a_coeff =
-                gpu::gpu_pack_mlwe_a_component_strip_to_device_coeff_poly(
-                    device_products, component, strip, rows_per_ciphertext);
-            auto a_rescaled = rescale_device_coeff_poly_to_next_coeff(
-                backend, state.parms_id, std::move(a_coeff));
-            gpu::gpu_unpack_device_coeff_poly_to_mlwe_a_component_strip(
-                a_rescaled, *result.device_state, component, strip,
-                rows_per_ciphertext);
-        }
+        gpu::gpu_rescale_mlwe_strip_to_next_batched_into(
+            current_gpu_context, next_gpu_context, device_products,
+            *result.device_state, strip, rows_per_ciphertext);
     }
 
     const long long rescale_micros = elapsed_micros(rescale_start);
@@ -311,6 +330,17 @@ GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
     const std::size_t strip_count = state.rows / rows_per_ciphertext;
     const auto device_state = require_device_state(backend, state, true);
     const auto& gpu_context = backend.gpu_context(state.parms_id);
+    const auto& first_key = switching_keys.front();
+    if (first_key.switch_component_count != 1) {
+        throw std::invalid_argument(
+            "GPU MLWE ModPack expects one switching key per MLWE component");
+    }
+    const std::size_t key_component_count = first_key.key_component_count;
+    const auto& key_context = first_key.key_context;
+    const auto& switch_context = effective_switch_context(first_key);
+    auto batched_switching_keys = upload_batched_modpack_switching_keys(
+        switching_keys, rows_per_ciphertext, key_component_count,
+        key_context, switch_context);
 
     GpuPackedRlweCiphertexts packed;
     packed.parms_id = state.parms_id;
@@ -319,27 +349,19 @@ GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
 
     const auto pack_start = std::chrono::steady_clock::now();
     for (std::size_t strip = 0; strip < strip_count; ++strip) {
-        gpu::GpuDeviceRnsPolynomial b_ntt_device;
         gpu::GpuDeviceRlweCiphertext device_accumulator;
-        gpu::GpuDeviceRlweCiphertext component_ntts;
+        gpu::GpuDeviceRlweCiphertext strip_ntts;
 
-        gpu::gpu_pack_mlwe_b_strip_to_device_coeff_poly_into(
-            *device_state, strip, rows_per_ciphertext, b_ntt_device);
-        gpu::gpu_forward_seal_ntt_inplace(gpu_context, b_ntt_device);
-        gpu::gpu_reset_rlwe_accumulator_from_c0_ntt(
-            b_ntt_device, device_accumulator, 2, state.scale);
-        gpu::gpu_pack_mlwe_a_strip_components_to_device_ntt_batch_into(
+        gpu::gpu_pack_mlwe_strip_to_device_ntt_batch_into(
             gpu_context, *device_state, strip, rows_per_ciphertext,
-            component_ntts);
-
-        for (std::size_t component = 0; component < rows_per_ciphertext;
-             ++component) {
-            auto target =
-                gpu::gpu_extract_rlwe_components(component_ntts, component, 1);
-            gpu::gpu_keyswitch_rlwe_components_ntt_inplace(
-                gpu_context, switching_keys[component], target,
-                device_accumulator);
-        }
+            strip_ntts);
+        gpu::gpu_reset_rlwe_accumulator_from_component_ntt(
+            strip_ntts, 0, device_accumulator, key_component_count,
+            state.scale);
+        gpu::gpu_keyswitch_batched_accumulate_device(
+            gpu_context, key_context, switch_context, strip_ntts,
+            1, batched_switching_keys, device_accumulator,
+            rows_per_ciphertext, key_component_count);
 
         auto cloned = gpu::gpu_clone_rlwe_ciphertext(device_accumulator);
         packed.ciphertexts[strip] =

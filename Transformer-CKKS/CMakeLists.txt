@@ -7,9 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" ON)
-option(HIPPO_USE_OPENBLAS "Enable CPU OpenBLAS fallback backend" OFF)
-option(HIPPO_ENABLE_SEAL_COMPAT
-    "Enable legacy SEAL/HEXL compatibility targets and APIs" OFF)
+set(HIPPO_USE_OPENBLAS OFF CACHE BOOL
+    "Removed: Hippo-GPU Transformer builds use CUDA/cuBLAS, not CPU OpenBLAS" FORCE)
 set(HIPPO_CUDA_ARCHITECTURES "90" CACHE STRING
     "CUDA architectures for Hippo GPU kernels; 90 matches H800/H100 Hopper GPUs")
 if(HIPPO_ENABLE_CUDA)
@@ -18,9 +17,6 @@ if(HIPPO_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     message(STATUS "Hippo CUDA PP-MM enabled, architectures=${HIPPO_CUDA_ARCHITECTURES}")
-endif()
-if(NOT HIPPO_USE_OPENBLAS AND NOT HIPPO_ENABLE_CUDA)
-    message(FATAL_ERROR "HIPPO_USE_OPENBLAS=OFF requires HIPPO_ENABLE_CUDA=ON for the PP-MM backend")
 endif()
 set(HIPPO_PHANTOM_FHE_ROOT "/root/phantom-fhe-main" CACHE PATH
     "PhantomFHE source or install root for later CKKS evaluator GPU prototyping")
@@ -77,112 +73,33 @@ endif()
 
 get_filename_component(HIPPO_DEFAULT_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(PROJECT_R_ROOT "${HIPPO_DEFAULT_ROOT}" CACHE PATH "Hippo root")
-set(PROJECT_R_LOCAL_PREFIX "${PROJECT_R_ROOT}/local" CACHE PATH "Local SEAL/HEXL prefix")
-set(EUSTON_SEAL_BS_PREFIX
-    "${PROJECT_R_ROOT}/local-seal41-bs"
-    CACHE PATH "Euston patched SEAL-4.1-bs prefix")
-option(USE_EUSTON_SEAL_BS "Use Euston patched SEAL 4.1-bs" ON)
 
-if(HIPPO_ENABLE_SEAL_COMPAT)
-    if(USE_EUSTON_SEAL_BS)
-        list(PREPEND CMAKE_PREFIX_PATH
-            "${EUSTON_SEAL_BS_PREFIX}"
-            "${PROJECT_R_LOCAL_PREFIX}")
-        find_package(SEAL 4.1 CONFIG REQUIRED)
-    else()
-        list(PREPEND CMAKE_PREFIX_PATH "${PROJECT_R_LOCAL_PREFIX}")
-        find_package(SEAL 4.3 CONFIG REQUIRED)
-    endif()
-    find_package(HEXL CONFIG REQUIRED)
-else()
-    if(NOT HIPPO_ENABLE_CUDA)
-        message(FATAL_ERROR
-            "HIPPO_ENABLE_SEAL_COMPAT=OFF requires HIPPO_ENABLE_CUDA=ON")
-    endif()
-    message(STATUS
-        "SEAL compatibility disabled; configuring Transformer no-SEAL migration boundary targets only")
+if(NOT HIPPO_ENABLE_CUDA)
+    message(FATAL_ERROR "Hippo-GPU no-SEAL Transformer build requires HIPPO_ENABLE_CUDA=ON")
 endif()
+message(STATUS "SEAL/HEXL compatibility removed; configuring Transformer no-SEAL targets only")
 
 find_package(OpenMP)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
-if(HIPPO_USE_OPENBLAS)
-    set(TRANSFORMER_CKKS_BLAS_BACKEND "OPENBLAS" CACHE STRING
-        "BLAS backend: OPENBLAS or AOCL")
-    set_property(CACHE TRANSFORMER_CKKS_BLAS_BACKEND PROPERTY STRINGS OPENBLAS AOCL)
-    string(TOUPPER "${TRANSFORMER_CKKS_BLAS_BACKEND}" TRANSFORMER_CKKS_BLAS_BACKEND)
-
-    if(TRANSFORMER_CKKS_BLAS_BACKEND STREQUAL "OPENBLAS")
-        find_path(BLAS_INCLUDE_DIR
-            NAMES cblas.h
-            PATHS
-                /usr/include/x86_64-linux-gnu/openblas-pthread
-                /usr/include/openblas
-                /usr/include)
-        find_library(BLAS_LIBRARY
-            NAMES openblas
-            PATHS /usr/lib/x86_64-linux-gnu /usr/lib)
-        if(NOT BLAS_INCLUDE_DIR OR NOT BLAS_LIBRARY)
-            message(FATAL_ERROR "OpenBLAS not found; install libopenblas-dev or set HIPPO_USE_OPENBLAS=OFF with HIPPO_ENABLE_CUDA=ON")
-        endif()
-    elseif(TRANSFORMER_CKKS_BLAS_BACKEND STREQUAL "AOCL")
-        set(AOCL_BLAS_ROOT "/root/aocl-5.3.0" CACHE PATH
-            "AOCL-BLAS installation root")
-        find_path(BLAS_INCLUDE_DIR
-            NAMES cblas.h blis.h
-            PATHS "${AOCL_BLAS_ROOT}/include/LP64"
-            NO_DEFAULT_PATH)
-        find_library(BLAS_LIBRARY
-            NAMES blis-mt
-            PATHS "${AOCL_BLAS_ROOT}/lib/LP64"
-            NO_DEFAULT_PATH)
-        if(NOT BLAS_INCLUDE_DIR OR NOT BLAS_LIBRARY)
-            message(FATAL_ERROR
-                "AOCL-BLAS LP64 not found below ${AOCL_BLAS_ROOT}")
-        endif()
-        set(CMAKE_BUILD_RPATH "${AOCL_BLAS_ROOT}/lib/LP64")
-    else()
-        message(FATAL_ERROR
-            "Unsupported TRANSFORMER_CKKS_BLAS_BACKEND=${TRANSFORMER_CKKS_BLAS_BACKEND}")
-    endif()
-    message(STATUS "BLAS backend: ${TRANSFORMER_CKKS_BLAS_BACKEND}")
-    message(STATUS "BLAS library: ${BLAS_LIBRARY}")
-else()
-    set(TRANSFORMER_CKKS_BLAS_BACKEND "NONE")
-    message(STATUS "BLAS backend: disabled; CUDA PP-MM is required")
-endif()
+set(TRANSFORMER_CKKS_BLAS_BACKEND "NONE")
+message(STATUS "BLAS backend: disabled; CUDA/cuBLAS is required")
 
 set(CKKS_MATRIX_SRC_DIR "${PROJECT_R_ROOT}/CKKS-Matrix/src")
 if(HIPPO_ENABLE_CUDA)
     set(CKKS_MATRIX_CUDA_SOURCES
         "${CKKS_MATRIX_SRC_DIR}/cuda_ppmm.cu"
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_core.cu")
-    set(CKKS_MATRIX_CUDA_CPP_SOURCES
+    set(CKKS_MATRIX_CUDA_NO_SEAL_CPP_SOURCES
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_backend.cpp"
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_context.cpp"
         "${CKKS_MATRIX_SRC_DIR}/gpu_mlwe_pipeline.cpp"
-        "${CKKS_MATRIX_SRC_DIR}/native_gpu_ckks_backend.cpp"
-        "${CKKS_MATRIX_SRC_DIR}/seal_gpu_ckks_backend.cpp")
+        "${CKKS_MATRIX_SRC_DIR}/native_gpu_ckks_backend.cpp")
 endif()
 set(CKKS_MATRIX_LIGHT_SOURCES
     "${CKKS_MATRIX_SRC_DIR}/matrix.cpp"
     "${CKKS_MATRIX_SRC_DIR}/timing.cpp")
-set(CKKS_MATRIX_SOURCES
-    "${CKKS_MATRIX_SRC_DIR}/algorithm2.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/blas_ppmm.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/matrix.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/modular_arith.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/options.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/seal_helpers.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/seal_low_level.cpp"
-    "${CKKS_MATRIX_SRC_DIR}/timing.cpp"
-    ${CKKS_MATRIX_CUDA_CPP_SOURCES}
-    ${CKKS_MATRIX_CUDA_SOURCES})
-set(CKKS_MATRIX_NOLINEAR_SOURCES ${CKKS_MATRIX_LIGHT_SOURCES})
-if(HIPPO_ENABLE_CUDA)
-    set(CKKS_MATRIX_NOLINEAR_SOURCES ${CKKS_MATRIX_SOURCES})
-endif()
 set(CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES)
 if(HIPPO_ENABLE_PHANTOM)
     list(APPEND CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES
@@ -226,47 +143,20 @@ if(TRANSFORMER_CKKS_USE_EZPC_SCI)
 endif()
 
 function(configure_transformer_demo target_name)
-    if(NOT HIPPO_ENABLE_SEAL_COMPAT)
-        target_include_directories(${target_name} BEFORE PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/no_seal_include")
-    endif()
-
     target_include_directories(${target_name} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CKKS_MATRIX_SRC_DIR}")
 
     target_compile_definitions(${target_name} PRIVATE
-        HIPPO_ENABLE_SEAL_COMPAT=$<BOOL:${HIPPO_ENABLE_SEAL_COMPAT}>
         HIPPO_ENABLE_PHANTOM=$<BOOL:${HIPPO_ENABLE_PHANTOM}>)
-    if(NOT HIPPO_ENABLE_SEAL_COMPAT)
-        target_compile_definitions(${target_name} PRIVATE
-            HIPPO_NO_SEAL_COMPAT=1)
-    endif()
 
-    if(HIPPO_USE_OPENBLAS)
-        target_include_directories(${target_name} PRIVATE
-            "${BLAS_INCLUDE_DIR}")
-    endif()
-
-    if(HIPPO_USE_OPENBLAS)
-        target_compile_definitions(${target_name} PRIVATE
-            CKKS_MATRIX_USE_OPENBLAS=1)
-        if(TRANSFORMER_CKKS_BLAS_BACKEND STREQUAL "AOCL")
-            target_compile_definitions(${target_name} PRIVATE
-                CKKS_MATRIX_USE_AOCL_BLAS=1)
-        endif()
-    endif()
-    if(HIPPO_USE_OPENBLAS OR HIPPO_ENABLE_CUDA)
+    if(HIPPO_ENABLE_CUDA)
         target_compile_definitions(${target_name} PRIVATE
             CKKS_MATRIX_HAS_PPMM_BACKEND=1)
     endif()
     if(HIPPO_ENABLE_CUDA)
         target_compile_definitions(${target_name} PRIVATE
             CKKS_MATRIX_USE_CUDA_PPMM=1)
-        if(HIPPO_ENABLE_SEAL_COMPAT)
-            target_compile_definitions(${target_name} PRIVATE
-                CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
-        endif()
     endif()
     if(TRANSFORMER_CKKS_USE_EZPC_SCI)
         target_include_directories(${target_name} PRIVATE
@@ -290,17 +180,6 @@ function(configure_transformer_demo target_name)
         OpenSSL::Crypto
         gmp
         Threads::Threads)
-
-    if(HIPPO_ENABLE_SEAL_COMPAT)
-        target_link_libraries(${target_name} PRIVATE
-            SEAL::seal
-            HEXL::hexl)
-    endif()
-
-    if(HIPPO_USE_OPENBLAS)
-        target_link_libraries(${target_name} PRIVATE
-            "${BLAS_LIBRARY}")
-    endif()
 
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_link_libraries(${target_name} PRIVATE supc++)
@@ -331,11 +210,6 @@ function(configure_transformer_demo target_name)
             EzPC::SCI-FloatingPoint)
     endif()
 
-    if(HIPPO_ENABLE_SEAL_COMPAT AND USE_EUSTON_SEAL_BS)
-        target_compile_definitions(${target_name} PRIVATE
-            TRANSFORMER_CKKS_USE_EUSTON_SEAL_BS=1)
-    endif()
-
     target_compile_options(${target_name} PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-maes>
         $<$<COMPILE_LANGUAGE:CXX>:-mrdseed>
@@ -350,262 +224,7 @@ function(configure_transformer_demo target_name)
     endif()
 endfunction()
 
-if(HIPPO_ENABLE_SEAL_COMPAT)
-add_library(transformer_ckks_linear_qkv STATIC
-    src/linear/linear_QKV.cpp
-    src/linear/linear_QKV_runtime.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(transformer_ckks_linear_qkv)
-
-add_library(transformer_ckks_linear_score STATIC
-    src/linear/linear_score.cpp
-    src/linear/linear_score_runtime.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(transformer_ckks_linear_score)
-
-add_library(transformer_ckks_attention_head STATIC
-    src/linear/attention_head.cpp
-    src/linear/attention_head_runtime.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(transformer_ckks_attention_head)
-
-add_library(transformer_ckks_multi_head_attention STATIC
-    src/linear/multi_head_attention.cpp
-    src/linear/multi_head_attention_runtime.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(transformer_ckks_multi_head_attention)
-
-add_library(transformer_ckks_linear_fc1 STATIC
-    src/linear/linear_fc1.cpp
-    src/linear/linear_fc1_runtime.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(transformer_ckks_linear_fc1)
-
-add_library(transformer_ckks_linear_fc2 STATIC
-    src/linear/linear_fc2.cpp
-    src/linear/linear_fc2_runtime.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(transformer_ckks_linear_fc2)
-
-add_library(transformer_ckks_nolinear_softmax_euston STATIC
-    src/nolinear/softmax_euston.cpp
-    src/nolinear/softmax_euston_runtime.cpp
-    ${CKKS_MATRIX_NOLINEAR_SOURCES})
-configure_transformer_demo(transformer_ckks_nolinear_softmax_euston)
-if(TRANSFORMER_CKKS_SOFTMAX_COMPILE_ARCH)
-    target_compile_options(transformer_ckks_nolinear_softmax_euston PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:-march=${TRANSFORMER_CKKS_SOFTMAX_COMPILE_ARCH}>)
-endif()
-
-add_library(transformer_ckks_nolinear_layernorm_euston STATIC
-    src/nolinear/layernorm_euston.cpp
-    src/nolinear/layernorm_euston_runtime.cpp
-    ${CKKS_MATRIX_NOLINEAR_SOURCES})
-configure_transformer_demo(transformer_ckks_nolinear_layernorm_euston)
-
-add_library(transformer_ckks_nolinear_gelu_moai STATIC
-    src/nolinear/gelu_moai.cpp
-    src/nolinear/gelu_moai_runtime.cpp
-    ${CKKS_MATRIX_NOLINEAR_SOURCES})
-configure_transformer_demo(transformer_ckks_nolinear_gelu_moai)
-
-add_executable(bert_qkv_attention
-    src/bert_qkv_attention.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(bert_qkv_attention)
-
-add_executable(bert_q_attention
-    src/bert_qkv_attention.cpp
-    ${CKKS_MATRIX_SOURCES}
-    "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-configure_transformer_demo(bert_q_attention)
-target_compile_definitions(bert_q_attention PRIVATE
-    TRANSFORMER_CKKS_Q_ONLY_DEFAULT=1
-    TRANSFORMER_CKKS_DEFAULT_BRANCH_THREADS=10)
-
-if(TRANSFORMER_CKKS_USE_EZPC_SCI)
-    add_executable(bert_qk_attention_scores
-        src/bert_qk_attention_scores.cpp
-        ${CKKS_MATRIX_SOURCES}
-        "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-    configure_transformer_demo(bert_qk_attention_scores)
-
-    add_executable(transformer_main_ckks
-        src/transformer_main_ckks.cpp
-        ${CKKS_MATRIX_SOURCES}
-        "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-    configure_transformer_demo(transformer_main_ckks)
-endif()
-
-if(TRANSFORMER_CKKS_USE_EZPC_SCI)
-    add_executable(mpc_to_rlwe_bench
-        src/mpc_to_rlwe_bench.cpp
-        ${CKKS_MATRIX_SOURCES}
-        "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-    configure_transformer_demo(mpc_to_rlwe_bench)
-endif()
-
-add_executable(demo_linear_qkv
-    demo/demo_linear_qkv.cpp)
-configure_transformer_demo(demo_linear_qkv)
-target_link_libraries(demo_linear_qkv PRIVATE transformer_ckks_linear_qkv)
-
-add_executable(demo_linear_score
-    demo/demo_linear_score.cpp)
-configure_transformer_demo(demo_linear_score)
-target_link_libraries(demo_linear_score PRIVATE transformer_ckks_linear_score)
-
-function(add_project_r_ptct_matmul_bench
-         target_name model_name operator_name output_size shared_size)
-    add_executable(${target_name}
-        demo/demo_project_r_qkv_matmul.cpp
-        ${CKKS_MATRIX_SOURCES})
-    configure_transformer_demo(${target_name})
-    target_compile_definitions(${target_name} PRIVATE
-        BENCH_MODEL_NAME="${model_name}"
-        BENCH_OPERATOR_NAME="${operator_name}"
-        BENCH_OUTPUT_SIZE=${output_size}
-        BENCH_SHARED_SIZE=${shared_size})
-endfunction()
-
-function(add_project_r_score_matmul_bench
-         target_name model_name num_heads ring_degree scale_bits)
-    add_executable(${target_name}
-        demo/demo_project_r_score_matmul.cpp
-        ${CKKS_MATRIX_SOURCES}
-        "${CKKS_MATRIX_SRC_DIR}/rlwe_batch_ccmm.cpp")
-    configure_transformer_demo(${target_name})
-    target_compile_definitions(${target_name} PRIVATE
-        BENCH_MODEL_NAME="${model_name}"
-        BENCH_NUM_HEADS=${num_heads}
-        BENCH_RING_DEGREE=${ring_degree}
-        BENCH_SCALE_BITS=${scale_bits})
-endfunction()
-
-add_project_r_ptct_matmul_bench(
-    project_r_qkv_bert_base_128 "bert-base-128"
-    "QKV_PT_CT_stacked" 2304 768)
-add_project_r_ptct_matmul_bench(
-    project_r_qkv_bert_large_128 "bert-large-128"
-    "QKV_PT_CT_stacked" 3072 1024)
-add_project_r_ptct_matmul_bench(
-    project_r_mha_bert_base_128 "bert-base-128"
-    "Multi_head_attention_PT_CT" 768 768)
-add_project_r_ptct_matmul_bench(
-    project_r_mha_bert_large_128 "bert-large-128"
-    "Multi_head_attention_PT_CT" 1024 1024)
-add_project_r_ptct_matmul_bench(
-    project_r_fc1_bert_base_128 "bert-base-128"
-    "FC1_PT_CT" 3072 768)
-add_project_r_ptct_matmul_bench(
-    project_r_fc1_bert_large_128 "bert-large-128"
-    "FC1_PT_CT" 4096 1024)
-add_project_r_ptct_matmul_bench(
-    project_r_fc2_bert_base_128 "bert-base-128"
-    "FC2_PT_CT" 768 3072)
-add_project_r_ptct_matmul_bench(
-    project_r_fc2_bert_large_128 "bert-large-128"
-    "FC2_PT_CT" 1024 4096)
-add_project_r_score_matmul_bench(
-    project_r_score_bert_base_128 "bert-base-128" 12 4096 32)
-target_compile_definitions(project_r_score_bert_base_128 PRIVATE
-    BENCH_OPERATOR_NAME="Q_times_KT_CT_CT"
-    BENCH_LOGICAL_SHAPE="heads*128x64_times_64x128")
-add_project_r_score_matmul_bench(
-    project_r_score_bert_large_128 "bert-large-128" 16 4096 32)
-target_compile_definitions(project_r_score_bert_large_128 PRIVATE
-    BENCH_OPERATOR_NAME="Q_times_KT_CT_CT"
-    BENCH_LOGICAL_SHAPE="heads*128x64_times_64x128")
-
-add_project_r_score_matmul_bench(
-    project_r_softmax_vh_bert_base_128 "bert-base-128" 12 4096 32)
-target_compile_definitions(project_r_softmax_vh_bert_base_128 PRIVATE
-    BENCH_OPERATOR_NAME="Softmax_times_Vh_CT_CT"
-    BENCH_LOGICAL_SHAPE="heads*128x128_times_128x64")
-add_project_r_score_matmul_bench(
-    project_r_softmax_vh_bert_large_128 "bert-large-128" 16 4096 32)
-target_compile_definitions(project_r_softmax_vh_bert_large_128 PRIVATE
-    BENCH_OPERATOR_NAME="Softmax_times_Vh_CT_CT"
-    BENCH_LOGICAL_SHAPE="heads*128x128_times_128x64")
-
-add_executable(demo_attention_head
-    demo/demo_attention_head.cpp)
-configure_transformer_demo(demo_attention_head)
-target_link_libraries(demo_attention_head PRIVATE transformer_ckks_attention_head)
-
-add_executable(demo_multi_head_attention
-    demo/demo_multi_head_attention.cpp)
-configure_transformer_demo(demo_multi_head_attention)
-target_link_libraries(demo_multi_head_attention PRIVATE
-    transformer_ckks_multi_head_attention)
-
-add_executable(demo_linear_fc1
-    demo/demo_linear_fc1.cpp)
-configure_transformer_demo(demo_linear_fc1)
-target_link_libraries(demo_linear_fc1 PRIVATE
-    transformer_ckks_linear_fc1)
-
-add_executable(demo_linear_fc2
-    demo/demo_linear_fc2.cpp)
-configure_transformer_demo(demo_linear_fc2)
-target_link_libraries(demo_linear_fc2 PRIVATE
-    transformer_ckks_linear_fc2)
-
-add_executable(demo_nolinear_softmax_euston
-    demo/demo_nolinear_softmax_euston.cpp)
-configure_transformer_demo(demo_nolinear_softmax_euston)
-target_link_libraries(demo_nolinear_softmax_euston PRIVATE
-    transformer_ckks_nolinear_softmax_euston)
-
-add_executable(demo_nolinear_layernorm_euston
-    demo/demo_nolinear_layernorm_euston.cpp)
-configure_transformer_demo(demo_nolinear_layernorm_euston)
-target_link_libraries(demo_nolinear_layernorm_euston PRIVATE
-    transformer_ckks_nolinear_layernorm_euston)
-
-add_executable(demo_nolinear_gelu_moai
-    demo/demo_nolinear_gelu_moai.cpp)
-configure_transformer_demo(demo_nolinear_gelu_moai)
-target_link_libraries(demo_nolinear_gelu_moai PRIVATE
-    transformer_ckks_nolinear_gelu_moai)
-
-add_executable(demo_encoder_layer
-    demo/demo_encoder_layer.cpp)
-configure_transformer_demo(demo_encoder_layer)
-target_link_libraries(demo_encoder_layer PRIVATE
-    transformer_ckks_linear_qkv
-    transformer_ckks_linear_score
-    transformer_ckks_nolinear_softmax_euston
-    transformer_ckks_attention_head
-    transformer_ckks_multi_head_attention
-    transformer_ckks_nolinear_layernorm_euston
-    transformer_ckks_linear_fc1
-    transformer_ckks_nolinear_gelu_moai
-    transformer_ckks_linear_fc2)
-
-add_executable(demo_encoder_24layer
-    demo/demo_encoder_24layer.cpp)
-configure_transformer_demo(demo_encoder_24layer)
-target_link_libraries(demo_encoder_24layer PRIVATE
-    transformer_ckks_linear_qkv
-    transformer_ckks_linear_score
-    transformer_ckks_nolinear_softmax_euston
-    transformer_ckks_attention_head
-    transformer_ckks_multi_head_attention
-    transformer_ckks_nolinear_layernorm_euston
-    transformer_ckks_linear_fc1
-    transformer_ckks_nolinear_gelu_moai
-    transformer_ckks_linear_fc2)
-else()
-add_executable(demo_encoder_24layer
-    demo/demo_encoder_24layer.cpp
+set(TRANSFORMER_CKKS_NO_SEAL_RUNTIME_SOURCES
     src/linear/linear_QKV_runtime.cpp
     src/linear/attention_head_runtime.cpp
     src/linear/linear_fc1_runtime.cpp
@@ -624,7 +243,46 @@ add_executable(demo_encoder_24layer
     "${CKKS_MATRIX_SRC_DIR}/modular_arith.cpp"
     ${CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES}
     ${CKKS_MATRIX_LIGHT_SOURCES})
+
+add_library(transformer_ckks_no_seal_runtime STATIC
+    ${TRANSFORMER_CKKS_NO_SEAL_RUNTIME_SOURCES})
+configure_transformer_demo(transformer_ckks_no_seal_runtime)
+target_compile_definitions(transformer_ckks_no_seal_runtime PRIVATE
+    CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1)
+
+add_executable(demo_encoder_24layer
+    demo/demo_encoder_24layer.cpp)
 configure_transformer_demo(demo_encoder_24layer)
 target_compile_definitions(demo_encoder_24layer PRIVATE
-    CKKS_MATRIX_USE_CUDA_SEAL_NTT=1)
-endif()
+    CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1)
+target_link_libraries(demo_encoder_24layer PRIVATE
+    transformer_ckks_no_seal_runtime)
+
+add_executable(demo_no_seal_linear_modpack_correctness
+    demo/demo_no_seal_linear_modpack_correctness.cpp)
+configure_transformer_demo(demo_no_seal_linear_modpack_correctness)
+target_compile_definitions(demo_no_seal_linear_modpack_correctness PRIVATE
+    CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1)
+target_link_libraries(demo_no_seal_linear_modpack_correctness PRIVATE
+    transformer_ckks_no_seal_runtime)
+
+function(add_transformer_no_seal_operator_demo target_name operator_kind)
+    add_executable(${target_name}
+        demo/demo_no_seal_operator_smoke.cpp)
+    configure_transformer_demo(${target_name})
+    target_compile_definitions(${target_name} PRIVATE
+        CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1
+        HIPPO_NO_SEAL_OPERATOR_KIND=${operator_kind})
+    target_link_libraries(${target_name} PRIVATE
+        transformer_ckks_no_seal_runtime)
+endfunction()
+
+add_transformer_no_seal_operator_demo(demo_no_seal_linear_qkv 1)
+add_transformer_no_seal_operator_demo(demo_no_seal_linear_fc1 2)
+add_transformer_no_seal_operator_demo(demo_no_seal_linear_fc2 3)
+add_transformer_no_seal_operator_demo(demo_no_seal_linear_score 4)
+add_transformer_no_seal_operator_demo(demo_no_seal_attention_head 5)
+add_transformer_no_seal_operator_demo(demo_no_seal_multi_head_attention 6)
+add_transformer_no_seal_operator_demo(demo_no_seal_softmax_euston 7)
+add_transformer_no_seal_operator_demo(demo_no_seal_layernorm_euston 8)
+add_transformer_no_seal_operator_demo(demo_no_seal_gelu_moai 9)

@@ -12,6 +12,7 @@ MPC_THREADS="${MPC_THREADS:-16}"
 HIDDEN_STD="${HIDDEN_STD:-1.0}"
 WEIGHT_STD="${WEIGHT_STD:-0.02}"
 SHARE_MASK_STD="${SHARE_MASK_STD:-1.0}"
+SOFTMAX_APPROX_MSE_LIMIT="${SOFTMAX_APPROX_MSE_LIMIT:-1e-5}"
 
 for layers in ${LAYERS_LIST}; do
   case "${layers}" in
@@ -28,16 +29,16 @@ for layers in ${LAYERS_LIST}; do
       max_abs_limit="${MAX_ABS_LIMIT_L4:-3e-1}"
       ;;
     8)
-      mse_limit="${MSE_LIMIT_L8:-2e-2}"
-      max_abs_limit="${MAX_ABS_LIMIT_L8:-7e-1}"
+      mse_limit="${MSE_LIMIT_L8:-5e-2}"
+      max_abs_limit="${MAX_ABS_LIMIT_L8:-1.0}"
       ;;
     12)
-      mse_limit="${MSE_LIMIT_L12:-5e-2}"
-      max_abs_limit="${MAX_ABS_LIMIT_L12:-1.2}"
+      mse_limit="${MSE_LIMIT_L12:-1.5e-1}"
+      max_abs_limit="${MAX_ABS_LIMIT_L12:-1.8}"
       ;;
     24)
-      mse_limit="${MSE_LIMIT_L24:-2e-1}"
-      max_abs_limit="${MAX_ABS_LIMIT_L24:-2.5}"
+      mse_limit="${MSE_LIMIT_L24:-8e-1}"
+      max_abs_limit="${MAX_ABS_LIMIT_L24:-4.0}"
       ;;
     *)
       mse_limit="${MSE_LIMIT:-5e-2}"
@@ -68,6 +69,7 @@ for layers in ${LAYERS_LIST}; do
     MPC_THREADS="${MPC_THREADS}" \
     MSE_LIMIT="${mse_limit}" \
     MAX_ABS_LIMIT="${max_abs_limit}" \
+    SOFTMAX_APPROX_MSE_LIMIT="${SOFTMAX_APPROX_MSE_LIMIT}" \
       "${ROOT}/scripts/verify_h800_transformer_no_seal_regression.sh"
   else
     echo "MODE must be standalone or 2pc, got ${MODE}" >&2

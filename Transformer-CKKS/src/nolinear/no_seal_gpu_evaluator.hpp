@@ -1,18 +1,54 @@
 #pragma once
 
 #include "gpu_rlwe_pipeline.hpp"
+#if HIPPO_ENABLE_PHANTOM
+#include "phantom_gpu_ckks_backend.hpp"
+#endif
 
 #include <algorithm>
+#include <cctype>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace transformer_ckks::nolinear::no_seal_eval {
+
+inline bool env_enabled_or_default(const char* name, bool default_value) {
+    const char* env = std::getenv(name);
+    if (env == nullptr) {
+        return default_value;
+    }
+    std::string value(env);
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    return !(value == "0" || value == "false" ||
+             value == "off" || value == "no");
+}
+
+#if HIPPO_ENABLE_PHANTOM
+inline const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*
+phantom_backend_or_null(const ckks_matrix::GpuCkksBackend& backend) {
+    if (!env_enabled_or_default("HIPPO_PHANTOM_EVALUATOR", true)) {
+        return nullptr;
+    }
+    return dynamic_cast<
+        const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*>(&backend);
+}
+#else
+inline const void* phantom_backend_or_null(
+    const ckks_matrix::GpuCkksBackend&) {
+    return nullptr;
+}
+#endif
 
 inline std::uint32_t reverse_bits_u32(std::uint32_t value, int bit_count) {
     std::uint32_t result = 0;
@@ -187,6 +223,11 @@ inline ckks_matrix::GpuPackedRlweCiphertexts add(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
+        return phantom_backend->add_ciphertexts(lhs, rhs);
+    }
+#endif
     if (lhs.parms_id != rhs.parms_id) {
         throw std::invalid_argument("GPU RLWE add parms_id mismatch");
     }
@@ -290,6 +331,12 @@ inline ckks_matrix::GpuPackedRlweCiphertexts mod_switch_to(
     ckks_matrix::GpuBackendParmsId target_parms_id) {
     ckks_matrix::GpuPackedRlweCiphertexts output = clone(ciphertexts);
     while (output.parms_id != target_parms_id) {
+#if HIPPO_ENABLE_PHANTOM
+        if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
+            output = phantom_backend->mod_switch_ciphertexts_to_next(output);
+            continue;
+        }
+#endif
         const auto& gpu_context = backend.gpu_context(output.parms_id);
         ckks_matrix::GpuPackedRlweCiphertexts next;
         next.parms_id = backend.next_parms_id(output.parms_id);
@@ -375,6 +422,11 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_ntt(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
+        return phantom_backend->multiply_ciphertexts(lhs, rhs);
+    }
+#endif
     if (lhs.parms_id != rhs.parms_id) {
         throw std::invalid_argument("GPU RLWE multiply parms_id mismatch");
     }
@@ -403,6 +455,13 @@ inline ckks_matrix::GpuPackedRlweCiphertexts relinearize(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend);
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys()) {
+        return phantom_backend->relinearize_ciphertexts(ciphertexts);
+    }
+#endif
     const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
     const auto& relin_key =
         require_relin_key(evaluation_keys, ciphertexts.parms_id);
@@ -430,6 +489,13 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_and_relinearize_ntt(
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend);
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys()) {
+        return phantom_backend->multiply_and_relinearize_ciphertexts(lhs, rhs);
+    }
+#endif
     return relinearize(backend, multiply_ntt(backend, lhs, rhs),
                        evaluation_keys);
 }
@@ -437,6 +503,11 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_and_relinearize_ntt(
 inline ckks_matrix::GpuPackedRlweCiphertexts rescale_to_next(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
+        return phantom_backend->rescale_ciphertexts_to_next(ciphertexts);
+    }
+#endif
     const auto level = backend.level_info(ciphertexts.parms_id);
     if (level.coeff_moduli.size() < 2) {
         throw std::invalid_argument("GPU RLWE rescale requires a next level");
@@ -582,6 +653,13 @@ inline ckks_matrix::GpuPackedRlweCiphertexts rotate(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     int steps,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend);
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys()) {
+        return phantom_backend->rotate_ciphertexts(ciphertexts, steps);
+    }
+#endif
     const auto level = backend.level_info(ciphertexts.parms_id);
     return apply_galois(
         backend, ciphertexts,

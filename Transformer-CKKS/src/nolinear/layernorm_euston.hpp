@@ -77,6 +77,9 @@ struct EustonLayerNormKeyBundle {
 std::vector<std::uint32_t> euston_layernorm_galois_elts(
     const EustonLayerNormConfig& config);
 
+std::vector<int> euston_layernorm_rotation_steps(
+    const EustonLayerNormConfig& config);
+
 EustonLayerNormResult run_euston_layernorm(
     const EustonLayerNormConfig& config,
     const EustonLayerNormRuntimeContext& runtime_context,

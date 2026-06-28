@@ -89,10 +89,10 @@ cmake -S "${ROOT}/Transformer-CKKS" \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
   -DCMAKE_CUDA_COMPILER="${CUDA_BIN}/nvcc" \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-11 \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
   -DPROJECT_R_ROOT="${ROOT}" \
   -DHIPPO_ENABLE_CUDA=ON \
   -DHIPPO_USE_OPENBLAS=OFF \
-  -DHIPPO_ENABLE_SEAL_COMPAT=OFF \
   -DHIPPO_ENABLE_PHANTOM="${HIPPO_ENABLE_PHANTOM}" \
   -DHIPPO_PHANTOM_FHE_ROOT="${PHANTOM_ROOT}" \
   -DHIPPO_CUDA_ARCHITECTURES="${ARCH}" \
@@ -108,6 +108,15 @@ forbidden_links="$(ldd "${demo}" | egrep -i 'libseal|libhexl|libopenblas|libblas
 if [[ -n "${forbidden_links}" ]]; then
   echo "demo_encoder_24layer links a forbidden legacy FHE/BLAS library:" >&2
   echo "${forbidden_links}" >&2
+  exit 1
+fi
+
+forbidden_build_refs="$(egrep -R -n -i \
+  'libseal|libhexl|SEAL::seal|HEXL::hexl|/SEAL-|include/SEAL|seal[/]seal[.]h|seal_gpu_ckks_backend\.cpp|seal_helpers\.cpp|seal_low_level\.cpp|rlwe_transpose\.cpp|mlwe_transpose\.cpp|blas_ppmm\.cpp|libopenblas|libblas\.so|liblapack|-lopenblas|-lblas|-llapack' \
+  "${BUILD}/build.ninja" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
+if [[ -n "${forbidden_build_refs}" ]]; then
+  echo "SCI no-SEAL build graph contains forbidden legacy FHE/BLAS references:" >&2
+  echo "${forbidden_build_refs}" >&2
   exit 1
 fi
 

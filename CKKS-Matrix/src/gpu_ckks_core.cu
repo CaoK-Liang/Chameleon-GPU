@@ -935,6 +935,47 @@ __global__ void pack_mlwe_a_components_strip_batch_kernel(
     output_polys[index] = value;
 }
 
+__global__ void pack_mlwe_strip_batch_kernel(
+    const std::uint64_t* mlwe_b,
+    const std::uint64_t* mlwe_a,
+    std::uint64_t* output_polys,
+    std::size_t b_words_per_tower,
+    std::size_t a_words_per_tower,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t cols,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t words_per_poly = tower_count * degree;
+    const std::size_t batch_component = index / words_per_poly;
+    const std::size_t local = index - batch_component * words_per_poly;
+    const std::size_t tower = local / degree;
+    const std::size_t coeff = local - tower * degree;
+
+    std::uint64_t value = 0;
+    if (tower < tower_count && coeff < cols * rows_per_ciphertext) {
+        const std::size_t h = coeff / rows_per_ciphertext;
+        const std::size_t row_in_strip = coeff - h * rows_per_ciphertext;
+        const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+        if (batch_component == 0) {
+            value = mlwe_b[tower * b_words_per_tower + row * cols + h];
+        } else {
+            const std::size_t component = batch_component - 1;
+            if (component < rows_per_ciphertext) {
+                value = mlwe_a[tower * a_words_per_tower +
+                               row * degree + component * cols + h];
+            }
+        }
+    }
+    output_polys[index] = value;
+}
+
 __global__ void unpack_mlwe_b_strip_kernel(
     const std::uint64_t* coeff_poly,
     std::uint64_t* mlwe_b,
@@ -988,6 +1029,51 @@ __global__ void unpack_mlwe_a_component_strip_kernel(
 
     mlwe_a[tower * a_words_per_tower + row * degree + component * cols + h] =
         coeff_poly[tower * degree + h * rows_per_ciphertext + row_in_strip];
+}
+
+__global__ void unpack_mlwe_strip_batch_kernel(
+    const std::uint64_t* coeff_polys,
+    std::uint64_t* mlwe_b,
+    std::uint64_t* mlwe_a,
+    std::size_t degree,
+    std::size_t rows,
+    std::size_t cols,
+    std::size_t tower_count,
+    std::size_t b_words_per_tower,
+    std::size_t a_words_per_tower,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    std::size_t total) {
+    const std::size_t index =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total)
+        return;
+
+    const std::size_t entries_per_poly = tower_count * rows_per_ciphertext * cols;
+    const std::size_t batch_component = index / entries_per_poly;
+    const std::size_t local = index - batch_component * entries_per_poly;
+    const std::size_t entries_per_tower = rows_per_ciphertext * cols;
+    const std::size_t tower = local / entries_per_tower;
+    const std::size_t tower_local = local - tower * entries_per_tower;
+    const std::size_t h = tower_local / rows_per_ciphertext;
+    const std::size_t row_in_strip = tower_local - h * rows_per_ciphertext;
+    const std::size_t row = strip * rows_per_ciphertext + row_in_strip;
+    if (tower >= tower_count || row >= rows)
+        return;
+
+    const std::size_t words_per_poly = tower_count * degree;
+    const std::uint64_t value =
+        coeff_polys[batch_component * words_per_poly +
+                    tower * degree + h * rows_per_ciphertext + row_in_strip];
+    if (batch_component == 0) {
+        mlwe_b[tower * b_words_per_tower + row * cols + h] = value;
+    } else {
+        const std::size_t component = batch_component - 1;
+        if (component < rows_per_ciphertext) {
+            mlwe_a[tower * a_words_per_tower +
+                   row * degree + component * cols + h] = value;
+        }
+    }
 }
 
 __global__ void decompose_rlwe_b_to_mlwe_strip_kernel(
@@ -2140,6 +2226,18 @@ ThreadLocalBatchedKeyswitchScratch& thread_local_batched_keyswitch_scratch() {
     return scratch;
 }
 
+struct ThreadLocalMlweStripRescaleScratch {
+    GpuDeviceRlweCiphertext packed_batch;
+    GpuDeviceRlweCiphertext rescaled_batch;
+    DeviceBuffer<std::uint64_t> d_last;
+    DeviceBuffer<std::uint64_t> d_correction;
+};
+
+ThreadLocalMlweStripRescaleScratch& thread_local_mlwe_strip_rescale_scratch() {
+    thread_local ThreadLocalMlweStripRescaleScratch scratch;
+    return scratch;
+}
+
 void run_keyswitch_batched_accumulate_device_inputs(
     const GpuCkksContext& current_context,
     const GpuCkksContext& key_context,
@@ -3091,9 +3189,16 @@ void gpu_keyswitch_rlwe_components_ntt_inplace(
         switching_key.switch_context.coeff_moduli.empty()
             ? switching_key.key_context
             : switching_key.switch_context;
+    if (!switching_key.device_flattened_key_ntt ||
+        switching_key.device_flattened_key_ntt->word_count() !=
+            switching_key.flattened_key_ntt.size()) {
+        switching_key.device_flattened_key_ntt =
+            std::make_shared<GpuDeviceUint64Buffer>(
+                gpu_upload_u64_buffer(switching_key.flattened_key_ntt));
+    }
     gpu_keyswitch_batched_accumulate_device(
         current_context, switching_key.key_context, switch_context, targets_ntt,
-        switching_key.flattened_key_ntt, accumulator_ntt,
+        *switching_key.device_flattened_key_ntt, accumulator_ntt,
         switching_key.switch_component_count,
         switching_key.key_component_count);
 }
@@ -3550,6 +3655,45 @@ void gpu_reset_rlwe_accumulator_from_c0_ntt(
                "copy device RLWE accumulator c0");
 }
 
+void gpu_reset_rlwe_accumulator_from_component_ntt(
+    const GpuDeviceRlweCiphertext& source_ntt,
+    std::size_t source_component,
+    GpuDeviceRlweCiphertext& accumulator,
+    std::size_t component_count,
+    double scale) {
+    if (component_count == 0)
+        throw std::invalid_argument("device RLWE accumulator must have components");
+    if (source_ntt.empty() || !source_ntt.is_ntt_form)
+        throw std::invalid_argument("device RLWE accumulator source must be NTT form");
+    if (source_component >= source_ntt.component_count())
+        throw std::out_of_range("device RLWE accumulator source component out of range");
+
+    if (accumulator.component_count() != component_count ||
+        accumulator.poly_modulus_degree() != source_ntt.poly_modulus_degree() ||
+        accumulator.tower_count() != source_ntt.tower_count()) {
+        accumulator = GpuDeviceRlweCiphertext(
+            component_count, source_ntt.poly_modulus_degree(),
+            source_ntt.tower_count());
+    }
+    accumulator.is_ntt_form = true;
+    accumulator.scale = scale;
+    if (accumulator.word_count() != 0) {
+        check_cuda(cudaMemset(
+                       accumulator.data(), 0,
+                       checked_mul(accumulator.word_count(), sizeof(std::uint64_t),
+                                   "zero device RLWE accumulator")),
+                   "zero device RLWE accumulator");
+    }
+    check_cuda(cudaMemcpy(
+                   accumulator.component_data(0),
+                   source_ntt.component_data(source_component),
+                   checked_mul(source_ntt.words_per_component(),
+                               sizeof(std::uint64_t),
+                               "copy device RLWE accumulator component"),
+                   cudaMemcpyDeviceToDevice),
+               "copy device RLWE accumulator component");
+}
+
 GpuDeviceRnsPolynomial gpu_pack_blas_ub_strip_to_device_coeff_poly(
     const GpuCkksContext& context,
     const std::vector<std::vector<std::uint64_t>>& tower_products,
@@ -3772,6 +3916,119 @@ void gpu_pack_mlwe_a_strip_components_to_device_ntt_batch_into(
     output.is_ntt_form = true;
 }
 
+void gpu_pack_mlwe_strip_to_device_ntt_batch_into(
+    const GpuCkksContext& context,
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    GpuDeviceRlweCiphertext& output) {
+    if (ciphertext.b_data() == nullptr || ciphertext.a_data() == nullptr)
+        throw std::invalid_argument("MLWE strip device buffers are empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > ciphertext.rows())
+        throw std::invalid_argument("MLWE strip out of range");
+    if (ciphertext.poly_modulus_degree() != context.poly_modulus_degree ||
+        ciphertext.tower_count() != context.coeff_moduli.size())
+        throw std::invalid_argument("MLWE strip batch context shape mismatch");
+    if (ciphertext.cols() * rows_per_ciphertext > ciphertext.poly_modulus_degree())
+        throw std::invalid_argument("MLWE strip dimensions exceed polynomial degree");
+
+    const std::size_t batch_count = rows_per_ciphertext + 1;
+    if (output.component_count() != batch_count ||
+        output.poly_modulus_degree() != ciphertext.poly_modulus_degree() ||
+        output.tower_count() != ciphertext.tower_count()) {
+        output = GpuDeviceRlweCiphertext(
+            batch_count, ciphertext.poly_modulus_degree(),
+            ciphertext.tower_count());
+    }
+    output.scale = ciphertext.scale;
+    output.is_ntt_form = false;
+
+    constexpr int block_size = 256;
+    const std::size_t total = output.word_count();
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    pack_mlwe_strip_batch_kernel<<<grid_size, block_size>>>(
+        ciphertext.b_data(), ciphertext.a_data(), output.data(),
+        ciphertext.b_words_per_tower(), ciphertext.a_words_per_tower(),
+        ciphertext.poly_modulus_degree(), ciphertext.tower_count(),
+        ciphertext.cols(), strip, rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "pack MLWE fused strip batch kernel");
+
+    gpu_forward_seal_ntt_inplace(context, output);
+}
+
+void gpu_rescale_mlwe_strip_to_next_batched_into(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& next_context,
+    const GpuDeviceMlweMatrixCiphertext& input,
+    GpuDeviceMlweMatrixCiphertext& output,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext) {
+    if (input.b_data() == nullptr || input.a_data() == nullptr ||
+        output.b_data() == nullptr || output.a_data() == nullptr)
+        throw std::invalid_argument("MLWE strip rescale device buffers are empty");
+    if (rows_per_ciphertext == 0)
+        throw std::invalid_argument("rows_per_ciphertext must be non-zero");
+    if ((strip + 1) * rows_per_ciphertext > input.rows() ||
+        (strip + 1) * rows_per_ciphertext > output.rows())
+        throw std::invalid_argument("MLWE strip rescale strip out of range");
+    if (input.rows() != output.rows() || input.cols() != output.cols() ||
+        input.poly_modulus_degree() != current_context.poly_modulus_degree ||
+        output.poly_modulus_degree() != next_context.poly_modulus_degree ||
+        current_context.poly_modulus_degree != next_context.poly_modulus_degree ||
+        input.tower_count() != current_context.coeff_moduli.size() ||
+        output.tower_count() != next_context.coeff_moduli.size() ||
+        current_context.coeff_moduli.size() != next_context.coeff_moduli.size() + 1)
+        throw std::invalid_argument("MLWE strip rescale shape mismatch");
+    if (input.cols() * rows_per_ciphertext > input.poly_modulus_degree())
+        throw std::invalid_argument("MLWE strip rescale dimensions exceed polynomial degree");
+
+    auto& scratch = thread_local_mlwe_strip_rescale_scratch();
+    gpu_pack_mlwe_strip_to_device_ntt_batch_into(
+        current_context, input, strip, rows_per_ciphertext,
+        scratch.packed_batch);
+
+    const std::size_t batch_count = rows_per_ciphertext + 1;
+    if (scratch.rescaled_batch.component_count() != batch_count ||
+        scratch.rescaled_batch.poly_modulus_degree() != output.poly_modulus_degree() ||
+        scratch.rescaled_batch.tower_count() != output.tower_count()) {
+        scratch.rescaled_batch = GpuDeviceRlweCiphertext(
+            batch_count, output.poly_modulus_degree(), output.tower_count());
+    }
+    scratch.rescaled_batch.scale =
+        input.scale / static_cast<double>(current_context.coeff_moduli.back());
+    scratch.rescaled_batch.is_ntt_form = true;
+
+    const std::size_t degree = current_context.poly_modulus_degree;
+    scratch.d_last.ensure(
+        checked_mul(batch_count, degree, "MLWE strip rescale last scratch"));
+    scratch.d_correction.ensure(
+        checked_mul(batch_count, next_context.rns_word_count(),
+                    "MLWE strip rescale correction scratch"));
+    run_rescale_ntt_to_next_batched_device_into(
+        current_context, scratch.packed_batch.data(),
+        scratch.rescaled_batch.data(), scratch.d_last.get(),
+        scratch.d_correction.get(), batch_count);
+
+    gpu_inverse_seal_ntt_inplace(next_context, scratch.rescaled_batch);
+
+    constexpr int block_size = 256;
+    const std::size_t total = checked_mul(
+        batch_count,
+        checked_mul(output.tower_count(),
+                    rows_per_ciphertext * output.cols(),
+                    "MLWE strip rescale unpack entries"),
+        "MLWE strip rescale unpack total");
+    const int grid_size = static_cast<int>((total + block_size - 1) / block_size);
+    unpack_mlwe_strip_batch_kernel<<<grid_size, block_size>>>(
+        scratch.rescaled_batch.data(), output.b_data(), output.a_data(),
+        output.poly_modulus_degree(), output.rows(), output.cols(),
+        output.tower_count(), output.b_words_per_tower(),
+        output.a_words_per_tower(), strip, rows_per_ciphertext, total);
+    check_cuda(cudaGetLastError(), "unpack MLWE fused strip batch kernel");
+}
+
 void gpu_unpack_device_coeff_poly_to_mlwe_b_strip(
     const GpuDeviceRnsPolynomial& coeff_poly,
     GpuDeviceMlweMatrixCiphertext& ciphertext,
@@ -3943,6 +4200,7 @@ void gpu_keyswitch_batched_accumulate_device(
     const GpuCkksContext& key_context,
     const GpuCkksContext& switch_context,
     const GpuDeviceRlweCiphertext& targets_ntt,
+    std::size_t first_target_component,
     const GpuDeviceUint64Buffer& flattened_keys,
     GpuDeviceRlweCiphertext& accumulator_ntt,
     std::size_t switch_component_count,
@@ -3953,7 +4211,9 @@ void gpu_keyswitch_batched_accumulate_device(
         throw std::invalid_argument("device batched keyswitch inputs must be NTT form");
     if (flattened_keys.empty())
         throw std::invalid_argument("device batched keyswitch key buffer is empty");
-    if (targets_ntt.component_count() < switch_component_count ||
+    if (first_target_component > targets_ntt.component_count() ||
+        switch_component_count >
+            targets_ntt.component_count() - first_target_component ||
         targets_ntt.poly_modulus_degree() != current_context.poly_modulus_degree ||
         targets_ntt.tower_count() != current_context.coeff_moduli.size())
         throw std::invalid_argument("device batched keyswitch target shape mismatch");
@@ -3963,9 +4223,25 @@ void gpu_keyswitch_batched_accumulate_device(
         throw std::invalid_argument("device batched keyswitch accumulator shape mismatch");
 
     run_keyswitch_batched_accumulate_device_inputs(
-        current_context, key_context, switch_context, targets_ntt.data(),
+        current_context, key_context, switch_context,
+        targets_ntt.component_data(first_target_component),
         flattened_keys.data(), flattened_keys.word_count(),
         accumulator_ntt.data(), switch_component_count, key_component_count);
+}
+
+void gpu_keyswitch_batched_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    const GpuDeviceUint64Buffer& flattened_keys,
+    GpuDeviceRlweCiphertext& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count) {
+    gpu_keyswitch_batched_accumulate_device(
+        current_context, key_context, switch_context, targets_ntt, 0,
+        flattened_keys, accumulator_ntt, switch_component_count,
+        key_component_count);
 }
 
 }  // namespace ckks_matrix::gpu

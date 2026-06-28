@@ -3,15 +3,20 @@
 #include "linear/no_seal_sinc_runtime.hpp"
 #include "matrix.hpp"
 #include "modular_arith.hpp"
+#if HIPPO_ENABLE_PHANTOM
+#include "phantom_gpu_ckks_backend.hpp"
+#endif
 #include "runtime/gpu_coefficient_bridge.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -35,6 +40,31 @@ constexpr std::size_t kBertBaseHiddenSize = 768;
 constexpr std::size_t kBertBaseHeads = 12;
 constexpr std::size_t kBertBaseHeadDim = 64;
 constexpr std::size_t kSincBlockDim = 64;
+
+bool env_enabled_or_default(const char* name, bool default_value) {
+    const char* env = std::getenv(name);
+    if (env == nullptr) {
+        return default_value;
+    }
+    std::string value(env);
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    return !(value == "0" || value == "false" ||
+             value == "off" || value == "no");
+}
+
+#if HIPPO_ENABLE_PHANTOM
+const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*
+phantom_linear_backend_or_null(const ckks_matrix::GpuCkksBackend& backend) {
+    if (!env_enabled_or_default("HIPPO_PHANTOM_EVALUATOR", true)) {
+        return nullptr;
+    }
+    return dynamic_cast<
+        const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*>(&backend);
+}
+#endif
 
 bool is_power_of_two(std::size_t value) {
     return value != 0 && (value & (value - 1)) == 0;
@@ -1460,6 +1490,11 @@ ckks_matrix::GpuPackedRlweCiphertexts add_no_seal_gpu_rlwe_ciphertexts(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_linear_backend_or_null(backend)) {
+        return phantom_backend->add_ciphertexts(lhs, rhs);
+    }
+#endif
     if (lhs.parms_id != rhs.parms_id ||
         lhs.ciphertexts.size() != rhs.ciphertexts.size()) {
         throw std::invalid_argument("GPU RLWE add metadata mismatch");
@@ -1696,6 +1731,14 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     std::uint32_t galois_elt,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_linear_backend_or_null(backend);
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys()) {
+        return phantom_backend->apply_galois_ciphertexts(
+            ciphertexts, galois_elt);
+    }
+#endif
     const ckks_matrix::GpuCkksLevelInfo level =
         backend.level_info(ciphertexts.parms_id);
     const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
@@ -1842,8 +1885,6 @@ std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> relinearize_d3_gpu(
     const NoSealGpuRkMatrix& d3,
     double scale) {
     const auto& gpu_context = backend.gpu_context(d3.parms_id);
-    const auto& relin_key =
-        require_no_seal_relin_key(evaluation_keys, d3.parms_id);
     ckks_matrix::GpuPackedRlweCiphertexts relin_input;
     relin_input.parms_id = d3.parms_id;
     relin_input.scale = scale;
@@ -1857,20 +1898,31 @@ std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> relinearize_d3_gpu(
     }
 
     ckks_matrix::GpuPackedRlweCiphertexts relined;
-    relined.parms_id = d3.parms_id;
-    relined.scale = scale;
-    relined.ciphertexts.reserve(relin_input.ciphertexts.size());
-    for (const auto& ciphertext : relin_input.ciphertexts) {
-        if (!ciphertext) {
-            throw std::invalid_argument(
-                "GPU RLWE relinearize saw an empty ciphertext");
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_linear_backend_or_null(backend);
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys()) {
+        relined = phantom_backend->relinearize_ciphertexts(relin_input);
+    } else
+#endif
+    {
+        const auto& relin_key =
+            require_no_seal_relin_key(evaluation_keys, d3.parms_id);
+        relined.parms_id = d3.parms_id;
+        relined.scale = scale;
+        relined.ciphertexts.reserve(relin_input.ciphertexts.size());
+        for (const auto& ciphertext : relin_input.ciphertexts) {
+            if (!ciphertext) {
+                throw std::invalid_argument(
+                    "GPU RLWE relinearize saw an empty ciphertext");
+            }
+            auto accumulator =
+                ckks_matrix::gpu::gpu_relinearize_rlwe_ciphertext_ntt(
+                    gpu_context, *ciphertext, relin_key);
+            relined.ciphertexts.push_back(
+                std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+                    std::move(accumulator)));
         }
-        auto accumulator =
-            ckks_matrix::gpu::gpu_relinearize_rlwe_ciphertext_ntt(
-                gpu_context, *ciphertext, relin_key);
-        relined.ciphertexts.push_back(
-            std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
-                std::move(accumulator)));
     }
     NoSealGpuRkMatrix e0 =
         component_to_no_seal_gpu_rk_matrix(backend, relined, d3.dim, 0);
@@ -1882,6 +1934,11 @@ std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> relinearize_d3_gpu(
 ckks_matrix::GpuPackedRlweCiphertexts rescale_gpu_rlwe_ciphertexts_to_next(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_linear_backend_or_null(backend)) {
+        return phantom_backend->rescale_ciphertexts_to_next(ciphertexts);
+    }
+#endif
     const ckks_matrix::GpuCkksLevelInfo level =
         backend.level_info(ciphertexts.parms_id);
     if (level.coeff_moduli.size() < 2) {

@@ -70,6 +70,9 @@ struct EustonSoftmaxKeyBundle {
 std::vector<std::uint32_t> euston_softmax_galois_elts(
     const EustonSoftmaxConfig& config);
 
+std::vector<int> euston_softmax_rotation_steps(
+    const EustonSoftmaxConfig& config);
+
 EustonSoftmaxResult run_euston_softmax(
     const EustonSoftmaxConfig& config,
     const EustonSoftmaxRuntimeContext& runtime_context,

@@ -3,6 +3,7 @@
 #include "gpu_ckks_context.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace ckks_matrix::gpu {
@@ -13,6 +14,7 @@ struct GpuRlweSwitchKey {
     std::size_t switch_component_count = 1;
     std::size_t key_component_count = 2;
     std::vector<std::uint64_t> flattened_key_ntt;
+    mutable std::shared_ptr<GpuDeviceUint64Buffer> device_flattened_key_ntt;
 };
 
 void gpu_rns_add_inplace(
@@ -244,6 +246,13 @@ void gpu_reset_rlwe_accumulator_from_c0_ntt(
     std::size_t component_count,
     double scale);
 
+void gpu_reset_rlwe_accumulator_from_component_ntt(
+    const GpuDeviceRlweCiphertext& source_ntt,
+    std::size_t source_component,
+    GpuDeviceRlweCiphertext& accumulator,
+    std::size_t component_count,
+    double scale);
+
 GpuDeviceRnsPolynomial gpu_pack_blas_ub_strip_to_device_coeff_poly(
     const GpuCkksContext& context,
     const std::vector<std::vector<std::uint64_t>>& tower_products,
@@ -288,6 +297,21 @@ void gpu_pack_mlwe_a_strip_components_to_device_ntt_batch_into(
     std::size_t strip,
     std::size_t rows_per_ciphertext,
     GpuDeviceRlweCiphertext& output);
+
+void gpu_pack_mlwe_strip_to_device_ntt_batch_into(
+    const GpuCkksContext& context,
+    const GpuDeviceMlweMatrixCiphertext& ciphertext,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext,
+    GpuDeviceRlweCiphertext& output);
+
+void gpu_rescale_mlwe_strip_to_next_batched_into(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& next_context,
+    const GpuDeviceMlweMatrixCiphertext& input,
+    GpuDeviceMlweMatrixCiphertext& output,
+    std::size_t strip,
+    std::size_t rows_per_ciphertext);
 
 void gpu_unpack_device_coeff_poly_to_mlwe_b_strip(
     const GpuDeviceRnsPolynomial& coeff_poly,
@@ -352,6 +376,17 @@ void gpu_keyswitch_batched_accumulate_device(
     const GpuCkksContext& switch_context,
     const GpuDeviceRlweCiphertext& targets_ntt,
     const std::vector<std::uint64_t>& flattened_keys,
+    GpuDeviceRlweCiphertext& accumulator_ntt,
+    std::size_t switch_component_count,
+    std::size_t key_component_count);
+
+void gpu_keyswitch_batched_accumulate_device(
+    const GpuCkksContext& current_context,
+    const GpuCkksContext& key_context,
+    const GpuCkksContext& switch_context,
+    const GpuDeviceRlweCiphertext& targets_ntt,
+    std::size_t first_target_component,
+    const GpuDeviceUint64Buffer& flattened_keys,
     GpuDeviceRlweCiphertext& accumulator_ntt,
     std::size_t switch_component_count,
     std::size_t key_component_count);

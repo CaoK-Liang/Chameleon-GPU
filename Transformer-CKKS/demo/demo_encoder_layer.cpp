@@ -1,68 +1,18 @@
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "linear/attention_head_seal_compat.hpp"
-#else
 #include "linear/attention_head.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "linear/linear_QKV_seal_compat.hpp"
-#else
 #include "linear/linear_QKV.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "linear/linear_fc1_seal_compat.hpp"
-#else
 #include "linear/linear_fc1.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "linear/linear_fc2_seal_compat.hpp"
-#else
 #include "linear/linear_fc2.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "linear/linear_score_seal_compat.hpp"
-#else
 #include "linear/linear_score.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "linear/multi_head_attention_seal_compat.hpp"
-#else
 #include "linear/multi_head_attention.hpp"
-#endif
 #include "native_gpu_ckks_backend.hpp"
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "seal_gpu_ckks_backend.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "nolinear/gelu_moai_seal_compat.hpp"
-#else
 #include "nolinear/gelu_moai.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "nolinear/layernorm_euston_seal_compat.hpp"
-#else
 #include "nolinear/layernorm_euston.hpp"
-#endif
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "nolinear/softmax_euston_seal_compat.hpp"
-#else
 #include "nolinear/softmax_euston.hpp"
-#endif
 #include "runtime/sci_bridge.hpp"
-#if !HIPPO_ENABLE_SEAL_COMPAT
 #include "runtime/no_seal_ckks_runtime.hpp"
-#endif
 #include "runtime/two_party_runtime.hpp"
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include "runtime/two_party_runtime_seal_compat.hpp"
-#endif
 
-#if HIPPO_ENABLE_SEAL_COMPAT
-#include <seal/seal.h>
-#endif
 
-#if defined(_OPENMP)
-#include <omp.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -132,54 +82,6 @@ bool env_flag_enabled(const char* name, bool default_value = false) {
              normalized == "off" || normalized == "no");
 }
 
-#if HIPPO_ENABLE_SEAL_COMPAT && defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-ckks_matrix::NativeGpuCkksBackend make_native_gpu_backend_from_seal(
-    const seal::SEALContext& context,
-    const seal::SecretKey& secret_key) {
-    std::vector<ckks_matrix::NativeGpuCkksLevelSpec> levels;
-    ckks_matrix::GpuBackendParmsId first_parms_id{};
-    for (auto context_data = context.first_context_data(); context_data;
-         context_data = context_data->next_context_data()) {
-        ckks_matrix::GpuBackendParmsId parms_id{};
-        std::copy(context_data->parms_id().begin(),
-                  context_data->parms_id().end(), parms_id.begin());
-        if (levels.empty()) {
-            first_parms_id = parms_id;
-        }
-
-        ckks_matrix::NativeGpuCkksLevelSpec level;
-        level.parms_id = parms_id;
-        level.poly_modulus_degree =
-            context_data->parms().poly_modulus_degree();
-        level.chain_index = context_data->chain_index();
-        level.slot_generator = ckks_matrix::seal_ckks_slot_generator();
-        for (const auto& modulus : context_data->parms().coeff_modulus()) {
-            level.coeff_moduli.push_back(modulus.value());
-        }
-        levels.push_back(std::move(level));
-    }
-    if (levels.empty()) {
-        throw std::invalid_argument("SEAL context has no first context data");
-    }
-
-    ckks_matrix::NativeGpuCkksBackend backend(levels, first_parms_id);
-    for (const auto& level : levels) {
-        const std::size_t word_count =
-            level.poly_modulus_degree * level.coeff_moduli.size();
-        if (secret_key.data().coeff_count() < word_count) {
-            throw std::invalid_argument(
-                "native GPU backend secret key is too small");
-        }
-        std::vector<std::uint64_t> secret_key_ntt(word_count, 0);
-        std::copy(secret_key.data().data(),
-                  secret_key.data().data() +
-                      static_cast<std::ptrdiff_t>(word_count),
-                  secret_key_ntt.begin());
-        backend.set_secret_key_ntt(level.parms_id, std::move(secret_key_ntt));
-    }
-    return backend;
-}
-#endif
 
 std::uint64_t splitmix64(std::uint64_t& state) {
     std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
@@ -332,9 +234,6 @@ HostMatrix multiply_left_plain(const HostMatrix& left,
         throw std::invalid_argument("plaintext matmul shape mismatch");
     }
     HostMatrix out(rows, std::vector<double>(cols, 0.0));
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
     for (std::ptrdiff_t r = 0; r < static_cast<std::ptrdiff_t>(rows); ++r) {
         for (std::size_t k = 0; k < shared; ++k) {
             const double lhs = left[static_cast<std::size_t>(r)][k];
@@ -651,11 +550,6 @@ int main(int argc, char** argv) {
                 ? std::max(1, he_threads / 3)
                 : he_threads),
             he_threads, "QKV projection threads");
-#if defined(_OPENMP)
-        omp_set_dynamic(0);
-        omp_set_num_threads(he_threads);
-        omp_set_max_active_levels(2);
-#endif
 
         linear::LinearQkvConfig qkv_config;
         linear::LinearScoreConfig score_config;
@@ -752,11 +646,7 @@ int main(int argc, char** argv) {
                   << (two_party ? runtime::party_name(two_party->party())
                                 : "disabled")
                   << " patched_seal="
-#if defined(TRANSFORMER_CKKS_USE_EUSTON_SEAL_BS)
-                  << "true"
-#else
                   << "false"
-#endif
                   << '\n';
         std::cout << "score/attention SinC CKKS: N="
                   << score_config.poly_modulus_degree
@@ -765,152 +655,6 @@ int main(int argc, char** argv) {
                   << " scale=2^" << score_config.scale_bits << '\n';
 
         const auto setup_start = Clock::now();
-#if HIPPO_ENABLE_SEAL_COMPAT
-        seal::SEALContext qkv_context = linear::make_linear_qkv_context(qkv_config);
-        seal::KeyGenerator qkv_keygen(qkv_context);
-        seal::SecretKey qkv_secret_key = qkv_keygen.secret_key();
-        seal::PublicKey qkv_public_key;
-        qkv_keygen.create_public_key(qkv_public_key);
-        auto qkv_modpack_keys =
-            linear::create_linear_qkv_modpack_keys(
-                qkv_context, qkv_secret_key, qkv_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), qkv_context,
-                                             qkv_public_key);
-        runtime::sync_seal_vector_from_alice(two_party.get(), qkv_context,
-                                             qkv_modpack_keys);
-
-        seal::SEALContext score_context =
-            linear::make_linear_score_context(score_config);
-        seal::KeyGenerator score_keygen(score_context);
-        seal::SecretKey score_secret_key = score_keygen.secret_key();
-        seal::PublicKey score_public_key;
-        score_keygen.create_public_key(score_public_key);
-        seal::GaloisKeys score_galois_keys;
-        seal::RelinKeys score_relin_keys;
-        linear::create_linear_score_keys(score_context, score_keygen,
-                                         score_config, score_galois_keys,
-                                         score_relin_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), score_context,
-                                             score_public_key);
-        runtime::sync_seal_object_from_alice(two_party.get(), score_context,
-                                             score_galois_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), score_context,
-                                             score_relin_keys);
-
-        seal::SEALContext softmax_context =
-            nolinear::make_euston_softmax_context(softmax_config);
-        seal::KeyGenerator softmax_keygen(softmax_context);
-        seal::SecretKey softmax_secret_key = softmax_keygen.secret_key();
-        seal::PublicKey softmax_public_key;
-        softmax_keygen.create_public_key(softmax_public_key);
-        seal::GaloisKeys softmax_galois_keys;
-        seal::RelinKeys softmax_relin_keys;
-        nolinear::create_euston_softmax_keys(
-            softmax_context, softmax_keygen, softmax_galois_keys,
-            softmax_relin_keys, softmax_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), softmax_context,
-                                             softmax_public_key);
-        runtime::sync_seal_object_from_alice(two_party.get(), softmax_context,
-                                             softmax_galois_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), softmax_context,
-                                             softmax_relin_keys);
-
-        seal::SEALContext attention_context =
-            linear::make_attention_head_context(attention_config);
-        seal::KeyGenerator attention_keygen(attention_context);
-        seal::SecretKey attention_secret_key = attention_keygen.secret_key();
-        seal::PublicKey attention_public_key;
-        attention_keygen.create_public_key(attention_public_key);
-        seal::GaloisKeys attention_galois_keys;
-        seal::RelinKeys attention_relin_keys;
-        linear::create_attention_head_keys(attention_context, attention_keygen,
-                                           attention_config, attention_galois_keys,
-                                           attention_relin_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), attention_context,
-                                             attention_public_key);
-        runtime::sync_seal_object_from_alice(two_party.get(), attention_context,
-                                             attention_galois_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), attention_context,
-                                             attention_relin_keys);
-
-        seal::SEALContext mha_context =
-            linear::make_multi_head_attention_context(mha_config);
-        seal::KeyGenerator mha_keygen(mha_context);
-        seal::SecretKey mha_secret_key = mha_keygen.secret_key();
-        seal::PublicKey mha_public_key;
-        mha_keygen.create_public_key(mha_public_key);
-        auto mha_modpack_keys =
-            linear::create_multi_head_attention_modpack_keys(
-                mha_context, mha_secret_key, mha_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), mha_context,
-                                             mha_public_key);
-        runtime::sync_seal_vector_from_alice(two_party.get(), mha_context,
-                                             mha_modpack_keys);
-
-        seal::SEALContext layernorm_context =
-            nolinear::make_euston_layernorm_context(layernorm_config);
-        seal::KeyGenerator layernorm_keygen(layernorm_context);
-        seal::SecretKey layernorm_secret_key = layernorm_keygen.secret_key();
-        seal::PublicKey layernorm_public_key;
-        layernorm_keygen.create_public_key(layernorm_public_key);
-        seal::GaloisKeys layernorm_galois_keys;
-        seal::RelinKeys layernorm_relin_keys;
-        nolinear::create_euston_layernorm_keys(
-            layernorm_context, layernorm_keygen, layernorm_galois_keys,
-            layernorm_relin_keys, layernorm_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), layernorm_context,
-                                             layernorm_public_key);
-        runtime::sync_seal_object_from_alice(two_party.get(), layernorm_context,
-                                             layernorm_galois_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), layernorm_context,
-                                             layernorm_relin_keys);
-
-        seal::SEALContext fc1_context =
-            linear::make_linear_fc1_context(fc1_config);
-        seal::KeyGenerator fc1_keygen(fc1_context);
-        seal::SecretKey fc1_secret_key = fc1_keygen.secret_key();
-        seal::PublicKey fc1_public_key;
-        fc1_keygen.create_public_key(fc1_public_key);
-        auto fc1_modpack_keys =
-            linear::create_linear_fc1_modpack_keys(
-                fc1_context, fc1_secret_key, fc1_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), fc1_context,
-                                             fc1_public_key);
-        runtime::sync_seal_vector_from_alice(two_party.get(), fc1_context,
-                                             fc1_modpack_keys);
-
-        seal::SEALContext gelu_context =
-            nolinear::make_moai_gelu_context(gelu_config);
-        seal::KeyGenerator gelu_keygen(gelu_context);
-        seal::SecretKey gelu_secret_key = gelu_keygen.secret_key();
-        seal::PublicKey gelu_public_key;
-        gelu_keygen.create_public_key(gelu_public_key);
-        seal::GaloisKeys gelu_galois_keys;
-        seal::RelinKeys gelu_relin_keys;
-        nolinear::create_moai_gelu_keys(gelu_context, gelu_keygen,
-                                        gelu_galois_keys, gelu_relin_keys,
-                                        gelu_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), gelu_context,
-                                             gelu_public_key);
-        runtime::sync_seal_object_from_alice(two_party.get(), gelu_context,
-                                             gelu_galois_keys);
-        runtime::sync_seal_object_from_alice(two_party.get(), gelu_context,
-                                             gelu_relin_keys);
-
-        seal::SEALContext fc2_context =
-            linear::make_linear_fc2_context(fc2_config);
-        seal::KeyGenerator fc2_keygen(fc2_context);
-        seal::SecretKey fc2_secret_key = fc2_keygen.secret_key();
-        seal::PublicKey fc2_public_key;
-        fc2_keygen.create_public_key(fc2_public_key);
-        auto fc2_modpack_keys =
-            linear::create_linear_fc2_modpack_keys(
-                fc2_context, fc2_secret_key, fc2_config);
-        runtime::sync_seal_object_from_alice(two_party.get(), fc2_context,
-                                             fc2_public_key);
-        runtime::sync_seal_vector_from_alice(two_party.get(), fc2_context,
-                                             fc2_modpack_keys);
-#else
         const std::uint64_t qkv_secret_seed =
             qkv_config.mask_seed ^ 0x51564b5f4e534cULL;
         const std::uint64_t score_secret_seed =
@@ -1002,7 +746,6 @@ int main(int argc, char** argv) {
             runtime::make_no_seal_development_modpack_switching_keys(
                 fc2_context, linear::linear_fc2_rows_per_ciphertext(fc2_config),
                 fc2_secret_seed, fc2_config.mask_seed ^ 0x4643324d504bULL)};
-#endif
         if (two_party) {
             runtime::warmup_sci_bridge_runtime();
         }
@@ -1014,43 +757,6 @@ int main(int argc, char** argv) {
         const ckks_matrix::GpuCkksBackend* softmax_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* layernorm_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* gelu_gpu_backend_ptr = nullptr;
-#if HIPPO_ENABLE_SEAL_COMPAT && defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
-        ckks_matrix::NativeGpuCkksBackend qkv_gpu_backend =
-            make_native_gpu_backend_from_seal(qkv_context, qkv_secret_key);
-        ckks_matrix::NativeGpuCkksBackend mha_gpu_backend =
-            make_native_gpu_backend_from_seal(mha_context, mha_secret_key);
-        ckks_matrix::NativeGpuCkksBackend fc1_gpu_backend =
-            make_native_gpu_backend_from_seal(fc1_context, fc1_secret_key);
-        ckks_matrix::NativeGpuCkksBackend fc2_gpu_backend =
-            make_native_gpu_backend_from_seal(fc2_context, fc2_secret_key);
-        qkv_gpu_backend_ptr = &qkv_gpu_backend;
-        mha_gpu_backend_ptr = &mha_gpu_backend;
-        fc1_gpu_backend_ptr = &fc1_gpu_backend;
-        fc2_gpu_backend_ptr = &fc2_gpu_backend;
-        std::unique_ptr<ckks_matrix::NativeGpuCkksBackend>
-            softmax_gpu_backend;
-        std::unique_ptr<ckks_matrix::NativeGpuCkksBackend>
-            layernorm_gpu_backend;
-        std::unique_ptr<ckks_matrix::NativeGpuCkksBackend>
-            gelu_gpu_backend;
-        if (env_flag_enabled("HIPPO_NATIVE_NONLINEAR_BACKEND", true)) {
-            softmax_gpu_backend =
-                std::make_unique<ckks_matrix::NativeGpuCkksBackend>(
-                    make_native_gpu_backend_from_seal(softmax_context,
-                                                      softmax_secret_key));
-            layernorm_gpu_backend =
-                std::make_unique<ckks_matrix::NativeGpuCkksBackend>(
-                    make_native_gpu_backend_from_seal(layernorm_context,
-                                                      layernorm_secret_key));
-            gelu_gpu_backend =
-                std::make_unique<ckks_matrix::NativeGpuCkksBackend>(
-                    make_native_gpu_backend_from_seal(gelu_context,
-                                                      gelu_secret_key));
-            softmax_gpu_backend_ptr = softmax_gpu_backend.get();
-            layernorm_gpu_backend_ptr = layernorm_gpu_backend.get();
-            gelu_gpu_backend_ptr = gelu_gpu_backend.get();
-        }
-#endif
 
         const double setup_ms = elapsed_ms(setup_start);
 
@@ -1183,29 +889,16 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] QKV\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        linear::LinearQkvResult qkv = linear::run_linear_qkv(
-            qkv_config, qkv_context, qkv_public_key, qkv_secret_key,
-            qkv_modpack_keys, input_shares, qkv_weights,
-            qkv_gpu_backend_ptr);
-#else
         linear::LinearQkvResult qkv = linear::run_linear_qkv(
             qkv_config, qkv_context, qkv_modpack_keys,
             input_shares, qkv_weights);
-#endif
         stages.push_back({"QKV", qkv.total_ms, qkv_comm(qkv)});
 
         if (verbose) {
             std::cerr << "[encoder] Attention score\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        linear::LinearScoreResult score = linear::run_linear_score(
-            score_config, score_context, score_public_key, score_secret_key,
-            score_galois_keys, score_relin_keys, qkv.q, qkv.k);
-#else
         linear::LinearScoreResult score = linear::run_linear_score(
             score_config, score_context, score_key_bundle, qkv.q, qkv.k);
-#endif
         stages.push_back({"Attention score", score.total_ms,
                           linear_score_comm(score)});
         if (verbose) {
@@ -1220,18 +913,10 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] softmax_euston\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        nolinear::EustonSoftmaxResult softmax =
-            nolinear::run_euston_softmax_mpc(
-                softmax_config, softmax_context, softmax_public_key,
-                softmax_secret_key, softmax_galois_keys, softmax_relin_keys,
-                score.scores, softmax_gpu_backend_ptr);
-#else
         nolinear::EustonSoftmaxResult softmax =
             nolinear::run_euston_softmax_mpc(
                 softmax_config, softmax_context, softmax_key_bundle,
                 score.scores);
-#endif
         stages.push_back({"softmax_euston", softmax.total_ms,
                           softmax_comm(softmax)});
         if (verbose) {
@@ -1244,32 +929,18 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] Attention head\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        linear::AttentionHeadResult attention = linear::run_attention_head(
-            attention_config, attention_context, attention_public_key,
-            attention_secret_key, attention_galois_keys, attention_relin_keys,
-            softmax.probabilities_mpc, qkv.v);
-#else
         linear::AttentionHeadResult attention = linear::run_attention_head(
             attention_config, attention_context, attention_key_bundle,
             softmax.probabilities_mpc, qkv.v);
-#endif
         stages.push_back({"Attention head", attention.total_ms,
                           attention_head_comm(attention)});
 
         if (verbose) {
             std::cerr << "[encoder] Multi-head attention\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        linear::MultiHeadAttentionResult mha = linear::run_multi_head_attention(
-            mha_config, mha_context, mha_public_key, mha_secret_key,
-            mha_modpack_keys, attention.output_transposed, mha_weight_transposed,
-            mha_gpu_backend_ptr);
-#else
         linear::MultiHeadAttentionResult mha = linear::run_multi_head_attention(
             mha_config, mha_context, mha_modpack_keys,
             attention.output_transposed, mha_weight_transposed);
-#endif
         stages.push_back({"Multi-head attention", mha.total_ms,
                           multi_head_comm(mha)});
         if (verbose) {
@@ -1298,19 +969,10 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] LayerNorm 1\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        nolinear::EustonLayerNormResult layernorm1 =
-            nolinear::run_euston_layernorm(
-                layernorm1_config, layernorm_context, layernorm_public_key,
-                layernorm_secret_key, layernorm_galois_keys,
-                layernorm_relin_keys, attn_residual,
-                layernorm_gpu_backend_ptr);
-#else
         nolinear::EustonLayerNormResult layernorm1 =
             nolinear::run_euston_layernorm(
                 layernorm1_config, layernorm_context, layernorm_key_bundle,
                 attn_residual);
-#endif
         stages.push_back({"LayerNorm 1", layernorm1.total_ms,
                           layernorm_comm(layernorm1)});
         if (verbose) {
@@ -1325,16 +987,9 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] FC1\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        linear::LinearFc1Result fc1 = linear::run_linear_fc1(
-            fc1_config, fc1_context, fc1_public_key, fc1_secret_key,
-            fc1_modpack_keys, layernorm1.normalized_mpc,
-            fc1_weight_transposed, fc1_gpu_backend_ptr);
-#else
         linear::LinearFc1Result fc1 = linear::run_linear_fc1(
             fc1_config, fc1_context, fc1_modpack_keys,
             layernorm1.normalized_mpc, fc1_weight_transposed);
-#endif
         stages.push_back({"FC1", fc1.total_ms, fc1_comm(fc1)});
         if (verbose) {
             std::cerr << "[encoder] FC1 max_abs p0="
@@ -1348,16 +1003,9 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] GELU\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        nolinear::MoaiGeluResult gelu = nolinear::run_moai_gelu(
-            gelu_config, gelu_context, gelu_public_key, gelu_secret_key,
-            gelu_galois_keys, gelu_relin_keys, fc1.output_transposed,
-            gelu_gpu_backend_ptr);
-#else
         nolinear::MoaiGeluResult gelu = nolinear::run_moai_gelu(
             gelu_config, gelu_context, gelu_key_bundle,
             fc1.output_transposed);
-#endif
         stages.push_back({"GELU", gelu.total_ms, gelu_comm(gelu)});
         if (verbose) {
             std::cerr << "[encoder] GELU max_abs p0="
@@ -1371,16 +1019,9 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] FC2\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        linear::LinearFc2Result fc2 = linear::run_linear_fc2(
-            fc2_config, fc2_context, fc2_public_key, fc2_secret_key,
-            fc2_modpack_keys, gelu.gelu_mpc, fc2_weight_transposed,
-            fc2_gpu_backend_ptr);
-#else
         linear::LinearFc2Result fc2 = linear::run_linear_fc2(
             fc2_config, fc2_context, fc2_modpack_keys,
             gelu.gelu_mpc, fc2_weight_transposed);
-#endif
         stages.push_back({"FC2", fc2.total_ms, fc2_comm(fc2)});
 
         const auto ffn_residual_start = Clock::now();
@@ -1392,19 +1033,10 @@ int main(int argc, char** argv) {
         if (verbose) {
             std::cerr << "[encoder] LayerNorm 2\n";
         }
-#if HIPPO_ENABLE_SEAL_COMPAT
-        nolinear::EustonLayerNormResult layernorm2 =
-            nolinear::run_euston_layernorm(
-                layernorm2_config, layernorm_context, layernorm_public_key,
-                layernorm_secret_key, layernorm_galois_keys,
-                layernorm_relin_keys, ffn_residual,
-                layernorm_gpu_backend_ptr);
-#else
         nolinear::EustonLayerNormResult layernorm2 =
             nolinear::run_euston_layernorm(
                 layernorm2_config, layernorm_context, layernorm_key_bundle,
                 ffn_residual);
-#endif
         stages.push_back({"LayerNorm 2", layernorm2.total_ms,
                           layernorm_comm(layernorm2)});
 

@@ -66,6 +66,16 @@ void compute_ua_tower_device_to_device(
     size_t shared_dim,
     size_t poly_modulus_degree);
 
+void compute_ua_all_towers_device_to_device(
+    const uint64_t* device_a_tower_matrices,
+    const std::vector<int64_t>& encoded_u,
+    const std::vector<MontgomeryReducer>& reducers,
+    uint64_t* device_result_towers,
+    size_t tower_count,
+    size_t plaintext_rows,
+    size_t shared_dim,
+    size_t poly_modulus_degree);
+
 void compute_right_multiply_tower(
     const std::vector<uint64_t>& left_tower_matrix,
     const std::vector<int64_t>& encoded_right,

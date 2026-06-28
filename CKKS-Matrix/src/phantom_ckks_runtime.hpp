@@ -4,6 +4,7 @@
 #include "gpu_ckks_core.hpp"
 #include "phantom_ckks_parameters.hpp"
 
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -39,7 +40,13 @@ public:
         const std::vector<double>& values,
         double scale,
         std::size_t chain_index = 1);
+    PhantomPlaintext encode_complex(
+        const std::vector<std::complex<double>>& values,
+        double scale,
+        std::size_t chain_index = 1);
     std::vector<double> decode(const PhantomPlaintext& plaintext);
+    std::vector<std::complex<double>> decode_complex(
+        const PhantomPlaintext& plaintext);
     PhantomCiphertext encrypt_symmetric(const PhantomPlaintext& plaintext) const;
     PhantomCiphertext encrypt_asymmetric(const PhantomPlaintext& plaintext);
     PhantomPlaintext decrypt(const PhantomCiphertext& ciphertext);

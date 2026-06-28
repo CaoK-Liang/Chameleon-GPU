@@ -53,7 +53,7 @@ std::size_t groups_per_ciphertext(const EustonSoftmaxConfig& config) {
     return config.poly_modulus_degree / (2 * config.sequence_length);
 }
 
-std::vector<int> rotation_steps(const EustonSoftmaxConfig& config) {
+std::vector<int> softmax_rotation_steps_impl(const EustonSoftmaxConfig& config) {
     const std::size_t stride = groups_per_ciphertext(config);
     std::vector<int> steps;
     for (std::size_t block = 1; block < config.sequence_length; block <<= 1) {
@@ -313,7 +313,7 @@ ckks_matrix::GpuPackedRlweCiphertexts row_sum_by_rotations_gpu(
     EustonSoftmaxStage& stage) {
     const auto start = Clock::now();
     auto sums = no_seal_eval::rotate_add_sums(
-        runtime_context, exp_ciphertexts, rotation_steps(config),
+        runtime_context, exp_ciphertexts, euston_softmax_rotation_steps(config),
         evaluation_keys);
     stage.online_ms = elapsed_ms(start);
     return sums;
@@ -517,12 +517,18 @@ void populate_softmax_result_shape(const EustonSoftmaxConfig& config,
     result.slot_ciphertexts =
         softmax_groups(config) / groups_per_ciphertext(config);
     result.slot_transfer_ciphertexts = (result.slot_ciphertexts + 1) / 2;
-    result.rotations_per_ciphertext = rotation_steps(config).size();
+    result.rotations_per_ciphertext = euston_softmax_rotation_steps(config).size();
     result.total_rotations =
         result.slot_ciphertexts * result.rotations_per_ciphertext;
 }
 
 }  // namespace
+
+std::vector<int> euston_softmax_rotation_steps(
+    const EustonSoftmaxConfig& config) {
+    validate_config(config);
+    return softmax_rotation_steps_impl(config);
+}
 
 EustonSoftmaxConfig bert_large_128_euston_softmax_config() {
     EustonSoftmaxConfig config;
@@ -547,7 +553,7 @@ std::vector<std::uint32_t> euston_softmax_galois_elts(
     const EustonSoftmaxConfig& config) {
     validate_config(config);
     std::vector<std::uint32_t> elts;
-    for (const int step : rotation_steps(config)) {
+    for (const int step : euston_softmax_rotation_steps(config)) {
         elts.push_back(no_seal_eval::galois_elt_from_step(
             config.poly_modulus_degree, 3, step));
     }

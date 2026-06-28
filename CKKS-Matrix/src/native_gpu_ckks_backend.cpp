@@ -1,6 +1,6 @@
 #include "native_gpu_ckks_backend.hpp"
 
-#if defined(CKKS_MATRIX_USE_CUDA_SEAL_NTT)
+#if defined(CKKS_MATRIX_USE_CUDA_NATIVE_NTT)
 #include "gpu_ckks_core.hpp"
 
 #include <algorithm>
