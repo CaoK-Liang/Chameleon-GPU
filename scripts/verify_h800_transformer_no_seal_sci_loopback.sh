@@ -47,6 +47,25 @@ if [[ ! -f "${EZPC_ROOT}/SCI/CMakeLists.txt" ]]; then
   exit 1
 fi
 
+patch_ezpc_sci_no_linear_he() {
+  local patch_file="${ROOT}/scripts/patches/ezpc_sci_no_linear_he.patch"
+  if grep -q 'option(SCI_BUILD_LINEAR_HE' "${EZPC_ROOT}/SCI/CMakeLists.txt"; then
+    return
+  fi
+  if [[ ! -f "${patch_file}" ]]; then
+    echo "Missing EzPC/SCI no-LinearHE patch: ${patch_file}" >&2
+    exit 1
+  fi
+  echo "Patching EzPC/SCI to make LinearHE/SEAL optional"
+  if git -C "${EZPC_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "${EZPC_ROOT}" apply --ignore-whitespace "${patch_file}"
+  else
+    patch -l -d "${EZPC_ROOT}" -p1 < "${patch_file}"
+  fi
+}
+
+patch_ezpc_sci_no_linear_he
+
 if command -v nvidia-smi >/dev/null; then
   nvidia-smi -L
 fi

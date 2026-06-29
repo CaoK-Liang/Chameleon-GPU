@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -166,6 +167,9 @@ struct RawRlweCiphertext {
     std::vector<std::vector<std::uint64_t>> components;
 };
 
+constexpr std::uint64_t kRawRlweCompactBatchMagic =
+    0x484950504f435054ULL;  // "HIPPOCPT"
+
 template <typename T>
 inline void append_trivial(std::vector<std::uint8_t>& out, const T& value) {
     static_assert(std::is_trivially_copyable<T>::value,
@@ -198,6 +202,64 @@ inline std::uint64_t raw_rlwe_wire_bytes(
         ciphertext.components.size() * ciphertext.degree *
         ciphertext.tower_count * sizeof(std::uint64_t));
     return bytes;
+}
+
+inline bool raw_rlwe_batch_has_shared_shape(
+    const std::vector<RawRlweCiphertext>& ciphertexts) {
+    if (ciphertexts.empty()) {
+        return false;
+    }
+    const auto& first = ciphertexts.front();
+    if (first.degree == 0 || first.tower_count == 0 ||
+        first.components.size() < 2) {
+        return false;
+    }
+    for (const auto& ciphertext : ciphertexts) {
+        if (ciphertext.parms_id != first.parms_id ||
+            ciphertext.scale != first.scale ||
+            ciphertext.degree != first.degree ||
+            ciphertext.tower_count != first.tower_count ||
+            ciphertext.components.size() != first.components.size()) {
+            return false;
+        }
+        const std::size_t words_per_component =
+            ciphertext.degree * ciphertext.tower_count;
+        for (const auto& component : ciphertext.components) {
+            if (component.size() != words_per_component) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline std::uint64_t raw_rlwe_compact_batch_wire_bytes_for_shape(
+    std::size_t ciphertext_count,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t component_count) {
+    std::uint64_t bytes = sizeof(std::uint64_t);  // send_bytes length prefix
+    bytes += sizeof(std::uint64_t);               // compact batch magic
+    bytes += sizeof(std::uint64_t);               // ciphertext count
+    bytes += sizeof(ckks_matrix::GpuBackendParmsId);
+    bytes += sizeof(double);
+    bytes += 3 * sizeof(std::uint64_t);
+    bytes += static_cast<std::uint64_t>(
+        ciphertext_count * component_count * degree * tower_count *
+        sizeof(std::uint64_t));
+    return bytes;
+}
+
+inline std::uint64_t raw_rlwe_batch_wire_bytes_for_shape(
+    std::size_t ciphertext_count,
+    std::size_t degree,
+    std::size_t tower_count,
+    std::size_t component_count) {
+    if (ciphertext_count == 0) {
+        return 2 * sizeof(std::uint64_t);
+    }
+    return raw_rlwe_compact_batch_wire_bytes_for_shape(
+        ciphertext_count, degree, tower_count, component_count);
 }
 
 inline void append_raw_rlwe_ciphertext_payload(
@@ -289,6 +351,12 @@ inline RawRlweCiphertext unpack_raw_rlwe_ciphertext(
 
 inline std::uint64_t raw_rlwe_batch_wire_bytes(
     const std::vector<RawRlweCiphertext>& ciphertexts) {
+    if (raw_rlwe_batch_has_shared_shape(ciphertexts)) {
+        const auto& first = ciphertexts.front();
+        return raw_rlwe_compact_batch_wire_bytes_for_shape(
+            ciphertexts.size(), first.degree, first.tower_count,
+            first.components.size());
+    }
     std::uint64_t bytes = sizeof(std::uint64_t);
     bytes += sizeof(std::uint64_t);
     for (const auto& ciphertext : ciphertexts) {
@@ -297,11 +365,47 @@ inline std::uint64_t raw_rlwe_batch_wire_bytes(
     return bytes;
 }
 
+inline void append_raw_rlwe_ciphertext_components(
+    std::vector<std::uint8_t>& payload,
+    const RawRlweCiphertext& ciphertext) {
+    const std::size_t words_per_component =
+        ciphertext.degree * ciphertext.tower_count;
+    for (const auto& component : ciphertext.components) {
+        if (component.size() != words_per_component) {
+            throw std::invalid_argument("raw RLWE component shape mismatch");
+        }
+        const auto* component_bytes =
+            reinterpret_cast<const std::uint8_t*>(component.data());
+        payload.insert(
+            payload.end(), component_bytes,
+            component_bytes + component.size() * sizeof(std::uint64_t));
+    }
+}
+
 inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext_batch(
     const std::vector<RawRlweCiphertext>& ciphertexts) {
     std::vector<std::uint8_t> payload;
     payload.reserve(static_cast<std::size_t>(
         raw_rlwe_batch_wire_bytes(ciphertexts) - sizeof(std::uint64_t)));
+    if (raw_rlwe_batch_has_shared_shape(ciphertexts)) {
+        const auto& first = ciphertexts.front();
+        append_trivial(payload, kRawRlweCompactBatchMagic);
+        append_trivial(
+            payload, static_cast<std::uint64_t>(ciphertexts.size()));
+        const auto* parms_bytes =
+            reinterpret_cast<const std::uint8_t*>(&first.parms_id);
+        payload.insert(payload.end(), parms_bytes,
+                       parms_bytes + sizeof(ckks_matrix::GpuBackendParmsId));
+        append_trivial(payload, first.scale);
+        append_trivial(payload, static_cast<std::uint64_t>(first.degree));
+        append_trivial(payload, static_cast<std::uint64_t>(first.tower_count));
+        append_trivial(
+            payload, static_cast<std::uint64_t>(first.components.size()));
+        for (const auto& ciphertext : ciphertexts) {
+            append_raw_rlwe_ciphertext_components(payload, ciphertext);
+        }
+        return payload;
+    }
     append_trivial(
         payload, static_cast<std::uint64_t>(ciphertexts.size()));
     for (const auto& ciphertext : ciphertexts) {
@@ -310,10 +414,10 @@ inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext_batch(
     return payload;
 }
 
-inline std::vector<RawRlweCiphertext> unpack_raw_rlwe_ciphertext_batch(
-    const std::vector<std::uint8_t>& payload) {
-    std::size_t offset = 0;
-    const std::uint64_t count = read_trivial<std::uint64_t>(payload, offset);
+inline std::vector<RawRlweCiphertext> unpack_raw_rlwe_ciphertext_batch_legacy(
+    const std::vector<std::uint8_t>& payload,
+    std::size_t& offset,
+    std::uint64_t count) {
     if (count > static_cast<std::uint64_t>(
                     std::numeric_limits<std::size_t>::max())) {
         throw std::runtime_error("raw RLWE batch is too large");
@@ -323,6 +427,79 @@ inline std::vector<RawRlweCiphertext> unpack_raw_rlwe_ciphertext_batch(
     for (std::uint64_t i = 0; i < count; ++i) {
         ciphertexts.push_back(
             unpack_raw_rlwe_ciphertext_payload_at(payload, offset));
+    }
+    return ciphertexts;
+}
+
+inline std::vector<RawRlweCiphertext> unpack_raw_rlwe_ciphertext_batch_compact(
+    const std::vector<std::uint8_t>& payload,
+    std::size_t& offset) {
+    const std::uint64_t count = read_trivial<std::uint64_t>(payload, offset);
+    if (count > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::size_t>::max())) {
+        throw std::runtime_error("compact raw RLWE batch is too large");
+    }
+    RawRlweCiphertext shared;
+    if (payload.size() - offset < sizeof(ckks_matrix::GpuBackendParmsId)) {
+        throw std::runtime_error("compact raw RLWE batch is truncated");
+    }
+    std::memcpy(&shared.parms_id, payload.data() + offset,
+                sizeof(ckks_matrix::GpuBackendParmsId));
+    offset += sizeof(ckks_matrix::GpuBackendParmsId);
+    shared.scale = read_trivial<double>(payload, offset);
+    shared.degree = static_cast<std::size_t>(
+        read_trivial<std::uint64_t>(payload, offset));
+    shared.tower_count = static_cast<std::size_t>(
+        read_trivial<std::uint64_t>(payload, offset));
+    const std::size_t component_count = static_cast<std::size_t>(
+        read_trivial<std::uint64_t>(payload, offset));
+    if (shared.degree == 0 || shared.tower_count == 0 ||
+        component_count < 2) {
+        throw std::runtime_error("compact raw RLWE batch has invalid shape");
+    }
+
+    const std::size_t words_per_component =
+        shared.degree * shared.tower_count;
+    const std::size_t component_bytes =
+        words_per_component * sizeof(std::uint64_t);
+    std::vector<RawRlweCiphertext> ciphertexts;
+    ciphertexts.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t i = 0; i < count; ++i) {
+        RawRlweCiphertext ciphertext;
+        ciphertext.parms_id = shared.parms_id;
+        ciphertext.scale = shared.scale;
+        ciphertext.degree = shared.degree;
+        ciphertext.tower_count = shared.tower_count;
+        ciphertext.components.assign(
+            component_count,
+            std::vector<std::uint64_t>(words_per_component, 0));
+        for (auto& component : ciphertext.components) {
+            if (payload.size() - offset < component_bytes) {
+                throw std::runtime_error(
+                    "compact raw RLWE batch is truncated");
+            }
+            std::memcpy(component.data(), payload.data() + offset,
+                        component_bytes);
+            offset += component_bytes;
+        }
+        ciphertexts.push_back(std::move(ciphertext));
+    }
+    return ciphertexts;
+}
+
+inline std::vector<RawRlweCiphertext> unpack_raw_rlwe_ciphertext_batch(
+    const std::vector<std::uint8_t>& payload) {
+    std::size_t offset = 0;
+    const std::uint64_t first_word =
+        read_trivial<std::uint64_t>(payload, offset);
+    std::vector<RawRlweCiphertext> ciphertexts;
+    if (first_word == kRawRlweCompactBatchMagic) {
+        ciphertexts =
+            unpack_raw_rlwe_ciphertext_batch_compact(payload, offset);
+    } else {
+        ciphertexts =
+            unpack_raw_rlwe_ciphertext_batch_legacy(
+                payload, offset, first_word);
     }
     if (offset != payload.size()) {
         throw std::runtime_error("raw RLWE batch payload has trailing bytes");
@@ -366,6 +543,24 @@ download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
     ckks_matrix::gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
         backend.gpu_context(packed.parms_id), clone, mask);
     return ckks_matrix::gpu::gpu_download_rlwe_ciphertext(clone);
+}
+
+inline ckks_matrix::gpu::GpuDeviceRlweCiphertext
+clone_gpu_rlwe_ciphertext_with_c0_ntt_mask(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const ckks_matrix::GpuPackedRlweCiphertexts& packed,
+    std::size_t index,
+    const std::vector<std::uint64_t>& c0_ntt_mask) {
+    if (index >= packed.ciphertexts.size() || !packed.ciphertexts[index]) {
+        throw std::invalid_argument("GPU RLWE ciphertext index is invalid");
+    }
+    auto clone = ckks_matrix::gpu::gpu_clone_rlwe_ciphertext(
+        *packed.ciphertexts[index]);
+    auto mask = ckks_matrix::gpu::gpu_upload_rns_poly(
+        backend.gpu_context(packed.parms_id), c0_ntt_mask);
+    ckks_matrix::gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
+        backend.gpu_context(packed.parms_id), clone, mask);
+    return clone;
 }
 
 }  // namespace gpu_bridge_detail

@@ -40,6 +40,10 @@ std::vector<std::uint32_t> make_configured_galois_elts(
                          parameters.rotation_steps);
     elts.insert(elts.end(), parameters.galois_elts.begin(),
                 parameters.galois_elts.end());
+    if (parameters.generate_evaluation_keys) {
+        elts.push_back(static_cast<std::uint32_t>(
+            2 * parameters.poly_modulus_degree - 1));
+    }
     std::sort(elts.begin(), elts.end());
     elts.erase(std::unique(elts.begin(), elts.end()), elts.end());
     return elts;
