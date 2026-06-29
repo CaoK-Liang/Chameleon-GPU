@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_mlwe_pipeline.hpp"
 #include "gpu_rlwe_pipeline.hpp"
 #include "linear/conversion_profile.hpp"
 #include "linear/mpc_types.hpp"
@@ -58,6 +59,7 @@ using LinearFc2RuntimeContext = ckks_matrix::GpuCkksBackend;
 
 struct LinearFc2KeyBundle {
     std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+    mutable ckks_matrix::GpuPlainMatrixEncodingCache weight_encoding_cache;
 };
 
 LinearFc2Result run_linear_fc2(

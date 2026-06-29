@@ -167,6 +167,9 @@ int main(int argc, char** argv) {
             legacy_threads.empty() ? "32" : legacy_threads,
             32, "MPC threads");
         const bool verbose = has_arg(argc, argv, "--verbose");
+        const bool profile_ops =
+            has_arg(argc, argv, "--profile-ops") ||
+            env_flag_enabled("HIPPO_PROFILE_OPS", false);
         const runtime::TwoPartyConfig two_party_config =
             runtime::parse_two_party_config(argc, argv);
         std::unique_ptr<runtime::TwoPartyRuntime> two_party;
@@ -567,6 +570,8 @@ int main(int argc, char** argv) {
 
             std::vector<StageSummary> layer_stages;
             const auto layer_start = Clock::now();
+            runtime::ScopedNvtxRange layer_nvtx(
+                runtime::nvtx_encoder_layer_name(layer));
 
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -576,9 +581,13 @@ int main(int argc, char** argv) {
                           << '\n';
                 std::cerr << "[encoder24] layer " << layer << " QKV\n";
             }
-            linear::LinearQkvResult qkv = linear::run_linear_qkv(
-                qkv_config, qkv_context, qkv_modpack_keys,
-                state_shares, qkv_weights);
+            linear::LinearQkvResult qkv = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "QKV"));
+                return linear::run_linear_qkv(
+                    qkv_config, qkv_context, qkv_modpack_keys,
+                    state_shares, qkv_weights);
+            }();
             layer_stages.push_back({"QKV", qkv.total_ms, qkv_comm(qkv)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -639,8 +648,13 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Attention score\n";
             }
-            linear::LinearScoreResult score = linear::run_linear_score(
-                score_config, score_context, score_key_bundle, qkv.q, qkv.k);
+            linear::LinearScoreResult score = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "Attention score"));
+                return linear::run_linear_score(
+                    score_config, score_context, score_key_bundle, qkv.q,
+                    qkv.k);
+            }();
             layer_stages.push_back({"Attention score", score.total_ms,
                                     linear_score_comm(score)});
             if (verbose && !two_party) {
@@ -674,10 +688,13 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " softmax_euston\n";
             }
-            nolinear::EustonSoftmaxResult softmax =
-                nolinear::run_euston_softmax_mpc(
+            nolinear::EustonSoftmaxResult softmax = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "softmax_euston"));
+                return nolinear::run_euston_softmax_mpc(
                     softmax_config, softmax_context, softmax_key_bundle,
                     score.scores);
+            }();
             layer_stages.push_back({"softmax_euston", softmax.total_ms,
                                     softmax_comm(softmax)});
             if (verbose && !two_party) {
@@ -740,9 +757,13 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Attention head\n";
             }
-            linear::AttentionHeadResult attention = linear::run_attention_head(
-                attention_config, attention_context, attention_key_bundle,
-                softmax.probabilities_mpc, qkv.v);
+            linear::AttentionHeadResult attention = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "Attention head"));
+                return linear::run_attention_head(
+                    attention_config, attention_context, attention_key_bundle,
+                    softmax.probabilities_mpc, qkv.v);
+            }();
             layer_stages.push_back({"Attention head", attention.total_ms,
                                     attention_head_comm(attention)});
             if (verbose && !two_party) {
@@ -780,9 +801,14 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Multi-head attention\n";
             }
-            linear::MultiHeadAttentionResult mha = linear::run_multi_head_attention(
-                mha_config, mha_context, mha_modpack_keys,
-                attention.output_transposed, mha_weight_transposed);
+            linear::MultiHeadAttentionResult mha = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(
+                        layer, "Multi-head attention"));
+                return linear::run_multi_head_attention(
+                    mha_config, mha_context, mha_modpack_keys,
+                    attention.output_transposed, mha_weight_transposed);
+            }();
             layer_stages.push_back({"Multi-head attention", mha.total_ms,
                                     multi_head_comm(mha)});
             if (verbose) {
@@ -847,8 +873,12 @@ int main(int argc, char** argv) {
                           << " Residual add after attention\n";
             }
             const auto attn_residual_start = Clock::now();
-            linear::MpcMatrixShares attn_residual =
-                add_shares(state_shares, mha.output_transposed);
+            linear::MpcMatrixShares attn_residual = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(
+                        layer, "Residual add after attention"));
+                return add_shares(state_shares, mha.output_transposed);
+            }();
             layer_stages.push_back({"Residual add after attention",
                                     elapsed_ms(attn_residual_start), 0});
             if (verbose) {
@@ -895,10 +925,13 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm 1\n";
             }
-            nolinear::EustonLayerNormResult layernorm1 =
-                nolinear::run_euston_layernorm(
+            nolinear::EustonLayerNormResult layernorm1 = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "LayerNorm 1"));
+                return nolinear::run_euston_layernorm(
                     layernorm1_config, layernorm_context,
                     layernorm_key_bundle, attn_residual);
+            }();
             layer_stages.push_back({"LayerNorm 1", layernorm1.total_ms,
                                     layernorm_comm(layernorm1)});
             if (verbose) {
@@ -928,9 +961,13 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " FC1\n";
             }
-            linear::LinearFc1Result fc1 = linear::run_linear_fc1(
-                fc1_config, fc1_context, fc1_modpack_keys,
-                layernorm1.normalized_mpc, fc1_weight_transposed);
+            linear::LinearFc1Result fc1 = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "FC1"));
+                return linear::run_linear_fc1(
+                    fc1_config, fc1_context, fc1_modpack_keys,
+                    layernorm1.normalized_mpc, fc1_weight_transposed);
+            }();
             layer_stages.push_back({"FC1", fc1.total_ms, fc1_comm(fc1)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -982,9 +1019,13 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " GELU\n";
             }
-            nolinear::MoaiGeluResult gelu = nolinear::run_moai_gelu(
-                gelu_config, gelu_context, gelu_key_bundle,
-                fc1.output_transposed);
+            nolinear::MoaiGeluResult gelu = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "GELU"));
+                return nolinear::run_moai_gelu(
+                    gelu_config, gelu_context, gelu_key_bundle,
+                    fc1.output_transposed);
+            }();
             layer_stages.push_back({"GELU", gelu.total_ms, gelu_comm(gelu)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -997,9 +1038,13 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " FC2\n";
             }
-            linear::LinearFc2Result fc2 = linear::run_linear_fc2(
-                fc2_config, fc2_context, fc2_modpack_keys,
-                gelu.gelu_mpc, fc2_weight_transposed);
+            linear::LinearFc2Result fc2 = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "FC2"));
+                return linear::run_linear_fc2(
+                    fc2_config, fc2_context, fc2_modpack_keys,
+                    gelu.gelu_mpc, fc2_weight_transposed);
+            }();
             layer_stages.push_back({"FC2", fc2.total_ms, fc2_comm(fc2)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -1033,8 +1078,13 @@ int main(int argc, char** argv) {
                           << " Residual add after FFN\n";
             }
             const auto ffn_residual_start = Clock::now();
-            linear::MpcMatrixShares ffn_residual =
-                add_shares(layernorm1.normalized_mpc, fc2.output_transposed);
+            linear::MpcMatrixShares ffn_residual = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(
+                        layer, "Residual add after FFN"));
+                return add_shares(layernorm1.normalized_mpc,
+                                  fc2.output_transposed);
+            }();
             layer_stages.push_back({"Residual add after FFN",
                                     elapsed_ms(ffn_residual_start), 0});
             if (verbose) {
@@ -1049,10 +1099,13 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm 2\n";
             }
-            nolinear::EustonLayerNormResult layernorm2 =
-                nolinear::run_euston_layernorm(
+            nolinear::EustonLayerNormResult layernorm2 = [&] {
+                runtime::ScopedNvtxRange nvtx(
+                    runtime::nvtx_encoder_stage_name(layer, "LayerNorm 2"));
+                return nolinear::run_euston_layernorm(
                     layernorm2_config, layernorm_context,
                     layernorm_key_bundle, ffn_residual);
+            }();
             layer_stages.push_back({"LayerNorm 2", layernorm2.total_ms,
                                     layernorm_comm(layernorm2)});
             if (verbose) {
@@ -1080,6 +1133,12 @@ int main(int argc, char** argv) {
                       << layernorm1_config.calibration_sum_sq
                       << " ln2_calib=" << layernorm2_config.calibration_sum_sq
                       << std::defaultfloat << '\n';
+            if (profile_ops) {
+                std::cout << "encoder_layer[" << layer << "] ";
+                print_encoder_operator_profiles(
+                    qkv, score, softmax, attention, mha, layernorm1, fc1,
+                    gelu, fc2, layernorm2);
+            }
 
             state_shares = std::move(layernorm2.normalized_mpc);
             reference_state = std::move(layernorm2_reference);

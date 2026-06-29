@@ -7,6 +7,7 @@
 #include "phantom_gpu_ckks_backend.hpp"
 #endif
 #include "runtime/gpu_coefficient_bridge.hpp"
+#include "runtime/nvtx_range.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 #include <algorithm>
@@ -17,12 +18,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <future>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -53,6 +56,26 @@ bool env_enabled_or_default(const char* name, bool default_value) {
                    });
     return !(value == "0" || value == "false" ||
              value == "off" || value == "no");
+}
+
+bool batch_cmt_native_galois_enabled() {
+    return env_enabled_or_default("HIPPO_BATCH_CMT_NATIVE_GALOIS", false);
+}
+
+bool batch_cmt_many_galois_enabled() {
+    return env_enabled_or_default("HIPPO_BATCH_CMT_MANY_GALOIS", false);
+}
+
+bool cmt_batched_independent_galois_enabled() {
+    return env_enabled_or_default("HIPPO_CMT_HOISTED_GALOIS", false);
+}
+
+bool cmt_rk_direct_enabled() {
+    return env_enabled_or_default("HIPPO_CMT_RK_DIRECT", true);
+}
+
+bool cmt_rk_batch_keys_enabled() {
+    return env_enabled_or_default("HIPPO_CMT_RK_BATCH_KEYS", true);
 }
 
 #if HIPPO_ENABLE_PHANTOM
@@ -396,17 +419,14 @@ std::uint64_t encode_sinc_coeff_to_mod_checked(double value,
     }
 }
 
-std::vector<std::uint64_t> encode_complex_sinc_column_ntt(
-    const ckks_matrix::GpuCkksBackend& runtime_context,
-    ckks_matrix::GpuBackendParmsId parms_id,
+std::vector<std::uint64_t> encode_complex_sinc_column_coeffs(
+    const ckks_matrix::GpuCkksLevelInfo& level,
     const std::vector<ComplexMatrix>& blocks,
     std::size_t matrix_dim,
     long double scale,
     const SincPackingPrecompute& precompute,
     std::size_t col,
     const char* label) {
-    const ckks_matrix::GpuCkksLevelInfo level =
-        runtime_context.level_info(parms_id);
     const std::size_t ring_degree = level.poly_modulus_degree;
     const std::vector<std::uint64_t>& moduli = level.coeff_moduli;
     std::vector<std::uint64_t> plain_coeffs(
@@ -433,10 +453,100 @@ std::vector<std::uint64_t> encode_complex_sinc_column_ntt(
             }
         }
     }
-    return runtime_context
-        .encode_coefficients(
-            parms_id, plain_coeffs, static_cast<double>(scale), true)
-        .coeffs;
+    return plain_coeffs;
+}
+
+std::size_t normalized_sinc_column_threads(
+    int requested_threads,
+    std::size_t column_count) {
+    if (column_count == 0) {
+        return 0;
+    }
+    const std::size_t requested =
+        requested_threads <= 1
+            ? std::size_t{1}
+            : static_cast<std::size_t>(requested_threads);
+    return std::max<std::size_t>(
+        1, std::min<std::size_t>(requested, column_count));
+}
+
+int sinc_to_mpc_column_threads() {
+    const char* env = std::getenv("HIPPO_SINC_TO_MPC_COLUMN_THREADS");
+    if (env != nullptr && *env != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && parsed > 0) {
+            return static_cast<int>(parsed);
+        }
+    }
+    const unsigned hardware_threads = std::thread::hardware_concurrency();
+    if (hardware_threads == 0) {
+        return 32;
+    }
+    return static_cast<int>(std::min<unsigned>(32, hardware_threads));
+}
+
+std::vector<std::vector<std::uint64_t>> encode_complex_sinc_columns_ntt_batch(
+    const ckks_matrix::GpuCkksBackend& runtime_context,
+    ckks_matrix::GpuBackendParmsId parms_id,
+    const std::vector<ComplexMatrix>& blocks,
+    std::size_t matrix_dim,
+    long double scale,
+    const SincPackingPrecompute& precompute,
+    int column_threads,
+    const char* label) {
+    const ckks_matrix::GpuCkksLevelInfo level =
+        runtime_context.level_info(parms_id);
+    const std::size_t ring_degree = level.poly_modulus_degree;
+    const std::size_t word_count = level.coeff_moduli.size() * ring_degree;
+    std::vector<std::vector<std::uint64_t>> plains(matrix_dim);
+
+    const std::size_t worker_count =
+        normalized_sinc_column_threads(column_threads, matrix_dim);
+    if (worker_count == 1) {
+        for (std::size_t col = 0; col < matrix_dim; ++col) {
+            plains[col] = encode_complex_sinc_column_coeffs(
+                level, blocks, matrix_dim, scale, precompute, col, label);
+        }
+    } else {
+        std::vector<std::future<void>> futures;
+        futures.reserve(worker_count);
+        for (std::size_t worker = 0; worker < worker_count; ++worker) {
+            futures.push_back(std::async(
+                std::launch::async,
+                [&, worker]() {
+                    for (std::size_t col = worker; col < matrix_dim;
+                         col += worker_count) {
+                        plains[col] = encode_complex_sinc_column_coeffs(
+                            level, blocks, matrix_dim, scale, precompute, col,
+                            label);
+                    }
+                }));
+        }
+        for (auto& future : futures) {
+            future.get();
+        }
+    }
+
+    std::vector<std::uint64_t> flat;
+    flat.resize(matrix_dim * word_count);
+    for (std::size_t col = 0; col < matrix_dim; ++col) {
+        if (plains[col].size() != word_count) {
+            throw std::runtime_error("SinC plaintext batch shape mismatch");
+        }
+        std::copy(
+            plains[col].begin(), plains[col].end(),
+            flat.begin() + static_cast<std::ptrdiff_t>(col * word_count));
+    }
+    ckks_matrix::gpu::gpu_forward_seal_ntt_batched_inplace(
+        runtime_context.gpu_context(parms_id), flat, matrix_dim);
+    for (std::size_t col = 0; col < matrix_dim; ++col) {
+        std::copy(
+            flat.begin() + static_cast<std::ptrdiff_t>(col * word_count),
+            flat.begin() + static_cast<std::ptrdiff_t>((col + 1) * word_count),
+            plains[col].begin());
+    }
+    return plains;
 }
 
 void negate_ntt_plain_inplace(
@@ -452,6 +562,25 @@ void negate_ntt_plain_inplace(
         for (std::size_t i = 0; i < ring_degree; ++i) {
             const std::uint64_t value = plain_ntt[base + i];
             plain_ntt[base + i] = value == 0 ? 0 : modulus - value;
+        }
+    }
+}
+
+void add_ntt_plain_inplace(
+    std::vector<std::uint64_t>& lhs,
+    const std::vector<std::uint64_t>& rhs,
+    const std::vector<std::uint64_t>& moduli,
+    std::size_t ring_degree) {
+    if (lhs.size() != rhs.size() ||
+        lhs.size() != moduli.size() * ring_degree) {
+        throw std::invalid_argument("SinC NTT plain add shape mismatch");
+    }
+    for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
+        const std::uint64_t modulus = moduli[tower];
+        const std::size_t base = tower * ring_degree;
+        for (std::size_t i = 0; i < ring_degree; ++i) {
+            lhs[base + i] =
+                ckks_matrix::add_mod(lhs[base + i], rhs[base + i], modulus);
         }
     }
 }
@@ -493,15 +622,133 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
     result.columns.ciphertexts.reserve(matrix_dim);
     two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
 
+    const std::vector<std::vector<std::uint64_t>> p0_plain_ntts =
+        encode_complex_sinc_columns_ntt_batch(
+            runtime_context, parms_id, p0_blocks, matrix_dim, scale,
+            precompute, column_threads, "SinC encryption p0");
+    const std::vector<std::vector<std::uint64_t>> p1_plain_ntts =
+        encode_complex_sinc_columns_ntt_batch(
+            runtime_context, parms_id, p1_blocks, matrix_dim, scale,
+            precompute, column_threads, "SinC encryption p1");
+
+#if HIPPO_ENABLE_PHANTOM
+    if (runtime == nullptr &&
+        env_enabled_or_default(
+            "HIPPO_SINC_PHANTOM_BATCH_ENCRYPT_ZERO", true)) {
+        if (const auto* phantom_backend =
+                phantom_linear_backend_or_null(runtime_context);
+            phantom_backend != nullptr) {
+            const std::size_t slot_count = ring_degree / 2;
+            std::vector<std::vector<std::complex<double>>> zero_slots(
+                matrix_dim,
+                std::vector<std::complex<double>>(
+                    slot_count, std::complex<double>{0.0, 0.0}));
+            result.columns = phantom_backend->encrypt_symmetric_slot_batch(
+                parms_id, zero_slots, static_cast<double>(scale));
+            result.columns.clear_residency();
+            if (result.columns.ciphertexts.size() != matrix_dim) {
+                throw std::runtime_error(
+                    "Phantom batch encrypt-zero column count mismatch");
+            }
+            const auto& gpu_context = runtime_context.gpu_context(parms_id);
+            for (std::size_t col = 0; col < matrix_dim; ++col) {
+                std::vector<std::uint64_t> combined_plain_ntt =
+                    p0_plain_ntts[col];
+                add_ntt_plain_inplace(
+                    combined_plain_ntt, p1_plain_ntts[col],
+                    level.coeff_moduli, ring_degree);
+                auto device_plain = ckks_matrix::gpu::gpu_upload_rns_poly(
+                    gpu_context, combined_plain_ntt);
+                ckks_matrix::gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
+                    gpu_context, *result.columns.ciphertexts[col],
+                    device_plain);
+
+                two_party::gpu_bridge_detail::RawRlweCiphertext raw;
+                raw.parms_id = parms_id;
+                raw.scale = static_cast<double>(scale);
+                raw.degree = ring_degree;
+                raw.tower_count = level.coeff_moduli.size();
+                raw.components.resize(2);
+                result.profile.online_comm_bytes +=
+                    two_party::gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
+            }
+            result.profile.online_ms = elapsed_ms(total_start);
+            finish_profile(result.profile);
+            return result;
+        }
+    }
+#endif
+
+    if (runtime != nullptr) {
+        if (runtime->is_alice()) {
+            std::vector<two_party::gpu_bridge_detail::RawRlweCiphertext>
+                raw_columns;
+            raw_columns.reserve(matrix_dim);
+            for (std::size_t col = 0; col < matrix_dim; ++col) {
+                const auto online_start = Clock::now();
+                std::vector<std::vector<std::uint64_t>> encrypted_components =
+                    runtime_context.encrypt_zero_rlwe(
+                        parms_id, static_cast<double>(scale));
+                two_party::gpu_bridge_detail::add_ntt_plain_to_components_c0(
+                    encrypted_components, p0_plain_ntts[col],
+                    level.coeff_moduli, ring_degree);
+
+                two_party::gpu_bridge_detail::RawRlweCiphertext raw;
+                raw.parms_id = parms_id;
+                raw.scale = static_cast<double>(scale);
+                raw.degree = ring_degree;
+                raw.tower_count = level.coeff_moduli.size();
+                raw.components = std::move(encrypted_components);
+                raw_columns.push_back(std::move(raw));
+                result.profile.online_ms += elapsed_ms(online_start);
+            }
+            result.profile.online_comm_bytes +=
+                two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes(
+                    raw_columns);
+            two_party::gpu_bridge_detail::send_raw_rlwe_ciphertext_batch(
+                *runtime, raw_columns);
+            result.profile.online_ms = elapsed_ms(total_start);
+            finish_profile(result.profile);
+            return result;
+        }
+
+        std::vector<two_party::gpu_bridge_detail::RawRlweCiphertext>
+            raw_columns =
+                two_party::gpu_bridge_detail::recv_raw_rlwe_ciphertext_batch(
+                    *runtime);
+        if (raw_columns.size() != matrix_dim) {
+            throw std::runtime_error(
+                "P1 received invalid GPU SinC ciphertext batch count");
+        }
+        result.profile.online_comm_bytes +=
+            two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes(
+                raw_columns);
+        for (std::size_t col = 0; col < matrix_dim; ++col) {
+            const auto online_start = Clock::now();
+            two_party::gpu_bridge_detail::RawRlweCiphertext& raw =
+                raw_columns[col];
+            if (raw.parms_id != parms_id ||
+                raw.degree != ring_degree ||
+                raw.tower_count != level.coeff_moduli.size()) {
+                throw std::runtime_error(
+                    "P1 received invalid GPU SinC ciphertext column");
+            }
+            two_party::gpu_bridge_detail::add_ntt_plain_to_components_c0(
+                raw.components, p1_plain_ntts[col], level.coeff_moduli,
+                ring_degree);
+            two_party::gpu_bridge_detail::append_raw_rlwe_to_gpu_packed(
+                runtime_context, result.columns, parms_id, raw.scale,
+                raw.components);
+            result.profile.online_ms += elapsed_ms(online_start);
+        }
+        result.profile.online_ms = elapsed_ms(total_start);
+        finish_profile(result.profile);
+        return result;
+    }
+
     for (std::size_t col = 0; col < matrix_dim; ++col) {
-        const std::vector<std::uint64_t> p0_plain_ntt =
-            encode_complex_sinc_column_ntt(
-                runtime_context, parms_id, p0_blocks, matrix_dim, scale,
-                precompute, col, "SinC encryption p0");
-        const std::vector<std::uint64_t> p1_plain_ntt =
-            encode_complex_sinc_column_ntt(
-                runtime_context, parms_id, p1_blocks, matrix_dim, scale,
-                precompute, col, "SinC encryption p1");
+        const std::vector<std::uint64_t>& p0_plain_ntt = p0_plain_ntts[col];
+        const std::vector<std::uint64_t>& p1_plain_ntt = p1_plain_ntts[col];
 
         const auto online_start = Clock::now();
         if (runtime && !runtime->is_alice()) {
@@ -610,16 +857,50 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
             }
         }
 
-        std::vector<std::complex<double>> p1_slots(
-            batch_count, {0.0, 0.0});
-        std::vector<double> p1_coeffs;
-        for (std::size_t col = 0; col < matrix_dim; ++col) {
-            if (runtime->is_alice()) {
-                two_party::gpu_bridge_detail::RawRlweCiphertext masked =
-                    two_party::gpu_bridge_detail::recv_raw_rlwe_ciphertext(
+        ckks_matrix::GpuBackendParmsId p1_parms_id{};
+        std::size_t p1_ring_degree = 0;
+        std::vector<std::uint64_t> p1_moduli;
+        double p1_active_scale = columns.scale;
+        std::vector<std::vector<std::uint64_t>> neg_p1_plain_ntts;
+        if (!runtime->is_alice()) {
+            p1_parms_id = columns.parms_id;
+            const ckks_matrix::GpuCkksLevelInfo level =
+                runtime_context.level_info(p1_parms_id);
+            p1_ring_degree = level.poly_modulus_degree;
+            p1_moduli = level.coeff_moduli;
+            if (p1_moduli.empty()) {
+                throw std::invalid_argument(
+                    "P1 GPU SinC->MPC saw empty modulus chain");
+            }
+            if (precompute.ring_degree != p1_ring_degree) {
+                throw std::invalid_argument(
+                    "P1 GPU SinC->MPC precompute ring mismatch");
+            }
+            neg_p1_plain_ntts = encode_complex_sinc_columns_ntt_batch(
+                runtime_context, p1_parms_id, shares.p1, matrix_dim,
+                p1_active_scale, precompute, sinc_to_mpc_column_threads(),
+                "SinC-to-MPC mask");
+            for (auto& plain_ntt : neg_p1_plain_ntts) {
+                negate_ntt_plain_inplace(
+                    plain_ntt, p1_moduli, p1_ring_degree);
+            }
+        }
+
+        if (runtime->is_alice()) {
+            std::vector<two_party::gpu_bridge_detail::RawRlweCiphertext>
+                masked_columns =
+                    two_party::gpu_bridge_detail::recv_raw_rlwe_ciphertext_batch(
                         *runtime);
-                shares.profile.online_comm_bytes +=
-                    two_party::gpu_bridge_detail::raw_rlwe_wire_bytes(masked);
+            if (masked_columns.size() != matrix_dim) {
+                throw std::runtime_error(
+                    "GPU SinC->MPC received invalid ciphertext batch count");
+            }
+            shares.profile.online_comm_bytes +=
+                two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes(
+                    masked_columns);
+            for (std::size_t col = 0; col < matrix_dim; ++col) {
+                two_party::gpu_bridge_detail::RawRlweCiphertext& masked =
+                    masked_columns[col];
                 const ckks_matrix::GpuCkksLevelInfo level =
                     runtime_context.level_info(masked.parms_id);
                 const std::size_t ring_degree = level.poly_modulus_degree;
@@ -661,68 +942,35 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
                         shares.p0[batch][row][col] = slots[batch];
                     }
                 }
-                continue;
             }
+            shares.profile.online_ms = elapsed_ms(total_start);
+            finish_profile(shares.profile);
+            return shares;
+        }
 
-            const ckks_matrix::GpuBackendParmsId parms_id = columns.parms_id;
-            const ckks_matrix::GpuCkksLevelInfo level =
-                runtime_context.level_info(parms_id);
-            const std::size_t ring_degree = level.poly_modulus_degree;
-            const std::vector<std::uint64_t>& moduli = level.coeff_moduli;
-            if (moduli.empty()) {
-                throw std::invalid_argument(
-                    "P1 GPU SinC->MPC saw empty modulus chain");
-            }
-            if (precompute.ring_degree != ring_degree) {
-                throw std::invalid_argument(
-                    "P1 GPU SinC->MPC precompute ring mismatch");
-            }
-            const double active_scale = columns.scale;
-            std::vector<std::uint64_t> neg_p1_plain_coeffs(
-                moduli.size() * ring_degree, 0);
-            for (std::size_t row = 0; row < matrix_dim; ++row) {
-                for (std::size_t batch = 0; batch < batch_count; ++batch) {
-                    p1_slots[batch] = shares.p1[batch][row][col];
-                }
-                sinc_complex_slots_encode_with_plan(
-                    precompute.dft_plan, p1_slots, p1_coeffs);
-                for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
-                    const std::uint64_t modulus = moduli[tower];
-                    const std::size_t base = tower * ring_degree;
-                    for (std::size_t h = 0; h < precompute.subring_degree;
-                         ++h) {
-                        const std::size_t coeff_index =
-                            precompute.coeff_index_map[
-                                row * precompute.subring_degree + h];
-                        neg_p1_plain_coeffs[base + coeff_index] =
-                            encode_sinc_coeff_to_mod_checked(
-                                p1_coeffs[h], active_scale, modulus,
-                                "SinC-to-MPC mask");
-                    }
-                }
-            }
-            std::vector<std::uint64_t> neg_p1_plain_ntt =
-                runtime_context
-                    .encode_coefficients(
-                        parms_id, neg_p1_plain_coeffs, active_scale, true)
-                    .coeffs;
-            negate_ntt_plain_inplace(
-                neg_p1_plain_ntt, moduli, ring_degree);
+        std::vector<two_party::gpu_bridge_detail::RawRlweCiphertext>
+            masked_columns;
+        masked_columns.reserve(matrix_dim);
+        for (std::size_t col = 0; col < matrix_dim; ++col) {
+            const std::vector<std::uint64_t>& neg_p1_plain_ntt =
+                neg_p1_plain_ntts[col];
 
             two_party::gpu_bridge_detail::RawRlweCiphertext masked;
-            masked.parms_id = parms_id;
-            masked.scale = active_scale;
-            masked.degree = ring_degree;
-            masked.tower_count = moduli.size();
+            masked.parms_id = p1_parms_id;
+            masked.scale = p1_active_scale;
+            masked.degree = p1_ring_degree;
+            masked.tower_count = p1_moduli.size();
             masked.components =
                 two_party::gpu_bridge_detail::
                     download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
                         runtime_context, columns, col, neg_p1_plain_ntt);
-            shares.profile.online_comm_bytes +=
-                two_party::gpu_bridge_detail::raw_rlwe_wire_bytes(masked);
-            two_party::gpu_bridge_detail::send_raw_rlwe_ciphertext(
-                *runtime, masked);
+            masked_columns.push_back(std::move(masked));
         }
+        shares.profile.online_comm_bytes +=
+            two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes(
+                masked_columns);
+        two_party::gpu_bridge_detail::send_raw_rlwe_ciphertext_batch(
+            *runtime, masked_columns);
 
         shares.profile.online_ms = elapsed_ms(total_start);
         finish_profile(shares.profile);
@@ -757,39 +1005,17 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
     }
 
     const double active_scale = columns.scale;
-    std::vector<std::complex<double>> p1_slots(
-        batch_count, {0.0, 0.0});
-    std::vector<double> p1_coeffs;
+    std::vector<std::vector<std::uint64_t>> neg_p1_plain_ntts =
+        encode_complex_sinc_columns_ntt_batch(
+            runtime_context, parms_id, shares.p1, matrix_dim, active_scale,
+            precompute, sinc_to_mpc_column_threads(), "SinC-to-MPC mask");
+    for (auto& plain_ntt : neg_p1_plain_ntts) {
+        negate_ntt_plain_inplace(plain_ntt, moduli, ring_degree);
+    }
+
     for (std::size_t col = 0; col < matrix_dim; ++col) {
-        std::vector<std::uint64_t> neg_p1_plain_coeffs(
-            moduli.size() * ring_degree, 0);
-        for (std::size_t row = 0; row < matrix_dim; ++row) {
-            for (std::size_t batch = 0; batch < batch_count; ++batch) {
-                p1_slots[batch] = shares.p1[batch][row][col];
-            }
-            sinc_complex_slots_encode_with_plan(
-                precompute.dft_plan, p1_slots, p1_coeffs);
-            for (std::size_t tower = 0; tower < moduli.size(); ++tower) {
-                const std::uint64_t modulus = moduli[tower];
-                const std::size_t base = tower * ring_degree;
-                for (std::size_t h = 0; h < precompute.subring_degree; ++h) {
-                    const std::size_t coeff_index =
-                        precompute.coeff_index_map[
-                            row * precompute.subring_degree + h];
-                    neg_p1_plain_coeffs[base + coeff_index] =
-                        encode_sinc_coeff_to_mod_checked(
-                            p1_coeffs[h], active_scale, modulus,
-                            "SinC-to-MPC mask");
-                }
-            }
-        }
-        std::vector<std::uint64_t> neg_p1_plain_ntt =
-            runtime_context
-                .encode_coefficients(
-                    parms_id, neg_p1_plain_coeffs, active_scale, true)
-                .coeffs;
-        negate_ntt_plain_inplace(
-            neg_p1_plain_ntt, moduli, ring_degree);
+        const std::vector<std::uint64_t>& neg_p1_plain_ntt =
+            neg_p1_plain_ntts[col];
 
         two_party::gpu_bridge_detail::RawRlweCiphertext masked;
         masked.parms_id = parms_id;
@@ -1524,10 +1750,10 @@ ckks_matrix::GpuPackedRlweCiphertexts sub_no_seal_gpu_rlwe_ciphertexts(
     return add_no_seal_gpu_rlwe_ciphertexts(backend, lhs, neg_rhs);
 }
 
-ckks_matrix::GpuPackedRlweCiphertexts tweak_subring_coeff_gpu(
-    const ckks_matrix::GpuCkksBackend& backend,
-    const ckks_matrix::GpuPackedRlweCiphertexts& input,
-    std::size_t subring_degree,
+	ckks_matrix::GpuPackedRlweCiphertexts tweak_subring_coeff_gpu_recursive(
+	    const ckks_matrix::GpuCkksBackend& backend,
+	    const ckks_matrix::GpuPackedRlweCiphertexts& input,
+	    std::size_t subring_degree,
     int sign) {
     const std::size_t dim = input.ciphertexts.size();
     if (dim == 0 || !is_power_of_two(dim)) {
@@ -1541,14 +1767,16 @@ ckks_matrix::GpuPackedRlweCiphertexts tweak_subring_coeff_gpu(
         backend.level_info(input.parms_id);
     const std::size_t ring_degree = level.poly_modulus_degree;
 
-    ckks_matrix::GpuPackedRlweCiphertexts even =
-        clone_no_seal_gpu_rlwe_ciphertext_range(input, 0, 2, dim / 2);
-    ckks_matrix::GpuPackedRlweCiphertexts odd =
-        clone_no_seal_gpu_rlwe_ciphertext_range(input, 1, 2, dim / 2);
-    ckks_matrix::GpuPackedRlweCiphertexts even_aux =
-        tweak_subring_coeff_gpu(backend, even, 2 * subring_degree, sign);
-    ckks_matrix::GpuPackedRlweCiphertexts odd_aux =
-        tweak_subring_coeff_gpu(backend, odd, 2 * subring_degree, sign);
+	    ckks_matrix::GpuPackedRlweCiphertexts even =
+	        clone_no_seal_gpu_rlwe_ciphertext_range(input, 0, 2, dim / 2);
+	    ckks_matrix::GpuPackedRlweCiphertexts odd =
+	        clone_no_seal_gpu_rlwe_ciphertext_range(input, 1, 2, dim / 2);
+	    ckks_matrix::GpuPackedRlweCiphertexts even_aux =
+	        tweak_subring_coeff_gpu_recursive(
+	            backend, even, 2 * subring_degree, sign);
+	    ckks_matrix::GpuPackedRlweCiphertexts odd_aux =
+	        tweak_subring_coeff_gpu_recursive(
+	            backend, odd, 2 * subring_degree, sign);
 
     ckks_matrix::GpuPackedRlweCiphertexts output =
         make_empty_no_seal_gpu_rlwe_like(input, dim);
@@ -1568,9 +1796,79 @@ ckks_matrix::GpuPackedRlweCiphertexts tweak_subring_coeff_gpu(
         output.ciphertexts[j] = std::move(sum.ciphertexts.front());
         output.ciphertexts[j + dim / 2] =
             std::move(diff.ciphertexts.front());
-    }
-    return output;
-}
+	    }
+	    return output;
+	}
+
+	ckks_matrix::GpuPackedRlweCiphertexts tweak_subring_coeff_gpu_iterative(
+	    const ckks_matrix::GpuCkksBackend& backend,
+	    const ckks_matrix::GpuPackedRlweCiphertexts& input,
+	    std::size_t subring_degree,
+	    int sign) {
+	    const std::size_t dim = input.ciphertexts.size();
+	    if (dim == 0 || !is_power_of_two(dim)) {
+	        throw std::invalid_argument(
+	            "GPU TWEAK subring input count must be power of two");
+	    }
+	    if (dim == 1) {
+	        return clone_no_seal_gpu_rlwe_ciphertexts(input);
+	    }
+	    const ckks_matrix::GpuCkksLevelInfo level =
+	        backend.level_info(input.parms_id);
+	    const std::size_t ring_degree = level.poly_modulus_degree;
+	    const int log_dim = log2_power_of_two_checked(dim);
+	    const auto& gpu_context = backend.gpu_context(input.parms_id);
+
+	    ckks_matrix::GpuPackedRlweCiphertexts data =
+	        make_empty_no_seal_gpu_rlwe_like(input, dim);
+	    data.ciphertexts.resize(dim);
+	    for (std::size_t i = 0; i < dim; ++i) {
+	        if (!input.ciphertexts[i]) {
+	            throw std::invalid_argument(
+	                "GPU TWEAK iterative input has an empty ciphertext");
+	        }
+	        const std::size_t reversed =
+	            reverse_bits_u32(static_cast<std::uint32_t>(i), log_dim);
+	        data.ciphertexts[reversed] =
+	            std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+	                ckks_matrix::gpu::gpu_clone_rlwe_ciphertext(
+	                    *input.ciphertexts[i]));
+	    }
+
+	    for (std::size_t len = 2; len <= dim; len <<= 1U) {
+	        const std::size_t half = len / 2;
+	        const std::size_t stage_subring = subring_degree * (dim / len);
+	        for (std::size_t base = 0; base < dim; base += len) {
+	            for (std::size_t j = 0; j < half; ++j) {
+	                auto& even_ptr = data.ciphertexts[base + j];
+	                auto& odd_ptr = data.ciphertexts[base + half + j];
+	                if (!even_ptr || !odd_ptr) {
+	                    throw std::invalid_argument(
+	                        "GPU TWEAK iterative saw an empty butterfly input");
+	                }
+	                const std::size_t exponent = signed_exponent(
+	                    2 * stage_subring * j, sign, ring_degree);
+	                ckks_matrix::gpu::
+	                    gpu_tweak_subring_butterfly_rlwe_coeff_inplace(
+	                        gpu_context, *even_ptr, *odd_ptr, exponent);
+	            }
+	        }
+	    }
+	    return data;
+	}
+
+	ckks_matrix::GpuPackedRlweCiphertexts tweak_subring_coeff_gpu(
+	    const ckks_matrix::GpuCkksBackend& backend,
+	    const ckks_matrix::GpuPackedRlweCiphertexts& input,
+	    std::size_t subring_degree,
+	    int sign) {
+	    if (!env_enabled_or_default("HIPPO_CMT_ITERATIVE_TWEAK", true)) {
+	        return tweak_subring_coeff_gpu_recursive(
+	            backend, input, subring_degree, sign);
+	    }
+	    return tweak_subring_coeff_gpu_iterative(
+	        backend, input, subring_degree, sign);
+	}
 
 NoSealGpuRkMatrix transpose_gpu_rk_matrix(
     const NoSealGpuRkMatrix& input) {
@@ -1648,13 +1946,153 @@ NoSealGpuRkMatrix multiply_gpu_rk_matrix(
     return result;
 }
 
-ckks_matrix::gpu::GpuDeviceRlweCiphertext
-gpu_rk_matrices_column_to_rlwe_ntt(
-    const ckks_matrix::gpu::GpuCkksContext& gpu_context,
-    const NoSealGpuRkMatrix& c0,
-    const NoSealGpuRkMatrix& c1,
-    std::size_t col,
-    double scale) {
+NoSealGpuRkMatrix make_empty_gpu_rk_matrix_like(
+    const NoSealGpuRkMatrix& input) {
+    validate_no_seal_gpu_rk_shape(input);
+    NoSealGpuRkMatrix result;
+    result.dim = input.dim;
+    result.subring_degree = input.subring_degree;
+    result.parms_id = input.parms_id;
+    const std::size_t tower_words =
+        input.dim * input.dim * input.subring_degree;
+    result.towers.reserve(input.towers.size());
+    for (std::size_t tower = 0; tower < input.towers.size(); ++tower) {
+        result.towers.emplace_back(tower_words);
+    }
+    return result;
+}
+
+NoSealGpuRkMatrix cmt_prepare_gpu_rk_matrix(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const NoSealGpuRkMatrix& input) {
+    validate_no_seal_gpu_rk_shape(input);
+    const ckks_matrix::GpuCkksLevelInfo level =
+        backend.level_info(input.parms_id);
+    if (input.towers.size() != level.coeff_moduli.size()) {
+        throw std::invalid_argument("device RK CMT prepare tower mismatch");
+    }
+    const int log_dim = log2_power_of_two_checked(input.dim);
+    NoSealGpuRkMatrix result;
+    result.dim = input.dim;
+    result.subring_degree = input.subring_degree;
+    result.parms_id = input.parms_id;
+    result.towers.reserve(input.towers.size());
+    for (std::size_t tower = 0; tower < input.towers.size(); ++tower) {
+        result.towers.push_back(
+            ckks_matrix::gpu::gpu_rk_matrix_cmt_prepare_tower(
+                input.towers[tower], input.dim, input.subring_degree,
+                level.coeff_moduli[tower], log_dim));
+    }
+    return result;
+}
+
+NoSealGpuRkMatrix bit_reverse_gpu_rk_matrix(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const NoSealGpuRkMatrix& input) {
+    validate_no_seal_gpu_rk_shape(input);
+    const ckks_matrix::GpuCkksLevelInfo level =
+        backend.level_info(input.parms_id);
+    if (input.towers.size() != level.coeff_moduli.size()) {
+        throw std::invalid_argument("device RK CMT bit-reverse tower mismatch");
+    }
+    const int log_dim = log2_power_of_two_checked(input.dim);
+    NoSealGpuRkMatrix result;
+    result.dim = input.dim;
+    result.subring_degree = input.subring_degree;
+    result.parms_id = input.parms_id;
+    result.towers.reserve(input.towers.size());
+    for (const auto& tower : input.towers) {
+        result.towers.push_back(
+            ckks_matrix::gpu::gpu_rk_matrix_cmt_bit_reverse_tower(
+                tower, input.dim, input.subring_degree, log_dim));
+    }
+    return result;
+}
+
+NoSealGpuRkMatrix tweak_subring_gpu_rk_matrix_stages(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const NoSealGpuRkMatrix& bit_reversed_input,
+    int sign) {
+    validate_no_seal_gpu_rk_shape(bit_reversed_input);
+    if (!is_power_of_two(bit_reversed_input.dim)) {
+        throw std::invalid_argument(
+            "GPU RK CMT tweak expects power-of-two dimension");
+    }
+    const ckks_matrix::GpuCkksLevelInfo level =
+        backend.level_info(bit_reversed_input.parms_id);
+    if (bit_reversed_input.towers.size() != level.coeff_moduli.size()) {
+        throw std::invalid_argument("device RK CMT tweak tower mismatch");
+    }
+
+    NoSealGpuRkMatrix data;
+    data.dim = bit_reversed_input.dim;
+    data.subring_degree = bit_reversed_input.subring_degree;
+    data.parms_id = bit_reversed_input.parms_id;
+    data.towers.reserve(bit_reversed_input.towers.size());
+    for (const auto& tower : bit_reversed_input.towers) {
+        data.towers.push_back(ckks_matrix::gpu::gpu_clone_u64_buffer(tower));
+    }
+    for (std::size_t len = 2; len <= bit_reversed_input.dim; len <<= 1U) {
+        const std::size_t stage_subring =
+            bit_reversed_input.subring_degree *
+            (bit_reversed_input.dim / len);
+        NoSealGpuRkMatrix next;
+        next.dim = bit_reversed_input.dim;
+        next.subring_degree = bit_reversed_input.subring_degree;
+        next.parms_id = bit_reversed_input.parms_id;
+        next.towers.reserve(data.towers.size());
+        for (std::size_t tower = 0; tower < data.towers.size(); ++tower) {
+            next.towers.push_back(
+                ckks_matrix::gpu::gpu_rk_matrix_cmt_tweak_stage_tower(
+                    data.towers[tower], bit_reversed_input.dim,
+                    bit_reversed_input.subring_degree,
+                    level.coeff_moduli[tower], len, stage_subring, sign));
+        }
+        data = std::move(next);
+    }
+    return data;
+}
+
+NoSealGpuRkMatrix tweak_subring_gpu_rk_matrix(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const NoSealGpuRkMatrix& input,
+    int sign) {
+    NoSealGpuRkMatrix bit_reversed = bit_reverse_gpu_rk_matrix(backend, input);
+    return tweak_subring_gpu_rk_matrix_stages(
+        backend, bit_reversed, sign);
+}
+
+NoSealGpuRkMatrix finalize_cmt_gpu_rk_matrix(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const NoSealGpuRkMatrix& input) {
+    validate_no_seal_gpu_rk_shape(input);
+    const ckks_matrix::GpuCkksLevelInfo level =
+        backend.level_info(input.parms_id);
+    if (input.towers.size() != level.coeff_moduli.size()) {
+        throw std::invalid_argument("device RK CMT finalize tower mismatch");
+    }
+    NoSealGpuRkMatrix result;
+    result.dim = input.dim;
+    result.subring_degree = input.subring_degree;
+    result.parms_id = input.parms_id;
+    result.towers.reserve(input.towers.size());
+    for (std::size_t tower = 0; tower < input.towers.size(); ++tower) {
+        result.towers.push_back(
+            ckks_matrix::gpu::gpu_rk_matrix_cmt_finalize_tower(
+                input.towers[tower], input.dim, input.subring_degree,
+                level.coeff_moduli[tower]));
+    }
+    return result;
+}
+
+	ckks_matrix::gpu::GpuDeviceRlweCiphertext
+	gpu_rk_matrices_column_to_rlwe(
+	    const ckks_matrix::gpu::GpuCkksContext& gpu_context,
+	    const NoSealGpuRkMatrix& c0,
+	    const NoSealGpuRkMatrix& c1,
+	    std::size_t col,
+	    double scale,
+	    bool output_ntt_form) {
     validate_no_seal_gpu_rk_pair(c0, c1);
     if (col >= c0.dim) {
         throw std::out_of_range("device RK matrix column out of range");
@@ -1669,37 +2107,86 @@ gpu_rk_matrices_column_to_rlwe_ntt(
         2, ring_degree, gpu_context.coeff_moduli.size());
     result.is_ntt_form = false;
     result.scale = scale;
-    for (std::size_t tower = 0; tower < c0.towers.size(); ++tower) {
-        ckks_matrix::gpu::gpu_copy_rk_matrix_column_to_rlwe_component(
-            c0.towers[tower], result, 0, tower, c0.dim,
+	    for (std::size_t tower = 0; tower < c0.towers.size(); ++tower) {
+	        ckks_matrix::gpu::gpu_copy_rk_matrix_column_to_rlwe_component(
+	            c0.towers[tower], result, 0, tower, c0.dim,
             c0.subring_degree, col);
         ckks_matrix::gpu::gpu_copy_rk_matrix_column_to_rlwe_component(
-            c1.towers[tower], result, 1, tower, c1.dim,
-            c1.subring_degree, col);
-    }
-    ckks_matrix::gpu::gpu_forward_seal_ntt_inplace(gpu_context, result);
-    return result;
-}
+	            c1.towers[tower], result, 1, tower, c1.dim,
+	            c1.subring_degree, col);
+	    }
+	    if (output_ntt_form) {
+	        ckks_matrix::gpu::gpu_forward_seal_ntt_inplace(gpu_context, result);
+	    }
+	    return result;
+	}
 
-ckks_matrix::GpuPackedRlweCiphertexts gpu_rk_matrices_to_packed_rlwe_ntt(
-    const ckks_matrix::GpuCkksBackend& backend,
-    const NoSealGpuRkMatrix& c0,
-    const NoSealGpuRkMatrix& c1,
-    double scale) {
+	ckks_matrix::GpuPackedRlweCiphertexts gpu_rk_matrices_to_packed_rlwe_ntt(
+	    const ckks_matrix::GpuCkksBackend& backend,
+	    const NoSealGpuRkMatrix& c0,
+	    const NoSealGpuRkMatrix& c1,
+	    double scale,
+	    bool output_ntt_form = true) {
     validate_no_seal_gpu_rk_pair(c0, c1);
     const auto& gpu_context = backend.gpu_context(c0.parms_id);
     ckks_matrix::GpuPackedRlweCiphertexts packed;
     packed.parms_id = c0.parms_id;
     packed.scale = scale;
-    packed.ciphertexts.reserve(c0.dim);
-    for (std::size_t col = 0; col < c0.dim; ++col) {
-        auto device_ciphertext = gpu_rk_matrices_column_to_rlwe_ntt(
-            gpu_context, c0, c1, col, scale);
-        packed.ciphertexts.push_back(
-            std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
-                std::move(device_ciphertext)));
+	    packed.ciphertexts.reserve(c0.dim);
+	    for (std::size_t col = 0; col < c0.dim; ++col) {
+	        auto device_ciphertext = gpu_rk_matrices_column_to_rlwe(
+	            gpu_context, c0, c1, col, scale, output_ntt_form);
+	        packed.ciphertexts.push_back(
+	            std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+	                std::move(device_ciphertext)));
     }
     return packed;
+}
+
+void copy_gpu_rlwe_to_rk_matrix_pair_column(
+    const ckks_matrix::gpu::GpuDeviceRlweCiphertext& ciphertext,
+    NoSealGpuRkMatrix& c0,
+    NoSealGpuRkMatrix& c1,
+    std::size_t column) {
+    validate_no_seal_gpu_rk_pair(c0, c1);
+    if (column >= c0.dim) {
+        throw std::out_of_range("device RK output column out of range");
+    }
+    if (ciphertext.component_count() < 2 ||
+        ciphertext.poly_modulus_degree() != c0.dim * c0.subring_degree ||
+        ciphertext.tower_count() != c0.towers.size()) {
+        throw std::invalid_argument("RLWE to RK pair shape mismatch");
+    }
+    for (std::size_t tower = 0; tower < c0.towers.size(); ++tower) {
+        ckks_matrix::gpu::gpu_copy_rlwe_component_to_rk_matrix_column(
+            ciphertext, c0.towers[tower], 0, tower, c0.dim,
+            c0.subring_degree, column);
+        ckks_matrix::gpu::gpu_copy_rlwe_component_to_rk_matrix_column(
+            ciphertext, c1.towers[tower], 1, tower, c1.dim,
+            c1.subring_degree, column);
+    }
+}
+
+std::vector<const ckks_matrix::gpu::GpuDeviceUint64Buffer*>
+const_gpu_rk_tower_ptrs(const NoSealGpuRkMatrix& matrix) {
+    validate_no_seal_gpu_rk_shape(matrix);
+    std::vector<const ckks_matrix::gpu::GpuDeviceUint64Buffer*> ptrs;
+    ptrs.reserve(matrix.towers.size());
+    for (const auto& tower : matrix.towers) {
+        ptrs.push_back(&tower);
+    }
+    return ptrs;
+}
+
+std::vector<ckks_matrix::gpu::GpuDeviceUint64Buffer*>
+mutable_gpu_rk_tower_ptrs(NoSealGpuRkMatrix& matrix) {
+    validate_no_seal_gpu_rk_shape(matrix);
+    std::vector<ckks_matrix::gpu::GpuDeviceUint64Buffer*> ptrs;
+    ptrs.reserve(matrix.towers.size());
+    for (auto& tower : matrix.towers) {
+        ptrs.push_back(&tower);
+    }
+    return ptrs;
 }
 
 const ckks_matrix::gpu::GpuRlweSwitchKey& require_no_seal_relin_key(
@@ -1732,7 +2219,8 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     std::uint32_t galois_elt,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
 #if HIPPO_ENABLE_PHANTOM
-    if (const auto* phantom_backend = phantom_linear_backend_or_null(backend);
+    const auto* phantom_backend = phantom_linear_backend_or_null(backend);
+    if (!batch_cmt_native_galois_enabled() &&
         phantom_backend != nullptr &&
         phantom_backend->has_phantom_evaluation_keys()) {
         return phantom_backend->apply_galois_ciphertexts(
@@ -1766,11 +2254,12 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     return output;
 }
 
-ckks_matrix::GpuPackedRlweCiphertexts cmt_subring_gpu(
-    const ckks_matrix::GpuCkksBackend& backend,
-    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
-    const ckks_matrix::GpuPackedRlweCiphertexts& columns,
-    std::size_t dim) {
+	ckks_matrix::GpuPackedRlweCiphertexts cmt_subring_gpu(
+	    const ckks_matrix::GpuCkksBackend& backend,
+	    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
+	    const ckks_matrix::GpuPackedRlweCiphertexts& columns,
+	    std::size_t dim,
+	    bool output_ntt_form = true) {
     validate_no_seal_gpu_packed_rlwe_columns(backend, columns, dim, 1);
     const ckks_matrix::GpuCkksLevelInfo level =
         backend.level_info(columns.parms_id);
@@ -1789,6 +2278,42 @@ ckks_matrix::GpuPackedRlweCiphertexts cmt_subring_gpu(
     ckks_matrix::GpuPackedRlweCiphertexts aux_prime =
         make_empty_no_seal_gpu_rlwe_like(aux, dim);
     aux_prime.ciphertexts.resize(dim);
+    const bool use_native_batched_galois =
+        cmt_batched_independent_galois_enabled();
+    std::vector<std::size_t> native_galois_targets;
+    std::vector<std::uint32_t> native_galois_elts;
+    std::vector<const ckks_matrix::gpu::GpuRlweSwitchKey*> native_galois_keys;
+    std::vector<std::shared_ptr<ckks_matrix::gpu::GpuDeviceRlweCiphertext>>
+        native_galois_owned_inputs;
+    std::vector<const ckks_matrix::gpu::GpuDeviceRlweCiphertext*>
+        native_galois_input_ptrs;
+    if (use_native_batched_galois) {
+        native_galois_targets.reserve(dim - 1);
+        native_galois_elts.reserve(dim - 1);
+        native_galois_keys.reserve(dim - 1);
+        native_galois_owned_inputs.reserve(dim - 1);
+        native_galois_input_ptrs.reserve(dim - 1);
+    }
+#if HIPPO_ENABLE_PHANTOM
+    const auto* phantom_backend =
+        !use_native_batched_galois &&
+                batch_cmt_many_galois_enabled() &&
+                !batch_cmt_native_galois_enabled()
+            ? phantom_linear_backend_or_null(backend)
+            : nullptr;
+    const bool use_phantom_many_galois =
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys();
+    ckks_matrix::GpuPackedRlweCiphertexts batched_galois_inputs =
+        make_empty_no_seal_gpu_rlwe_like(aux, dim);
+    std::vector<std::size_t> batched_galois_targets;
+    std::vector<std::uint32_t> batched_galois_elts;
+    if (use_phantom_many_galois) {
+        batched_galois_inputs.ciphertexts.reserve(dim - 1);
+        batched_galois_targets.reserve(dim - 1);
+        batched_galois_elts.reserve(dim - 1);
+    }
+#endif
     const std::uint64_t modulus =
         static_cast<std::uint64_t>(2 * ring_degree);
 
@@ -1810,6 +2335,29 @@ ckks_matrix::GpuPackedRlweCiphertexts cmt_subring_gpu(
             backend, single, static_cast<std::uint64_t>(dim));
         ensure_no_seal_gpu_rlwe_ntt_form(backend, single);
         if (galois_elt != 1) {
+            if (use_native_batched_galois) {
+                const auto& galois_key = require_no_seal_galois_key(
+                    evaluation_keys, columns.parms_id,
+                    static_cast<std::uint32_t>(galois_elt));
+                native_galois_targets.push_back(t);
+                native_galois_elts.push_back(
+                    static_cast<std::uint32_t>(galois_elt));
+                native_galois_keys.push_back(&galois_key);
+                auto input = std::move(single.ciphertexts.front());
+                native_galois_input_ptrs.push_back(input.get());
+                native_galois_owned_inputs.push_back(std::move(input));
+                continue;
+            }
+#if HIPPO_ENABLE_PHANTOM
+            if (use_phantom_many_galois) {
+                batched_galois_targets.push_back(t);
+                batched_galois_elts.push_back(
+                    static_cast<std::uint32_t>(galois_elt));
+                batched_galois_inputs.ciphertexts.push_back(
+                    std::move(single.ciphertexts.front()));
+                continue;
+            }
+#endif
             single = apply_galois_gpu_rlwe_ciphertexts(
                 backend, single, static_cast<std::uint32_t>(galois_elt),
                 evaluation_keys);
@@ -1818,16 +2366,256 @@ ckks_matrix::GpuPackedRlweCiphertexts cmt_subring_gpu(
         aux_prime.ciphertexts[t] = std::move(single.ciphertexts.front());
     }
 
+    if (use_native_batched_galois &&
+        !native_galois_input_ptrs.empty()) {
+        const auto& gpu_context = backend.gpu_context(columns.parms_id);
+        ckks_matrix::gpu::GpuDeviceRlweCiphertext native_batched_outputs =
+            ckks_matrix::gpu::gpu_apply_galois_ntt_rlwe_vector_keyswitched(
+                gpu_context, native_galois_input_ptrs,
+                native_galois_elts, native_galois_keys);
+        ckks_matrix::GpuPackedRlweCiphertexts native_outputs =
+            make_empty_no_seal_gpu_rlwe_like(
+                aux, native_galois_input_ptrs.size());
+        for (std::size_t i = 0; i < native_galois_input_ptrs.size(); ++i) {
+            native_outputs.ciphertexts.push_back(
+                std::make_shared<
+                    ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+                    ckks_matrix::gpu::gpu_extract_rlwe_components(
+                        native_batched_outputs, 2 * i, 2)));
+        }
+        ensure_no_seal_gpu_rlwe_coeff_form(backend, native_outputs);
+        for (std::size_t i = 0; i < native_galois_targets.size(); ++i) {
+            aux_prime.ciphertexts[native_galois_targets[i]] =
+                std::move(native_outputs.ciphertexts[i]);
+        }
+    }
+
+#if HIPPO_ENABLE_PHANTOM
+    if (use_phantom_many_galois &&
+        !batched_galois_inputs.ciphertexts.empty()) {
+        ckks_matrix::GpuPackedRlweCiphertexts batched_galois_outputs =
+            phantom_backend->apply_galois_ciphertexts_many(
+                batched_galois_inputs, batched_galois_elts);
+        if (batched_galois_outputs.ciphertexts.size() !=
+            batched_galois_targets.size()) {
+            throw std::runtime_error("Phantom many-Galois output size mismatch");
+        }
+        ensure_no_seal_gpu_rlwe_coeff_form(backend, batched_galois_outputs);
+        for (std::size_t i = 0; i < batched_galois_targets.size(); ++i) {
+            aux_prime.ciphertexts[batched_galois_targets[i]] =
+                std::move(batched_galois_outputs.ciphertexts[i]);
+        }
+    }
+#endif
+
     ckks_matrix::GpuPackedRlweCiphertexts tweaked =
         tweak_subring_coeff_gpu(backend, aux_prime, subring_degree, -1);
-    for (std::size_t i = 0; i < dim; ++i) {
-        multiply_monomial_inplace_gpu(
-            backend, tweaked, i,
-            (2 * ring_degree - i) % (2 * ring_degree));
-    }
-    ensure_no_seal_gpu_rlwe_ntt_form(backend, tweaked);
-    return tweaked;
-}
+	    for (std::size_t i = 0; i < dim; ++i) {
+	        multiply_monomial_inplace_gpu(
+	            backend, tweaked, i,
+	            (2 * ring_degree - i) % (2 * ring_degree));
+	    }
+	    if (output_ntt_form) {
+	        ensure_no_seal_gpu_rlwe_ntt_form(backend, tweaked);
+	    }
+	    return tweaked;
+	}
+
+	std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> cmt_subring_rk_gpu(
+	    const ckks_matrix::GpuCkksBackend& backend,
+	    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
+	    const NoSealGpuRkMatrix& b_col,
+	    const NoSealGpuRkMatrix& a_col,
+	    double scale) {
+	    validate_no_seal_gpu_rk_pair(b_col, a_col);
+	    if (!cmt_rk_direct_enabled()) {
+	        ckks_matrix::GpuPackedRlweCiphertexts ciphers =
+	            gpu_rk_matrices_to_packed_rlwe_ntt(
+	                backend, b_col, a_col, scale, false);
+	        ckks_matrix::GpuPackedRlweCiphertexts transposed =
+	            cmt_subring_gpu(
+	                backend, evaluation_keys, ciphers, b_col.dim, false);
+	        NoSealGpuRkMatrix b_out =
+	            component_to_no_seal_gpu_rk_matrix(
+	                backend, transposed, b_col.dim, 0);
+	        NoSealGpuRkMatrix a_out =
+	            component_to_no_seal_gpu_rk_matrix(
+	                backend, transposed, b_col.dim, 1);
+	        return {std::move(b_out), std::move(a_out)};
+	    }
+
+	    const ckks_matrix::GpuCkksLevelInfo level =
+	        backend.level_info(b_col.parms_id);
+	    const auto& gpu_context = backend.gpu_context(b_col.parms_id);
+	    const std::size_t ring_degree = level.poly_modulus_degree;
+	    const std::size_t dim = b_col.dim;
+	    const std::size_t subring_degree = b_col.subring_degree;
+	    if (ring_degree != dim * subring_degree) {
+	        throw std::invalid_argument("device RK CMT degree mismatch");
+	    }
+
+	    NoSealGpuRkMatrix prepared_b =
+	        cmt_prepare_gpu_rk_matrix(backend, b_col);
+	    NoSealGpuRkMatrix prepared_a =
+	        cmt_prepare_gpu_rk_matrix(backend, a_col);
+	    NoSealGpuRkMatrix aux_b =
+	        tweak_subring_gpu_rk_matrix_stages(backend, prepared_b, 1);
+	    NoSealGpuRkMatrix aux_a =
+	        tweak_subring_gpu_rk_matrix_stages(backend, prepared_a, 1);
+	    NoSealGpuRkMatrix aux_prime_b =
+	        make_empty_gpu_rk_matrix_like(aux_b);
+	    NoSealGpuRkMatrix aux_prime_a =
+	        make_empty_gpu_rk_matrix_like(aux_a);
+
+	    const std::uint64_t modulus =
+	        static_cast<std::uint64_t>(2 * ring_degree);
+	    std::vector<std::uint64_t> inverse_dim_by_tower;
+	    inverse_dim_by_tower.reserve(level.coeff_moduli.size());
+	    for (const std::uint64_t coeff_modulus : level.coeff_moduli) {
+	        inverse_dim_by_tower.push_back(
+	            inverse_mod_u64(static_cast<std::uint64_t>(dim),
+	                            coeff_modulus));
+	    }
+
+	    if (cmt_rk_batch_keys_enabled()) {
+	        std::vector<std::uint32_t> trivial_sources;
+	        std::vector<std::uint32_t> trivial_targets;
+	        std::vector<std::uint32_t> galois_sources;
+	        std::vector<std::uint32_t> galois_targets;
+	        std::vector<std::uint32_t> galois_elts;
+	        std::vector<const ckks_matrix::gpu::GpuRlweSwitchKey*>
+	            galois_keys;
+	        trivial_sources.reserve(1);
+	        trivial_targets.reserve(1);
+	        galois_sources.reserve(dim - 1);
+	        galois_targets.reserve(dim - 1);
+	        galois_elts.reserve(dim - 1);
+	        galois_keys.reserve(dim - 1);
+
+	        for (std::size_t t = 0; t < dim; ++t) {
+	            const std::uint64_t galois_elt =
+	                static_cast<std::uint64_t>(
+	                    2 * subring_degree * t + 1) %
+	                modulus;
+	            const std::uint64_t inv =
+	                inverse_mod_u64(galois_elt, modulus);
+	            const std::size_t source_index =
+	                static_cast<std::size_t>(
+	                    ((inv + modulus - 1) % modulus) /
+	                    (2 * subring_degree));
+	            if (source_index >= dim) {
+	                throw std::logic_error(
+	                    "invalid GPU RK CMT source index");
+	            }
+	            if (galois_elt == 1) {
+	                trivial_sources.push_back(
+	                    static_cast<std::uint32_t>(source_index));
+	                trivial_targets.push_back(static_cast<std::uint32_t>(t));
+	            } else {
+	                const auto& galois_key = require_no_seal_galois_key(
+	                    evaluation_keys, b_col.parms_id,
+	                    static_cast<std::uint32_t>(galois_elt));
+	                galois_sources.push_back(
+	                    static_cast<std::uint32_t>(source_index));
+	                galois_targets.push_back(static_cast<std::uint32_t>(t));
+	                galois_elts.push_back(
+	                    static_cast<std::uint32_t>(galois_elt));
+	                galois_keys.push_back(&galois_key);
+	            }
+	        }
+
+	        const auto aux_b_ptrs = const_gpu_rk_tower_ptrs(aux_b);
+	        const auto aux_a_ptrs = const_gpu_rk_tower_ptrs(aux_a);
+	        auto out_b_ptrs = mutable_gpu_rk_tower_ptrs(aux_prime_b);
+	        auto out_a_ptrs = mutable_gpu_rk_tower_ptrs(aux_prime_a);
+
+	        if (!trivial_sources.empty()) {
+	            auto trivial_batch =
+	                ckks_matrix::gpu::
+	                    gpu_extract_rk_pair_columns_to_rlwe_batch_coeff(
+	                        gpu_context, aux_b_ptrs, aux_a_ptrs,
+	                        trivial_sources, inverse_dim_by_tower, dim,
+	                        subring_degree, scale);
+	            ckks_matrix::gpu::
+	                gpu_scatter_rlwe_batch_coeff_to_rk_pair_columns(
+	                    trivial_batch, out_b_ptrs, out_a_ptrs,
+	                    trivial_targets, dim, subring_degree);
+	        }
+	        if (!galois_sources.empty()) {
+	            auto galois_batch =
+	                ckks_matrix::gpu::
+	                    gpu_extract_rk_pair_columns_to_rlwe_batch_coeff(
+	                        gpu_context, aux_b_ptrs, aux_a_ptrs,
+	                        galois_sources, inverse_dim_by_tower, dim,
+	                        subring_degree, scale);
+	            ckks_matrix::gpu::gpu_forward_seal_ntt_inplace(
+	                gpu_context, galois_batch);
+	            auto galois_outputs =
+	                ckks_matrix::gpu::
+	                    gpu_apply_galois_ntt_rlwe_packed_vector_keyswitched(
+	                        gpu_context, galois_batch,
+	                        galois_sources.size(), galois_elts,
+	                        galois_keys);
+	            ckks_matrix::gpu::gpu_inverse_seal_ntt_inplace(
+	                gpu_context, galois_outputs);
+	            ckks_matrix::gpu::
+	                gpu_scatter_rlwe_batch_coeff_to_rk_pair_columns(
+	                    galois_outputs, out_b_ptrs, out_a_ptrs,
+	                    galois_targets, dim, subring_degree);
+	        }
+	    } else {
+	        for (std::size_t t = 0; t < dim; ++t) {
+	            const std::uint64_t galois_elt =
+	                static_cast<std::uint64_t>(
+	                    2 * subring_degree * t + 1) %
+	                modulus;
+	            const std::uint64_t inv =
+	                inverse_mod_u64(galois_elt, modulus);
+	            const std::size_t source_index =
+	                static_cast<std::size_t>(
+	                    ((inv + modulus - 1) % modulus) /
+	                    (2 * subring_degree));
+	            if (source_index >= dim) {
+	                throw std::logic_error(
+	                    "invalid GPU RK CMT source index");
+	            }
+
+	            auto device_ciphertext = gpu_rk_matrices_column_to_rlwe(
+	                gpu_context, aux_b, aux_a, source_index, scale, false);
+	            ckks_matrix::GpuPackedRlweCiphertexts single;
+	            single.parms_id = b_col.parms_id;
+	            single.scale = scale;
+	            single.ciphertexts.reserve(1);
+	            single.ciphertexts.push_back(
+	                std::make_shared<
+	                    ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+	                    std::move(device_ciphertext)));
+	            multiply_inverse_inplace_gpu(
+	                backend, single, static_cast<std::uint64_t>(dim));
+	            ensure_no_seal_gpu_rlwe_ntt_form(backend, single);
+	            if (galois_elt != 1) {
+	                single = apply_galois_gpu_rlwe_ciphertexts(
+	                    backend, single,
+	                    static_cast<std::uint32_t>(galois_elt),
+	                    evaluation_keys);
+	            }
+	            ensure_no_seal_gpu_rlwe_coeff_form(backend, single);
+	            copy_gpu_rlwe_to_rk_matrix_pair_column(
+	                *single.ciphertexts.front(), aux_prime_b, aux_prime_a,
+	                t);
+	        }
+	    }
+
+	    NoSealGpuRkMatrix tweaked_b =
+	        tweak_subring_gpu_rk_matrix(backend, aux_prime_b, -1);
+	    NoSealGpuRkMatrix tweaked_a =
+	        tweak_subring_gpu_rk_matrix(backend, aux_prime_a, -1);
+	    NoSealGpuRkMatrix b_out =
+	        finalize_cmt_gpu_rk_matrix(backend, tweaked_b);
+	    NoSealGpuRkMatrix a_out =
+	        finalize_cmt_gpu_rk_matrix(backend, tweaked_a);
+	    return {std::move(b_out), std::move(a_out)};
+	}
 
 std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> cmt_row_to_column_gpu(
     const ckks_matrix::GpuCkksBackend& backend,
@@ -1835,18 +2623,11 @@ std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> cmt_row_to_column_gpu(
     const NoSealGpuRkMatrix& b_row,
     const NoSealGpuRkMatrix& a_row,
     double scale) {
-    NoSealGpuRkMatrix b_col = transpose_gpu_rk_matrix(b_row);
-    NoSealGpuRkMatrix a_col = transpose_gpu_rk_matrix(a_row);
-    ckks_matrix::GpuPackedRlweCiphertexts ciphers =
-        gpu_rk_matrices_to_packed_rlwe_ntt(backend, b_col, a_col, scale);
-    ckks_matrix::GpuPackedRlweCiphertexts transposed =
-        cmt_subring_gpu(backend, evaluation_keys, ciphers, b_row.dim);
-    NoSealGpuRkMatrix b_out =
-        component_to_no_seal_gpu_rk_matrix(backend, transposed, b_row.dim, 0);
-    NoSealGpuRkMatrix a_out =
-        component_to_no_seal_gpu_rk_matrix(backend, transposed, b_row.dim, 1);
-    return {std::move(b_out), std::move(a_out)};
-}
+	    NoSealGpuRkMatrix b_col = transpose_gpu_rk_matrix(b_row);
+	    NoSealGpuRkMatrix a_col = transpose_gpu_rk_matrix(a_row);
+	    return cmt_subring_rk_gpu(
+	        backend, evaluation_keys, b_col, a_col, scale);
+	}
 
 ckks_matrix::gpu::GpuDeviceRlweCiphertext
 gpu_rk_matrix_column_to_relin_input_ntt(
@@ -2193,6 +2974,8 @@ LinearScoreResult run_linear_score(
     validate_linear_score_inputs(
         config, q_transposed_shares, k_transposed_shares);
     validate_runtime_context_matches_config(config, runtime_context);
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "Attention score");
 
     const auto total_start = Clock::now();
     const SincPackingPrecompute precompute =
@@ -2220,23 +3003,27 @@ LinearScoreResult run_linear_score(
     std::vector<HostMatrix> right_blocks_p0;
     std::vector<HostMatrix> left_blocks_p1;
     std::vector<HostMatrix> right_blocks_p1;
-    make_kq_block_batches(q_transposed_shares.p0, k_transposed_shares.p0,
-                          config, left_blocks_p0, right_blocks_p0);
-    make_kq_block_batches(q_transposed_shares.p1, k_transposed_shares.p1,
-                          config, left_blocks_p1, right_blocks_p1);
-
     std::vector<ComplexMatrix> left_complex_p0;
     std::vector<ComplexMatrix> right_complex_p0;
     std::vector<ComplexMatrix> left_complex_p1;
     std::vector<ComplexMatrix> right_complex_p1;
-    make_kq_complex_block_batches(left_blocks_p0, right_blocks_p0, config,
-                                  left_complex_p0, right_complex_p0);
-    make_kq_complex_block_batches(left_blocks_p1, right_blocks_p1, config,
-                                  left_complex_p1, right_complex_p1);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Attention score.prepare_blocks");
+        make_kq_block_batches(q_transposed_shares.p0, k_transposed_shares.p0,
+                              config, left_blocks_p0, right_blocks_p0);
+        make_kq_block_batches(q_transposed_shares.p1, k_transposed_shares.p1,
+                              config, left_blocks_p1, right_blocks_p1);
 
-    if (config.pretranspose_right_mpc) {
-        right_complex_p0 = transpose_complex_block_batch(right_complex_p0);
-        right_complex_p1 = transpose_complex_block_batch(right_complex_p1);
+        make_kq_complex_block_batches(left_blocks_p0, right_blocks_p0, config,
+                                      left_complex_p0, right_complex_p0);
+        make_kq_complex_block_batches(left_blocks_p1, right_blocks_p1, config,
+                                      left_complex_p1, right_complex_p1);
+
+        if (config.pretranspose_right_mpc) {
+            right_complex_p0 = transpose_complex_block_batch(right_complex_p0);
+            right_complex_p1 = transpose_complex_block_batch(right_complex_p1);
+        }
     }
 
     LinearScoreResult result;
@@ -2251,6 +3038,8 @@ LinearScoreResult run_linear_score(
         const std::size_t chunk_count =
             std::min(slot_capacity, total_complex_blocks - offset);
         const auto chunk_start = Clock::now();
+        transformer_ckks::runtime::ScopedNvtxRange chunk_range(
+            "Attention score.chunk." + std::to_string(offset));
 
         LinearScoreChunkProfile chunk;
         chunk.offset = offset;
@@ -2265,16 +3054,26 @@ LinearScoreResult run_linear_score(
         const std::vector<ComplexMatrix> right_p1 =
             slice_complex_blocks(right_complex_p1, offset, chunk_count);
 
-        GpuComplexSincEncryption left_ct =
-            encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
+        GpuComplexSincEncryption left_ct;
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "Attention score.MPC-to-SinC.left");
+            left_ct =
+                encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
                 runtime_context, left_p0, left_p1, config.block_dim,
                 ckks_scale(config), precompute,
                 config.sinc_pack_column_threads);
-        GpuComplexSincEncryption right_ct =
-            encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
+        }
+        GpuComplexSincEncryption right_ct;
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "Attention score.MPC-to-SinC.right");
+            right_ct =
+                encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
                 runtime_context, right_p0, right_p1, config.block_dim,
                 ckks_scale(config), precompute,
                 config.sinc_pack_column_threads);
+        }
         chunk.mpc_to_sinc_left = left_ct.profile;
         chunk.mpc_to_sinc_right = right_ct.profile;
         add_profile(result.mpc_to_sinc, left_ct.profile);
@@ -2284,6 +3083,8 @@ LinearScoreResult run_linear_score(
         MpcComplexSincShares product_shares;
         if (two_party::active_runtime() &&
             two_party::active_runtime()->is_alice()) {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "Attention score.SinC-to-MPC");
             product_shares =
                 secure_complex_sinc_columns_to_mpc_shares_gpu(
                     runtime_context, product_ct.columns, config.block_dim,
@@ -2291,17 +3092,25 @@ LinearScoreResult run_linear_score(
                     config.mask_seed ^ (0x9e37ULL + offset));
         } else {
             const auto ccmm_start = Clock::now();
-            product_ct.columns = rlwe_batch_ccmm_right_transposed_gpu_no_seal(
-                runtime_context, key_bundle.evaluation_keys, left_ct.columns,
-                right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+            {
+                transformer_ckks::runtime::ScopedNvtxRange range(
+                    "Attention score.batch-CCMM");
+                product_ct.columns = rlwe_batch_ccmm_right_transposed_gpu_no_seal(
+                    runtime_context, key_bundle.evaluation_keys, left_ct.columns,
+                    right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+            }
             chunk.ccmm_ms = elapsed_ms(ccmm_start);
             result.total_ccmm_ms += chunk.ccmm_ms;
 
-            product_shares =
-                secure_complex_sinc_columns_to_mpc_shares_gpu(
+            {
+                transformer_ckks::runtime::ScopedNvtxRange range(
+                    "Attention score.SinC-to-MPC");
+                product_shares =
+                    secure_complex_sinc_columns_to_mpc_shares_gpu(
                     runtime_context, product_ct.columns, config.block_dim,
                     chunk_count, precompute,
                     config.mask_seed ^ (0x9e37ULL + offset));
+            }
             append_gpu_sinc_columns(
                 result.score_gpu_sinc_columns, std::move(product_ct.columns));
         }
@@ -2322,10 +3131,14 @@ LinearScoreResult run_linear_score(
 
     finish_profile(result.mpc_to_sinc);
     finish_profile(result.sinc_to_mpc);
-    result.scores.p0 = reassemble_scores(
-        split_kq_complex_products(product_complex_p0, config), config);
-    result.scores.p1 = reassemble_scores(
-        split_kq_complex_products(product_complex_p1, config), config);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Attention score.reassemble");
+        result.scores.p0 = reassemble_scores(
+            split_kq_complex_products(product_complex_p0, config), config);
+        result.scores.p1 = reassemble_scores(
+            split_kq_complex_products(product_complex_p1, config), config);
+    }
     result.total_ms = elapsed_ms(total_start);
     return result;
 }

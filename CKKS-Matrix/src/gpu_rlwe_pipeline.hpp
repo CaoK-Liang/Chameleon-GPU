@@ -12,10 +12,17 @@
 
 namespace ckks_matrix {
 
+struct GpuPackedCiphertextResidency {
+    virtual ~GpuPackedCiphertextResidency() = default;
+};
+
 struct GpuPackedRlweCiphertexts {
     GpuBackendParmsId parms_id{};
     double scale = 1.0;
     std::vector<std::shared_ptr<gpu::GpuDeviceRlweCiphertext>> ciphertexts;
+    std::shared_ptr<GpuPackedCiphertextResidency> resident_ciphertexts;
+
+    void clear_residency() { resident_ciphertexts.reset(); }
 };
 
 struct GpuRlweEvaluationKeys {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gpu_rlwe_pipeline.hpp"
+#include "modular_arith.hpp"
 #if HIPPO_ENABLE_PHANTOM
 #include "phantom_gpu_ckks_backend.hpp"
 #endif
@@ -32,6 +33,22 @@ inline bool env_enabled_or_default(const char* name, bool default_value) {
                    });
     return !(value == "0" || value == "false" ||
              value == "off" || value == "no");
+}
+
+inline bool scalar_const_fast_path_enabled() {
+    return env_enabled_or_default("HIPPO_SCALAR_CONST_FASTPATH", true);
+}
+
+inline bool phantom_fused_mul_rescale_enabled() {
+    return env_enabled_or_default("HIPPO_PHANTOM_FUSED_MUL_RESCALE", true);
+}
+
+inline bool phantom_rotate_sum_fusion_enabled() {
+    return env_enabled_or_default("HIPPO_PHANTOM_ROTATE_SUM_FUSION", true);
+}
+
+inline bool inplace_add_enabled() {
+    return env_enabled_or_default("HIPPO_EVALUATOR_INPLACE_ADD", true);
 }
 
 #if HIPPO_ENABLE_PHANTOM
@@ -210,6 +227,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts select(
 inline void set_scale(
     ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     double scale) {
+    ciphertexts.clear_residency();
     ciphertexts.scale = scale;
     for (auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext) {
@@ -254,6 +272,39 @@ inline ckks_matrix::GpuPackedRlweCiphertexts add(
     return output;
 }
 
+inline void add_inplace(
+    const ckks_matrix::GpuCkksBackend& backend,
+    ckks_matrix::GpuPackedRlweCiphertexts& lhs,
+    const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
+    if (!inplace_add_enabled()) {
+        lhs = add(backend, lhs, rhs);
+        return;
+    }
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
+        phantom_backend->add_ciphertexts_inplace(lhs, rhs);
+        return;
+    }
+#endif
+    if (lhs.parms_id != rhs.parms_id) {
+        throw std::invalid_argument("GPU RLWE add-inplace parms_id mismatch");
+    }
+    if (lhs.ciphertexts.size() != rhs.ciphertexts.size()) {
+        throw std::invalid_argument(
+            "GPU RLWE add-inplace ciphertext count mismatch");
+    }
+    const auto& gpu_context = backend.gpu_context(lhs.parms_id);
+    lhs.clear_residency();
+    for (std::size_t i = 0; i < lhs.ciphertexts.size(); ++i) {
+        if (!lhs.ciphertexts[i] || !rhs.ciphertexts[i]) {
+            throw std::invalid_argument(
+                "GPU RLWE add-inplace saw an empty ciphertext");
+        }
+        ckks_matrix::gpu::gpu_add_rlwe_ciphertext_inplace(
+            gpu_context, *lhs.ciphertexts[i], *rhs.ciphertexts[i]);
+    }
+}
+
 inline void add_plain_inplace(
     const ckks_matrix::GpuCkksBackend& backend,
     ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
@@ -269,6 +320,7 @@ inline void add_plain_inplace(
         level.poly_modulus_degree * level.coeff_moduli.size()) {
         throw std::invalid_argument("GPU RLWE add-plain shape mismatch");
     }
+    ciphertexts.clear_residency();
     const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
     auto device_plain = ckks_matrix::gpu::gpu_upload_rns_poly(
         gpu_context, plain.coeffs);
@@ -316,6 +368,7 @@ inline void negate_inplace(
     const ckks_matrix::GpuCkksBackend& backend,
     ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
     const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
+    ciphertexts.clear_residency();
     for (auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext) {
             throw std::invalid_argument("GPU RLWE negate saw an empty ciphertext");
@@ -411,6 +464,56 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_plain_ntt(
         ckks_matrix::gpu::gpu_multiply_plain_rns_poly_inplace(
             gpu_context, product, device_plain);
         product.scale = ciphertext->scale * plain.scale;
+        output.ciphertexts.push_back(
+            std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+                std::move(product)));
+    }
+    return output;
+}
+
+inline std::vector<std::uint64_t> encode_constant_tower_scalars(
+    const ckks_matrix::GpuCkksBackend& backend,
+    ckks_matrix::GpuBackendParmsId parms_id,
+    double constant,
+    double plain_scale) {
+    const auto level = backend.level_info(parms_id);
+    std::vector<std::uint64_t> scalars;
+    scalars.reserve(level.coeff_moduli.size());
+    for (const std::uint64_t modulus : level.coeff_moduli) {
+        scalars.push_back(
+            ckks_matrix::encode_scaled_to_mod(
+                constant, static_cast<long double>(plain_scale), modulus));
+    }
+    return scalars;
+}
+
+inline ckks_matrix::GpuPackedRlweCiphertexts multiply_const_ntt(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    double constant,
+    double plain_scale) {
+    const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
+    const std::vector<std::uint64_t> scalars =
+        encode_constant_tower_scalars(
+            backend, ciphertexts.parms_id, constant, plain_scale);
+
+    ckks_matrix::GpuPackedRlweCiphertexts output;
+    output.parms_id = ciphertexts.parms_id;
+    output.scale = ciphertexts.scale * plain_scale;
+    output.ciphertexts.reserve(ciphertexts.ciphertexts.size());
+    for (const auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument(
+                "GPU RLWE multiply-constant saw an empty ciphertext");
+        }
+        if (!ciphertext->is_ntt_form) {
+            throw std::invalid_argument(
+                "GPU RLWE multiply-constant expects NTT input");
+        }
+        auto product = ckks_matrix::gpu::gpu_clone_rlwe_ciphertext(*ciphertext);
+        ckks_matrix::gpu::gpu_multiply_rlwe_ciphertext_by_tower_scalars_inplace(
+            gpu_context, product, scalars);
+        product.scale = ciphertext->scale * plain_scale;
         output.ciphertexts.push_back(
             std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
                 std::move(product)));
@@ -537,6 +640,16 @@ inline ckks_matrix::GpuPackedRlweCiphertexts square_rescale(
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
     double target_scale,
     bool force_target_scale) {
+#if HIPPO_ENABLE_PHANTOM
+    if (phantom_fused_mul_rescale_enabled()) {
+        if (const auto* phantom_backend = phantom_backend_or_null(backend);
+            phantom_backend != nullptr &&
+            phantom_backend->has_phantom_evaluation_keys()) {
+            return phantom_backend->multiply_relinearize_rescale_ciphertexts(
+                ciphertexts, ciphertexts, target_scale, force_target_scale);
+        }
+    }
+#endif
     auto squared = multiply_and_relinearize_ntt(
         backend, ciphertexts, ciphertexts, evaluation_keys);
     auto rescaled = rescale_to_next(backend, squared);
@@ -553,6 +666,16 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_rescale(
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
     double target_scale,
     bool force_target_scale) {
+#if HIPPO_ENABLE_PHANTOM
+    if (phantom_fused_mul_rescale_enabled()) {
+        if (const auto* phantom_backend = phantom_backend_or_null(backend);
+            phantom_backend != nullptr &&
+            phantom_backend->has_phantom_evaluation_keys()) {
+            return phantom_backend->multiply_relinearize_rescale_ciphertexts(
+                lhs, rhs, target_scale, force_target_scale);
+        }
+    }
+#endif
     auto lhs_switched = mod_switch_to(backend, lhs, rhs.parms_id);
     auto rhs_input = clone(rhs);
     if (force_target_scale) {
@@ -589,6 +712,15 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_const_rescale(
     double plain_scale,
     double target_scale,
     bool force_target_scale) {
+    if (scalar_const_fast_path_enabled()) {
+        auto product = multiply_const_ntt(
+            backend, ciphertexts, constant, plain_scale);
+        auto rescaled = rescale_to_next(backend, product);
+        if (force_target_scale) {
+            set_scale(rescaled, target_scale);
+        }
+        return rescaled;
+    }
     return multiply_plain_rescale(
         backend, ciphertexts,
         encode_constant_slots(backend, ciphertexts.parms_id, constant,
@@ -673,10 +805,20 @@ inline ckks_matrix::GpuPackedRlweCiphertexts rotate_add_sums(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     const std::vector<int>& steps,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+#if HIPPO_ENABLE_PHANTOM
+    if (phantom_rotate_sum_fusion_enabled()) {
+        if (const auto* phantom_backend = phantom_backend_or_null(backend);
+            phantom_backend != nullptr &&
+            phantom_backend->has_phantom_evaluation_keys()) {
+            return phantom_backend->rotate_add_sums_ciphertexts(
+                ciphertexts, steps);
+        }
+    }
+#endif
     auto sums = clone(ciphertexts);
     for (const int step : steps) {
         auto rotated = rotate(backend, sums, step, evaluation_keys);
-        sums = add(backend, sums, rotated);
+        add_inplace(backend, sums, rotated);
     }
     return sums;
 }

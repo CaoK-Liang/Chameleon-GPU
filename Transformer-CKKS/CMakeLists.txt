@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" ON)
+option(HIPPO_ENABLE_NVTX "Enable NVTX ranges for Nsight Systems profiling" ON)
 set(HIPPO_USE_OPENBLAS OFF CACHE BOOL
     "Removed: Hippo-GPU Transformer builds use CUDA/cuBLAS, not CPU OpenBLAS" FORCE)
 set(HIPPO_CUDA_ARCHITECTURES "90" CACHE STRING
@@ -17,6 +18,36 @@ if(HIPPO_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     message(STATUS "Hippo CUDA PP-MM enabled, architectures=${HIPPO_CUDA_ARCHITECTURES}")
+endif()
+set(HIPPO_HAS_NVTX OFF)
+set(HIPPO_NVTX_USE_LEGACY OFF)
+if(HIPPO_ENABLE_CUDA AND HIPPO_ENABLE_NVTX)
+    include(CheckIncludeFileCXX)
+    set(_HIPPO_SAVED_CMAKE_REQUIRED_INCLUDES "${CMAKE_REQUIRED_INCLUDES}")
+    set(CMAKE_REQUIRED_INCLUDES "${CUDAToolkit_INCLUDE_DIRS}")
+    check_include_file_cxx("nvtx3/nvToolsExt.h" HIPPO_HAS_NVTX3_HEADER)
+    set(CMAKE_REQUIRED_INCLUDES "${_HIPPO_SAVED_CMAKE_REQUIRED_INCLUDES}")
+    unset(_HIPPO_SAVED_CMAKE_REQUIRED_INCLUDES)
+
+    if(HIPPO_HAS_NVTX3_HEADER)
+        set(HIPPO_HAS_NVTX ON)
+        message(STATUS "NVTX profiling ranges enabled: header-only NVTX3")
+    else()
+        find_library(HIPPO_NVTOOLSEXT_LIBRARY
+            NAMES nvToolsExt
+            PATHS
+                "${CUDAToolkit_LIBRARY_DIR}"
+                "${CUDAToolkit_TARGET_DIR}/lib"
+                "${CUDAToolkit_TARGET_DIR}/lib64"
+            NO_DEFAULT_PATH)
+        if(HIPPO_NVTOOLSEXT_LIBRARY)
+            set(HIPPO_HAS_NVTX ON)
+            set(HIPPO_NVTX_USE_LEGACY ON)
+            message(STATUS "NVTX profiling ranges enabled: ${HIPPO_NVTOOLSEXT_LIBRARY}")
+        else()
+            message(WARNING "HIPPO_ENABLE_NVTX=ON but NVTX3 headers/libnvToolsExt were not found; NVTX ranges disabled")
+        endif()
+    endif()
 endif()
 set(HIPPO_PHANTOM_FHE_ROOT "/root/phantom-fhe-main" CACHE PATH
     "PhantomFHE source or install root for later CKKS evaluator GPU prototyping")
@@ -148,7 +179,9 @@ function(configure_transformer_demo target_name)
         "${CKKS_MATRIX_SRC_DIR}")
 
     target_compile_definitions(${target_name} PRIVATE
-        HIPPO_ENABLE_PHANTOM=$<BOOL:${HIPPO_ENABLE_PHANTOM}>)
+        HIPPO_ENABLE_PHANTOM=$<BOOL:${HIPPO_ENABLE_PHANTOM}>
+        HIPPO_ENABLE_NVTX=$<BOOL:${HIPPO_HAS_NVTX}>
+        HIPPO_NVTX_USE_LEGACY=$<BOOL:${HIPPO_NVTX_USE_LEGACY}>)
 
     if(HIPPO_ENABLE_CUDA)
         target_compile_definitions(${target_name} PRIVATE
@@ -189,6 +222,10 @@ function(configure_transformer_demo target_name)
         target_link_libraries(${target_name} PRIVATE
             CUDA::cudart
             CUDA::cublas)
+        if(HIPPO_NVTX_USE_LEGACY AND HIPPO_NVTOOLSEXT_LIBRARY)
+            target_link_libraries(${target_name} PRIVATE
+                "${HIPPO_NVTOOLSEXT_LIBRARY}")
+        endif()
         set_target_properties(${target_name} PROPERTIES
             CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
     endif()

@@ -119,6 +119,18 @@ PhantomPlaintext PhantomCkksRuntime::encode_complex(
     return plaintext;
 }
 
+std::vector<PhantomPlaintext> PhantomCkksRuntime::encode_complex_batch(
+    const std::vector<std::vector<std::complex<double>>>& batches,
+    double scale,
+    std::size_t chain_index) {
+    std::vector<PhantomPlaintext> plaintexts;
+    plaintexts.reserve(batches.size());
+    for (const auto& values : batches) {
+        plaintexts.push_back(encode_complex(values, scale, chain_index));
+    }
+    return plaintexts;
+}
+
 std::vector<double> PhantomCkksRuntime::decode(
     const PhantomPlaintext& plaintext) {
     std::vector<double> values;
@@ -138,11 +150,32 @@ std::vector<std::complex<double>> PhantomCkksRuntime::decode_complex(
     return values;
 }
 
+std::vector<std::vector<std::complex<double>>>
+PhantomCkksRuntime::decode_complex_batch(
+    const std::vector<PhantomPlaintext>& plaintexts) {
+    std::vector<std::vector<std::complex<double>>> batches;
+    batches.reserve(plaintexts.size());
+    for (const auto& plaintext : plaintexts) {
+        batches.push_back(decode_complex(plaintext));
+    }
+    return batches;
+}
+
 PhantomCiphertext PhantomCkksRuntime::encrypt_symmetric(
     const PhantomPlaintext& plaintext) const {
     PhantomCiphertext ciphertext;
     secret_key_.encrypt_symmetric(context_, plaintext, ciphertext);
     return ciphertext;
+}
+
+std::vector<PhantomCiphertext> PhantomCkksRuntime::encrypt_symmetric_batch(
+    const std::vector<PhantomPlaintext>& plaintexts) const {
+    std::vector<PhantomCiphertext> ciphertexts;
+    ciphertexts.reserve(plaintexts.size());
+    for (const auto& plaintext : plaintexts) {
+        ciphertexts.push_back(encrypt_symmetric(plaintext));
+    }
+    return ciphertexts;
 }
 
 PhantomCiphertext PhantomCkksRuntime::encrypt_asymmetric(
@@ -159,9 +192,153 @@ PhantomPlaintext PhantomCkksRuntime::decrypt(
     return plaintext;
 }
 
+std::vector<PhantomPlaintext> PhantomCkksRuntime::decrypt_batch(
+    const std::vector<PhantomCiphertext>& ciphertexts) {
+    std::vector<PhantomPlaintext> plaintexts;
+    plaintexts.reserve(ciphertexts.size());
+    for (const auto& ciphertext : ciphertexts) {
+        plaintexts.push_back(decrypt(ciphertext));
+    }
+    return plaintexts;
+}
+
 std::vector<double> PhantomCkksRuntime::decrypt_decode(
     const PhantomCiphertext& ciphertext) {
     return decode(decrypt(ciphertext));
+}
+
+void PhantomCkksRuntime::add_inplace_batch(
+    std::vector<PhantomCiphertext>& lhs,
+    const std::vector<PhantomCiphertext>& rhs) const {
+    if (lhs.size() != rhs.size()) {
+        throw std::invalid_argument("Phantom add batch size mismatch");
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        phantom::add_inplace(context_, lhs[i], rhs[i]);
+    }
+}
+
+void PhantomCkksRuntime::multiply_inplace_batch(
+    std::vector<PhantomCiphertext>& lhs,
+    const std::vector<PhantomCiphertext>& rhs) const {
+    if (lhs.size() != rhs.size()) {
+        throw std::invalid_argument("Phantom multiply batch size mismatch");
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        phantom::multiply_inplace(context_, lhs[i], rhs[i]);
+    }
+}
+
+void PhantomCkksRuntime::relinearize_inplace_batch(
+    std::vector<PhantomCiphertext>& ciphertexts) const {
+    for (auto& ciphertext : ciphertexts) {
+        phantom::relinearize_inplace(context_, ciphertext, relin_key_);
+    }
+}
+
+void PhantomCkksRuntime::multiply_and_relin_inplace_batch(
+    std::vector<PhantomCiphertext>& lhs,
+    const std::vector<PhantomCiphertext>& rhs) const {
+    if (lhs.size() != rhs.size()) {
+        throw std::invalid_argument(
+            "Phantom multiply/relinearize batch size mismatch");
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        phantom::multiply_and_relin_inplace(
+            context_, lhs[i], rhs[i], relin_key_);
+    }
+}
+
+void PhantomCkksRuntime::multiply_relin_rescale_inplace_batch(
+    std::vector<PhantomCiphertext>& lhs,
+    std::vector<PhantomCiphertext>& rhs,
+    double target_scale,
+    bool force_target_scale,
+    std::size_t target_chain_index) const {
+    if (lhs.size() != rhs.size()) {
+        throw std::invalid_argument(
+            "Phantom multiply/relinearize/rescale batch size mismatch");
+    }
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+        if (lhs[i].chain_index() != target_chain_index) {
+            phantom::mod_switch_to_inplace(
+                context_, lhs[i], target_chain_index);
+        }
+        if (force_target_scale) {
+            lhs[i].set_scale(target_scale);
+            rhs[i].set_scale(target_scale);
+        }
+        phantom::multiply_and_relin_inplace(
+            context_, lhs[i], rhs[i], relin_key_);
+        phantom::rescale_to_next_inplace(context_, lhs[i]);
+        if (force_target_scale) {
+            lhs[i].set_scale(target_scale);
+        }
+    }
+}
+
+void PhantomCkksRuntime::rescale_to_next_inplace_batch(
+    std::vector<PhantomCiphertext>& ciphertexts) const {
+    for (auto& ciphertext : ciphertexts) {
+        phantom::rescale_to_next_inplace(context_, ciphertext);
+    }
+}
+
+void PhantomCkksRuntime::mod_switch_to_next_inplace_batch(
+    std::vector<PhantomCiphertext>& ciphertexts) const {
+    for (auto& ciphertext : ciphertexts) {
+        phantom::mod_switch_to_next_inplace(context_, ciphertext);
+    }
+}
+
+void PhantomCkksRuntime::apply_galois_inplace_batch(
+    std::vector<PhantomCiphertext>& ciphertexts,
+    std::uint32_t galois_elt) const {
+    for (auto& ciphertext : ciphertexts) {
+        phantom::apply_galois_inplace(
+            context_, ciphertext, galois_elt, galois_key_);
+    }
+}
+
+void PhantomCkksRuntime::apply_galois_inplace_many(
+    std::vector<PhantomCiphertext>& ciphertexts,
+    const std::vector<std::uint32_t>& galois_elts) const {
+    if (ciphertexts.size() != galois_elts.size()) {
+        throw std::invalid_argument("Phantom many-Galois batch size mismatch");
+    }
+    for (std::size_t i = 0; i < ciphertexts.size(); ++i) {
+        phantom::apply_galois_inplace(
+            context_, ciphertexts[i], galois_elts[i], galois_key_);
+    }
+}
+
+void PhantomCkksRuntime::rotate_inplace_batch(
+    std::vector<PhantomCiphertext>& ciphertexts,
+    int steps) const {
+    for (auto& ciphertext : ciphertexts) {
+        phantom::rotate_inplace(context_, ciphertext, steps, galois_key_);
+    }
+}
+
+void PhantomCkksRuntime::hoisted_rotate_sum_inplace_batch(
+    std::vector<PhantomCiphertext>& ciphertexts,
+    const std::vector<int>& steps,
+    bool add_original) const {
+    if (steps.empty()) {
+        return;
+    }
+    for (auto& ciphertext : ciphertexts) {
+        PhantomCiphertext original;
+        if (add_original) {
+            original = ciphertext;
+        }
+        phantom::hoisting_inplace(
+            context_, ciphertext, galois_key_, steps);
+        if (add_original) {
+            original.set_scale(ciphertext.scale());
+            phantom::add_inplace(context_, ciphertext, original);
+        }
+    }
 }
 
 std::vector<std::uint8_t> PhantomCkksRuntime::save_secret_key() const {

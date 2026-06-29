@@ -28,6 +28,13 @@ struct MoaiGeluConfig {
 struct MoaiGeluStage {
     std::uint64_t online_comm_bytes = 0;
     double online_ms = 0.0;
+    double input_scale_ms = 0.0;
+    double power_ladder_ms = 0.0;
+    double power_cross_ms = 0.0;
+    double term_plainmul_ms = 0.0;
+    double term_rescale_ms = 0.0;
+    double term_add_ms = 0.0;
+    double const_add_ms = 0.0;
 };
 
 struct MoaiGeluResult {

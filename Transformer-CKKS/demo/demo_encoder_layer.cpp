@@ -10,6 +10,7 @@
 #include "nolinear/softmax_euston.hpp"
 #include "runtime/sci_bridge.hpp"
 #include "runtime/no_seal_ckks_runtime.hpp"
+#include "runtime/nvtx_range.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 
@@ -66,6 +67,10 @@ double elapsed_ms(const Clock::time_point& start) {
 
 double bytes_to_mb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / 1.0e6;
+}
+
+double micros_to_ms(long long micros) {
+    return static_cast<double>(micros) / 1000.0;
 }
 
 bool env_flag_enabled(const char* name, bool default_value = false) {
@@ -475,6 +480,284 @@ void print_conversion_detail(const std::string& prefix,
               << bytes_to_mb(profile.total_comm_bytes) << '\n';
 }
 
+void print_profile_step(const std::string& name,
+                        double ms,
+                        std::uint64_t comm_bytes = 0,
+                        const std::string& note = "") {
+    std::cout << "    " << std::left << std::setw(38) << name
+              << " time_ms=" << std::right << std::setw(10)
+              << std::fixed << std::setprecision(3) << ms
+              << " comm_MB=" << std::setw(9)
+              << bytes_to_mb(comm_bytes);
+    if (!note.empty()) {
+        std::cout << " " << note;
+    }
+    std::cout << '\n';
+}
+
+void print_ptct_detail(const std::string& prefix,
+                       const ckks_matrix::PtCtTimingStats& stats) {
+    std::cout << "  " << prefix << " PT-CT / ModPack:\n";
+    print_profile_step("RLWE->MLWE decompose",
+                       micros_to_ms(stats.rlwe_to_mlwe_micros));
+    print_profile_step(
+        "plaintext U encode", micros_to_ms(stats.plain_encode_micros), 0,
+        stats.plain_encode_cache_hit ? "cache_hit=1" : "cache_hit=0");
+    print_profile_step("PP-MM setup",
+                       micros_to_ms(stats.ppmm_setup_micros));
+    print_profile_step("UB = U * B", micros_to_ms(stats.ub_micros));
+    print_profile_step("UA = U * A", micros_to_ms(stats.ua_micros));
+    print_profile_step("MLWE rescale",
+                       micros_to_ms(stats.mlwe_rescale_micros));
+    print_profile_step(
+        "ModPack key upload",
+        micros_to_ms(stats.modpack_key_upload_micros), 0,
+        stats.modpack_key_cache_hit ? "cache_hit=1" : "cache_hit=0");
+    print_profile_step("ModPack MLWE->RLWE",
+                       micros_to_ms(stats.mlwe_to_rlwe_micros));
+}
+
+template <typename ProjectionProfile>
+void print_linear_projection_profile(const std::string& prefix,
+                                     const ProjectionProfile& profile) {
+    print_ptct_detail(prefix, profile.ptct);
+    print_profile_step(prefix + " coeff-RLWE->MPC",
+                       profile.output_rlwe_to_mpc.total_ms,
+                       profile.output_rlwe_to_mpc.total_comm_bytes);
+    print_profile_step(prefix + " projection total", profile.total_ms);
+}
+
+void print_qkv_operator_profile(const linear::LinearQkvResult& result) {
+    std::cout << "[op-profile] QKV stack_fused="
+              << (result.stack_fused ? 1 : 0)
+              << " total_ms=" << std::fixed << std::setprecision(3)
+              << result.total_ms
+              << " comm_MB=" << bytes_to_mb(qkv_comm(result)) << '\n';
+    print_profile_step("input MPC->coeff-RLWE",
+                       result.input_mpc_to_coeff_rlwe.total_ms,
+                       result.input_mpc_to_coeff_rlwe.total_comm_bytes);
+    print_ptct_detail("shared input", result.shared_input_decomp);
+    if (result.stack_fused) {
+        print_linear_projection_profile("QKV fused stack",
+                                        result.stack_profile);
+    } else {
+        print_linear_projection_profile("Q", result.q_profile);
+        print_linear_projection_profile("K", result.k_profile);
+        print_linear_projection_profile("V", result.v_profile);
+    }
+}
+
+void print_fc1_operator_profile(const linear::LinearFc1Result& result) {
+    std::cout << "[op-profile] FC1 total_ms=" << std::fixed
+              << std::setprecision(3) << result.total_ms
+              << " comm_MB=" << bytes_to_mb(fc1_comm(result)) << '\n';
+    print_profile_step("input MPC->coeff-RLWE",
+                       result.input_mpc_to_coeff_rlwe.total_ms,
+                       result.input_mpc_to_coeff_rlwe.total_comm_bytes);
+    print_ptct_detail("input", result.input_decomp);
+    print_linear_projection_profile("FC1", result.projection);
+}
+
+void print_fc2_operator_profile(const linear::LinearFc2Result& result) {
+    std::cout << "[op-profile] FC2 total_ms=" << std::fixed
+              << std::setprecision(3) << result.total_ms
+              << " comm_MB=" << bytes_to_mb(fc2_comm(result)) << '\n';
+    print_profile_step("input MPC->coeff-RLWE",
+                       result.input_mpc_to_coeff_rlwe.total_ms,
+                       result.input_mpc_to_coeff_rlwe.total_comm_bytes);
+    print_ptct_detail("input", result.input_decomp);
+    print_linear_projection_profile("FC2", result.projection);
+}
+
+void print_mha_operator_profile(
+    const linear::MultiHeadAttentionResult& result) {
+    std::cout << "[op-profile] Multi-head attention total_ms=" << std::fixed
+              << std::setprecision(3) << result.total_ms
+              << " comm_MB=" << bytes_to_mb(multi_head_comm(result)) << '\n';
+    print_profile_step("input MPC->coeff-RLWE",
+                       result.input_mpc_to_coeff_rlwe.total_ms,
+                       result.input_mpc_to_coeff_rlwe.total_comm_bytes);
+    print_ptct_detail("input", result.input_decomp);
+    print_linear_projection_profile("MHA output projection",
+                                    result.projection);
+}
+
+ckks_matrix::RlweBatchCcmmStats aggregate_ccmm_stats(
+    const std::vector<linear::LinearScoreChunkProfile>& chunks) {
+    ckks_matrix::RlweBatchCcmmStats total;
+    for (const auto& chunk : chunks) {
+        total.right_cmt_ms += chunk.ccmm_stats.right_cmt_ms;
+        total.ppmm_ms += chunk.ccmm_stats.ppmm_ms;
+        total.first_result_cmt_ms += chunk.ccmm_stats.first_result_cmt_ms;
+        total.second_result_cmt_ms += chunk.ccmm_stats.second_result_cmt_ms;
+        total.relin_ms += chunk.ccmm_stats.relin_ms;
+        total.combine_rescale_ms += chunk.ccmm_stats.combine_rescale_ms;
+    }
+    return total;
+}
+
+ckks_matrix::RlweBatchCcmmStats aggregate_ccmm_stats(
+    const std::vector<linear::AttentionHeadChunkProfile>& chunks) {
+    ckks_matrix::RlweBatchCcmmStats total;
+    for (const auto& chunk : chunks) {
+        total.right_cmt_ms += chunk.ccmm_stats.right_cmt_ms;
+        total.ppmm_ms += chunk.ccmm_stats.ppmm_ms;
+        total.first_result_cmt_ms += chunk.ccmm_stats.first_result_cmt_ms;
+        total.second_result_cmt_ms += chunk.ccmm_stats.second_result_cmt_ms;
+        total.relin_ms += chunk.ccmm_stats.relin_ms;
+        total.combine_rescale_ms += chunk.ccmm_stats.combine_rescale_ms;
+    }
+    return total;
+}
+
+void print_ccmm_stats(const std::string& prefix,
+                      const ckks_matrix::RlweBatchCcmmStats& stats) {
+    std::cout << "  " << prefix << " batch-CCMM:\n";
+    print_profile_step("right CMT", stats.right_cmt_ms);
+    print_profile_step("PP-MM / encrypted matmul", stats.ppmm_ms);
+    print_profile_step("first result CMT", stats.first_result_cmt_ms);
+    print_profile_step("second result CMT", stats.second_result_cmt_ms);
+    print_profile_step("relinearize", stats.relin_ms);
+    print_profile_step("combine + rescale", stats.combine_rescale_ms);
+}
+
+void print_score_operator_profile(const linear::LinearScoreResult& result) {
+    std::cout << "[op-profile] Attention score chunks="
+              << result.chunks.size()
+              << " total_ms=" << std::fixed << std::setprecision(3)
+              << result.total_ms
+              << " comm_MB=" << bytes_to_mb(linear_score_comm(result))
+              << '\n';
+    print_profile_step("MPC->SinC total", result.mpc_to_sinc.total_ms,
+                       result.mpc_to_sinc.total_comm_bytes);
+    print_ccmm_stats("Attention score", aggregate_ccmm_stats(result.chunks));
+    print_profile_step("CCMM measured total", result.total_ccmm_ms);
+    print_profile_step("SinC->MPC total", result.sinc_to_mpc.total_ms,
+                       result.sinc_to_mpc.total_comm_bytes);
+}
+
+void print_attention_operator_profile(
+    const linear::AttentionHeadResult& result) {
+    std::cout << "[op-profile] Attention head chunks="
+              << result.chunks.size()
+              << " total_ms=" << std::fixed << std::setprecision(3)
+              << result.total_ms
+              << " comm_MB=" << bytes_to_mb(attention_head_comm(result))
+              << '\n';
+    print_profile_step("MPC->SinC total", result.mpc_to_sinc.total_ms,
+                       result.mpc_to_sinc.total_comm_bytes);
+    print_ccmm_stats("Attention head", aggregate_ccmm_stats(result.chunks));
+    print_profile_step("CCMM measured total", result.total_ccmm_ms);
+    print_profile_step("SinC->MPC total", result.sinc_to_mpc.total_ms,
+                       result.sinc_to_mpc.total_comm_bytes);
+}
+
+void print_softmax_operator_profile(
+    const nolinear::EustonSoftmaxResult& result) {
+    std::cout << "[op-profile] softmax_euston cts="
+              << result.slot_ciphertexts
+              << " rotations_per_ct=" << result.rotations_per_ciphertext
+              << " total_rotations=" << result.total_rotations
+              << " total_ms=" << std::fixed << std::setprecision(3)
+              << result.total_ms
+              << " comm_MB=" << bytes_to_mb(softmax_comm(result)) << '\n';
+    print_profile_step("MPC->slot-RLWE",
+                       result.mpc_to_slot_rlwe.online_ms,
+                       result.mpc_to_slot_rlwe.online_comm_bytes);
+    print_profile_step("HE exp approximation", result.he_exp.online_ms,
+                       result.he_exp.online_comm_bytes);
+    print_profile_step("HE rotation sum", result.he_rotation_sum.online_ms,
+                       result.he_rotation_sum.online_comm_bytes);
+    print_profile_step("HE inverse", result.he_inverse.online_ms,
+                       result.he_inverse.online_comm_bytes);
+    print_profile_step("HE normalize", result.he_normalize.online_ms,
+                       result.he_normalize.online_comm_bytes);
+    print_profile_step("slot-RLWE->MPC",
+                       result.slot_rlwe_to_mpc.online_ms,
+                       result.slot_rlwe_to_mpc.online_comm_bytes);
+}
+
+void print_layernorm_operator_profile(
+    const std::string& name,
+    const nolinear::EustonLayerNormResult& result) {
+    std::cout << "[op-profile] " << name
+              << " cts=" << result.slot_ciphertexts
+              << " groups_per_ct=" << result.groups_per_ciphertext
+              << " rotations_per_sum=" << result.rotations_per_sum
+              << " total_rotations=" << result.total_rotations
+              << " total_ms=" << std::fixed << std::setprecision(3)
+              << result.total_ms
+              << " comm_MB=" << bytes_to_mb(layernorm_comm(result)) << '\n';
+    print_profile_step("MPC->slot-RLWE",
+                       result.mpc_to_slot_rlwe.online_ms,
+                       result.mpc_to_slot_rlwe.online_comm_bytes);
+    print_profile_step("HE center", result.he_center.online_ms,
+                       result.he_center.online_comm_bytes);
+    print_profile_step("HE square + sum", result.he_square_sum.online_ms,
+                       result.he_square_sum.online_comm_bytes);
+    print_profile_step("HE sqrt", result.he_sqrt.online_ms,
+                       result.he_sqrt.online_comm_bytes);
+    print_profile_step("HE inverse", result.he_inverse.online_ms,
+                       result.he_inverse.online_comm_bytes);
+    print_profile_step("HE normalize", result.he_normalize.online_ms,
+                       result.he_normalize.online_comm_bytes);
+    print_profile_step("slot-RLWE->MPC",
+                       result.slot_rlwe_to_mpc.online_ms,
+                       result.slot_rlwe_to_mpc.online_comm_bytes);
+}
+
+void print_gelu_operator_profile(const nolinear::MoaiGeluResult& result) {
+    std::cout << "[op-profile] GELU cts=" << result.slot_ciphertexts
+              << " groups_per_ct=" << result.groups_per_ciphertext
+              << " total_ms=" << std::fixed << std::setprecision(3)
+              << result.total_ms
+              << " comm_MB=" << bytes_to_mb(gelu_comm(result)) << '\n';
+    print_profile_step("MPC->slot-RLWE",
+                       result.mpc_to_slot_rlwe.online_ms,
+                       result.mpc_to_slot_rlwe.online_comm_bytes);
+    print_profile_step("HE input scale", result.he_polynomial.input_scale_ms);
+    print_profile_step("HE power ladder",
+                       result.he_polynomial.power_ladder_ms);
+    print_profile_step("HE cross powers",
+                       result.he_polynomial.power_cross_ms);
+    print_profile_step("HE term modswitch/plainmul",
+                       result.he_polynomial.term_plainmul_ms);
+    print_profile_step("HE term batched rescale",
+                       result.he_polynomial.term_rescale_ms);
+    print_profile_step("HE term add", result.he_polynomial.term_add_ms);
+    print_profile_step("HE const add", result.he_polynomial.const_add_ms);
+    print_profile_step("HE polynomial total",
+                       result.he_polynomial.online_ms,
+                       result.he_polynomial.online_comm_bytes);
+    print_profile_step("slot-RLWE->MPC",
+                       result.slot_rlwe_to_mpc.online_ms,
+                       result.slot_rlwe_to_mpc.online_comm_bytes);
+}
+
+void print_encoder_operator_profiles(
+    const linear::LinearQkvResult& qkv,
+    const linear::LinearScoreResult& score,
+    const nolinear::EustonSoftmaxResult& softmax,
+    const linear::AttentionHeadResult& attention,
+    const linear::MultiHeadAttentionResult& mha,
+    const nolinear::EustonLayerNormResult& layernorm1,
+    const linear::LinearFc1Result& fc1,
+    const nolinear::MoaiGeluResult& gelu,
+    const linear::LinearFc2Result& fc2,
+    const nolinear::EustonLayerNormResult& layernorm2) {
+    std::cout << "operator step profile:\n";
+    print_qkv_operator_profile(qkv);
+    print_score_operator_profile(score);
+    print_softmax_operator_profile(softmax);
+    print_attention_operator_profile(attention);
+    print_mha_operator_profile(mha);
+    print_layernorm_operator_profile("LayerNorm 1", layernorm1);
+    print_fc1_operator_profile(fc1);
+    print_gelu_operator_profile(gelu);
+    print_fc2_operator_profile(fc2);
+    print_layernorm_operator_profile("LayerNorm 2", layernorm2);
+}
+
 void print_matrix_error(const std::string& name, const ErrorStats& stats) {
     std::cout << std::left << std::setw(34) << name
               << std::scientific << std::setprecision(6)
@@ -531,6 +814,9 @@ int main(int argc, char** argv) {
             legacy_threads.empty() ? "32" : legacy_threads,
             32, "MPC threads");
         const bool verbose = has_arg(argc, argv, "--verbose");
+        const bool profile_ops =
+            has_arg(argc, argv, "--profile-ops") ||
+            env_flag_enabled("HIPPO_PROFILE_OPS", false);
         const runtime::TwoPartyConfig two_party_config =
             runtime::parse_two_party_config(argc, argv);
         std::unique_ptr<runtime::TwoPartyRuntime> two_party;
@@ -1054,6 +1340,11 @@ int main(int argc, char** argv) {
         std::cout << "stage breakdown:\n";
         for (const auto& stage : stages) {
             print_stage(stage);
+        }
+        if (profile_ops) {
+            print_encoder_operator_profiles(
+                qkv, score, softmax, attention, mha, layernorm1, fc1, gelu,
+                fc2, layernorm2);
         }
 
         std::cout << "conversion details:\n";

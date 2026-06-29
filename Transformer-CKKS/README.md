@@ -9,6 +9,11 @@ The inference flow is intentionally kept aligned with the CPU Hippo project in
 `/root/Hippo-main`; the migration changes the FHE/linear-algebra backend, not
 the encoder-stage order.
 
+The current demos use deterministic synthetic input activations and synthetic
+weights. They are migration/performance/correctness drivers, not checkpoint
+loaders. The encrypted operator runtime is real no-SEAL GPU code; the plain
+reference path is used only to report MSE and max-absolute error.
+
 ## Supported Encoder Cases
 
 ```text
@@ -19,6 +24,9 @@ bert-large  seq=128   24 encoder layers
 
 The current demo evaluates continuous encoder blocks. Embedding lookup,
 attention masks, pooler, and classifier heads are outside this demo path.
+
+For a detailed operator-by-operator acceleration description, see
+[`../README_GPU_ACCELERATION.md`](../README_GPU_ACCELERATION.md).
 
 ## Encoder Pipeline
 
@@ -103,8 +111,8 @@ sudo apt-get install -y \
   autoconf automake libtool texinfo yasm nasm
 ```
 
-CUDA must provide `nvcc` and cuBLAS. On the H800/H100 migration machine, use
-compute capability `90`:
+CUDA must provide `nvcc` and cuBLAS. Use compute capability `90` on H800/H100
+and `89` on RTX 4080/4090 class validation machines:
 
 ```bash
 export HIPPO_ROOT=/root/Hippo-GPU-main
@@ -112,6 +120,7 @@ export PHANTOM_ROOT=/root/phantom-fhe-main
 export CUDA_BIN=/usr/local/cuda/bin
 export HIPPO_CUDA_ARCHITECTURES=90
 export PATH="$CUDA_BIN:$PATH"
+export JOBS=${JOBS:-32}
 ```
 
 The default GPU build must not find, link, or require SEAL, HEXL, OpenBLAS,
@@ -124,7 +133,7 @@ Standalone mode runs one process and does not support `--2pc`.
 ```bash
 cd "$HIPPO_ROOT/Transformer-CKKS"
 
-cmake -S . -B build-h800-no-seal -G Ninja \
+cmake -S . -B build-gpu-no-seal -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -139,30 +148,31 @@ cmake -S . -B build-h800-no-seal -G Ninja \
   -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
-cmake --build build-h800-no-seal \
+cmake --build build-gpu-no-seal \
   --target demo_encoder_24layer demo_no_seal_linear_modpack_correctness \
-  --parallel 112
+  --parallel "$JOBS"
 ```
 
 If PhantomFHE is added as a source subdirectory, the shared library is under
 the build tree:
 
 ```bash
-export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-h800-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-gpu-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
 ```
 
 Run a one-layer smoke test:
 
 ```bash
-./build-h800-no-seal/demo_encoder_24layer \
+./build-gpu-no-seal/demo_encoder_24layer \
   --model=bert-base --seq=64 --layers=1 \
-  --he-threads=32 --mpc-threads=32
+  --he-threads=64 --mpc-threads=32 \
+  --profile-ops
 ```
 
 Run a full supported configuration:
 
 ```bash
-./build-h800-no-seal/demo_encoder_24layer \
+./build-gpu-no-seal/demo_encoder_24layer \
   --model=bert-base --seq=128 --layers=12 \
   --he-threads=64 --mpc-threads=32 \
   --hidden-std=1.0 --weight-std=0.02 --share-mask-std=0.003
@@ -183,7 +193,7 @@ Manual build:
 ```bash
 cd "$HIPPO_ROOT/Transformer-CKKS"
 
-cmake -S . -B build-h800-no-seal-sci -G Ninja \
+cmake -S . -B build-gpu-no-seal-sci -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -200,14 +210,14 @@ cmake -S . -B build-h800-no-seal-sci -G Ninja \
   -DEZPC_ROOT="$HIPPO_ROOT/EzPC" \
   -DSCI_INSTALL_PREFIX="$HIPPO_ROOT/EzPC/SCI/build/install"
 
-cmake --build build-h800-no-seal-sci --target demo_encoder_24layer --parallel 112
+cmake --build build-gpu-no-seal-sci --target demo_encoder_24layer --parallel "$JOBS"
 ```
 
 Alice is the server; Bob is the client. The SCI bridge uses `port + 10000`.
 
 ```bash
 # Alice
-./build-h800-no-seal-sci/demo_encoder_24layer \
+./build-gpu-no-seal-sci/demo_encoder_24layer \
   --2pc --party=1 --port=18000 \
   --model=bert-base --seq=64 --layers=1 \
   --he-threads=64 --mpc-threads=32
@@ -215,7 +225,7 @@ Alice is the server; Bob is the client. The SCI bridge uses `port + 10000`.
 
 ```bash
 # Bob
-./build-h800-no-seal-sci/demo_encoder_24layer \
+./build-gpu-no-seal-sci/demo_encoder_24layer \
   --2pc --party=2 --ip=127.0.0.1 --port=18000 \
   --model=bert-base --seq=64 --layers=1 \
   --he-threads=64 --mpc-threads=32
@@ -263,9 +273,30 @@ cd "$HIPPO_ROOT"
 scripts/profile_h800_modpack.sh
 ```
 
-Recent H800 one-layer `bert-base seq=64` profiling showed the UA all-RNS-towers
-path reducing measured encoder time from about `7875 ms` to `7614 ms`. The
-largest stage deltas were QKV, FC1, and FC2.
+Current standalone one-layer validation numbers with synthetic weights and the
+default no-SEAL GPU path are:
+
+```text
+bert-base  seq=64   layers=1   total ~= 2.46 s   MSE ~= 1.27e-4
+bert-base  seq=128  layers=1   total ~= 3.01 s   MSE ~= 4.95e-6
+bert-large seq=128  layers=1   total ~= 4.38 s   MSE ~= 8.25e-6
+```
+
+These are local standalone process timings, not two-machine network timings.
+
+The default UA fast path is exact pedantic FP32 cuBLAS SGEMM with safe 6/7/8-bit
+digit bases selected by shape. To force the older FP64 DGEMM reference path:
+
+```bash
+HIPPO_CUDA_PPMM_UA_FLOAT32=0
+```
+
+`HIPPO_CUDA_PPMM_UA_FUSED=1` remains available for the fused integer/RNS
+comparison path and takes precedence over the default FP32 path.
+
+`HIPPO_CUDA_PPMM_UA_GROUPED_GEMM=1` enables an experimental cross-tower batched
+SGEMM path. It is default-off because current full-encoder profiles are slower
+than the normal per-tower SGEMM path.
 
 ## Output Counters
 

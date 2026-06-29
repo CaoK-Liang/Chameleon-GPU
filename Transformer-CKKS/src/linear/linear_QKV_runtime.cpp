@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -92,6 +93,22 @@ HostMatrix stack_qkv_weights(const LinearQkvWeights& weights,
     return stacked;
 }
 
+const HostMatrix& cached_stack_qkv_weights(
+    const LinearQkvKeyBundle& key_bundle,
+    const LinearQkvWeights& weights,
+    std::size_t hidden_size) {
+    if (key_bundle.stacked_weight_cache &&
+        key_bundle.stacked_weight_source == &weights) {
+        return *key_bundle.stacked_weight_cache;
+    }
+    key_bundle.stacked_weight_cache =
+        std::make_shared<HostMatrix>(
+            stack_qkv_weights(weights, hidden_size));
+    key_bundle.stacked_weight_source = &weights;
+    key_bundle.stack_weight_encoding_cache = {};
+    return *key_bundle.stacked_weight_cache;
+}
+
 MpcMatrixShares move_share_rows(MpcMatrixShares& shares,
                                 std::size_t row_begin,
                                 std::size_t row_count) {
@@ -170,6 +187,7 @@ LinearQkvResult run_linear_qkv(
     const MpcMatrixShares& input_transposed_shares,
     const LinearQkvWeights& weights) {
     validate_linear_qkv_inputs(config, input_transposed_shares, weights);
+    transformer_ckks::runtime::ScopedNvtxRange total_range("QKV");
     const auto total_start = std::chrono::steady_clock::now();
     const std::size_t rows_per_ct = rows_per_ciphertext(config);
     const long double scale = std::ldexp(1.0L, config.scale_bits);
@@ -196,10 +214,13 @@ LinearQkvResult run_linear_qkv(
         result.input_mpc_to_coeff_rlwe = input.input_mpc_to_coeff_rlwe;
         result.shared_input_decomp = input.decomp;
         if (gpu_linear_current_party_is_alice()) {
-            GpuLinearProjectionResult stack_work =
-                receive_gpu_linear_projection_two_party(
+            GpuLinearProjectionResult stack_work = [&] {
+                transformer_ckks::runtime::ScopedNvtxRange range(
+                    "QKV.stack_projection");
+                return receive_gpu_linear_projection_two_party(
                     runtime_context, stacked_shape, rows_per_ct,
                     config.mask_seed ^ 0x51564bULL);
+            }();
             result.stack_fused = true;
             result.q = move_share_rows(stack_work.output_shares, 0,
                                        config.hidden_size);
@@ -220,13 +241,18 @@ LinearQkvResult run_linear_qkv(
             result.total_ms = gpu_linear_elapsed_ms(total_start);
             return result;
         }
-        GpuLinearProjectionResult stack_work =
-            run_gpu_linear_projection_from_mlwe(
-                runtime_context, input.input_mlwe,
-                stack_qkv_weights(weights, config.hidden_size), stacked_shape,
+        const HostMatrix& stacked_weights = cached_stack_qkv_weights(
+            key_bundle, weights, config.hidden_size);
+        GpuLinearProjectionResult stack_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.stack_projection");
+            return run_gpu_linear_projection_from_mlwe(
+                runtime_context, input.input_mlwe, stacked_weights, stacked_shape,
                 rows_per_ct, key_bundle.modpack_switching_keys,
                 config.branch_openmp, config.mask_seed ^ 0x51564bULL,
-                result.shared_input_decomp);
+                result.shared_input_decomp,
+                &key_bundle.stack_weight_encoding_cache);
+        }();
 
         const std::size_t strips_per_projection =
             config.hidden_size / rows_per_ct;
@@ -267,28 +293,58 @@ LinearQkvResult run_linear_qkv(
     GpuLinearProjectionResult k_work;
     GpuLinearProjectionResult v_work;
     if (gpu_linear_current_party_is_alice()) {
-        q_work = receive_gpu_linear_projection_two_party(
-            runtime_context, shape, rows_per_ct, config.mask_seed ^ 0x1001ULL);
-        k_work = receive_gpu_linear_projection_two_party(
-            runtime_context, shape, rows_per_ct, config.mask_seed ^ 0x2002ULL);
-        v_work = receive_gpu_linear_projection_two_party(
-            runtime_context, shape, rows_per_ct, config.mask_seed ^ 0x3003ULL);
+        q_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.Q_projection");
+            return receive_gpu_linear_projection_two_party(
+                runtime_context, shape, rows_per_ct,
+                config.mask_seed ^ 0x1001ULL);
+        }();
+        k_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.K_projection");
+            return receive_gpu_linear_projection_two_party(
+                runtime_context, shape, rows_per_ct,
+                config.mask_seed ^ 0x2002ULL);
+        }();
+        v_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.V_projection");
+            return receive_gpu_linear_projection_two_party(
+                runtime_context, shape, rows_per_ct,
+                config.mask_seed ^ 0x3003ULL);
+        }();
     } else {
-        q_work = run_gpu_linear_projection_from_mlwe(
-            runtime_context, input.input_mlwe, weights.q_transposed, shape,
-            rows_per_ct, key_bundle.modpack_switching_keys,
-            config.branch_openmp, config.mask_seed ^ 0x1001ULL,
-            result.shared_input_decomp);
-        k_work = run_gpu_linear_projection_from_mlwe(
-            runtime_context, input.input_mlwe, weights.k_transposed, shape,
-            rows_per_ct, key_bundle.modpack_switching_keys,
-            config.branch_openmp, config.mask_seed ^ 0x2002ULL,
-            result.shared_input_decomp);
-        v_work = run_gpu_linear_projection_from_mlwe(
-            runtime_context, input.input_mlwe, weights.v_transposed, shape,
-            rows_per_ct, key_bundle.modpack_switching_keys,
-            config.branch_openmp, config.mask_seed ^ 0x3003ULL,
-            result.shared_input_decomp);
+        q_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.Q_projection");
+            return run_gpu_linear_projection_from_mlwe(
+                runtime_context, input.input_mlwe, weights.q_transposed, shape,
+                rows_per_ct, key_bundle.modpack_switching_keys,
+                config.branch_openmp, config.mask_seed ^ 0x1001ULL,
+                result.shared_input_decomp,
+                &key_bundle.q_weight_encoding_cache);
+        }();
+        k_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.K_projection");
+            return run_gpu_linear_projection_from_mlwe(
+                runtime_context, input.input_mlwe, weights.k_transposed, shape,
+                rows_per_ct, key_bundle.modpack_switching_keys,
+                config.branch_openmp, config.mask_seed ^ 0x2002ULL,
+                result.shared_input_decomp,
+                &key_bundle.k_weight_encoding_cache);
+        }();
+        v_work = [&] {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "QKV.V_projection");
+            return run_gpu_linear_projection_from_mlwe(
+                runtime_context, input.input_mlwe, weights.v_transposed, shape,
+                rows_per_ct, key_bundle.modpack_switching_keys,
+                config.branch_openmp, config.mask_seed ^ 0x3003ULL,
+                result.shared_input_decomp,
+                &key_bundle.v_weight_encoding_cache);
+        }();
     }
 
     result.q = std::move(q_work.output_shares);

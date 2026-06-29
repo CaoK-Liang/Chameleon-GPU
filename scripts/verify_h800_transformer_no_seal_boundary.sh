@@ -16,12 +16,21 @@ if ! command -v cmake >/dev/null; then
   echo "cmake not found" >&2
   exit 1
 fi
-if ! command -v ninja >/dev/null; then
-  echo "ninja not found" >&2
-  exit 1
-fi
 if ! command -v nvcc >/dev/null; then
   echo "nvcc not found; set CUDA_BIN if CUDA is not under /usr/local/cuda/bin" >&2
+  exit 1
+fi
+
+CMAKE_GENERATOR="${CMAKE_GENERATOR:-}"
+if [[ -z "${CMAKE_GENERATOR}" ]]; then
+  if command -v ninja >/dev/null; then
+    CMAKE_GENERATOR="Ninja"
+  else
+    CMAKE_GENERATOR="Unix Makefiles"
+  fi
+fi
+if [[ "${CMAKE_GENERATOR}" == "Ninja" ]] && ! command -v ninja >/dev/null; then
+  echo "ninja not found" >&2
   exit 1
 fi
 
@@ -31,7 +40,7 @@ fi
 
 cmake -S "${ROOT}/Transformer-CKKS" \
   -B "${BUILD}" \
-  -G Ninja \
+  -G "${CMAKE_GENERATOR}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -76,7 +85,7 @@ fi
 
 forbidden_build_refs="$(egrep -R -n -i \
   'libseal|libhexl|SEAL::seal|HEXL::hexl|/SEAL-|include/SEAL|seal[/]seal[.]h|seal_gpu_ckks_backend\.cpp|seal_helpers\.cpp|seal_low_level\.cpp|rlwe_transpose\.cpp|mlwe_transpose\.cpp|blas_ppmm\.cpp' \
-  "${BUILD}/build.ninja" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
+  "${BUILD}/build.ninja" "${BUILD}/Makefile" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
 if [[ -n "${forbidden_build_refs}" ]]; then
   echo "demo_encoder_24layer no-SEAL build graph contains forbidden SEAL/OpenBLAS compatibility references:" >&2
   echo "${forbidden_build_refs}" >&2

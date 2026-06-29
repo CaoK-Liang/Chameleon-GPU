@@ -252,6 +252,32 @@ double micros_to_ms(long long micros) {
     return static_cast<double>(micros) / 1000.0;
 }
 
+void print_ptct_profile(const char* prefix,
+                        const ckks_matrix::PtCtTimingStats& timings) {
+    std::cout << prefix
+              << "_encode_ms=" << micros_to_ms(timings.plain_encode_micros)
+              << ' ' << prefix
+              << "_encode_cache_hit="
+              << (timings.plain_encode_cache_hit ? 1 : 0)
+              << ' ' << prefix
+              << "_setup_ms=" << micros_to_ms(timings.ppmm_setup_micros)
+              << ' ' << prefix
+              << "_ub_ms=" << micros_to_ms(timings.ub_micros)
+              << ' ' << prefix
+              << "_ua_ms=" << micros_to_ms(timings.ua_micros)
+              << ' ' << prefix
+              << "_rescale_ms=" << micros_to_ms(timings.mlwe_rescale_micros)
+              << ' ' << prefix
+              << "_modpack_key_upload_ms="
+              << micros_to_ms(timings.modpack_key_upload_micros)
+              << ' ' << prefix
+              << "_modpack_key_cache_hit="
+              << (timings.modpack_key_cache_hit ? 1 : 0)
+              << ' ' << prefix
+              << "_modpack_ms=" << micros_to_ms(timings.mlwe_to_rlwe_micros)
+              << "\n";
+}
+
 double bytes_to_mb(std::uint64_t bytes) {
     return static_cast<double>(bytes) / 1.0e6;
 }
@@ -320,6 +346,7 @@ void run_qkv(double input_amplitude,
                         open_shares(result.v),
                         multiply_left_plain(weights.v_transposed, input)),
                     mse_limit, max_abs_limit);
+    print_ptct_profile("qkv", result.stack_profile.ptct);
     std::cout << "qkv_modpack_ms="
               << micros_to_ms(result.stack_profile.ptct.mlwe_to_rlwe_micros)
               << " qkv_total_ms=" << total_ms << "\n";
@@ -365,6 +392,7 @@ void run_fc1(double input_amplitude,
             linear::reference_linear_fc1_from_transposed(
                 weights, input, config)),
         mse_limit, max_abs_limit);
+    print_ptct_profile("fc1", result.projection.ptct);
     std::cout << "fc1_modpack_ms="
               << micros_to_ms(result.projection.ptct.mlwe_to_rlwe_micros)
               << " fc1_total_ms=" << total_ms
@@ -413,6 +441,7 @@ void run_fc2(double input_amplitude,
             linear::reference_linear_fc2_from_transposed(
                 weights, input, config)),
         mse_limit, max_abs_limit);
+    print_ptct_profile("fc2", result.projection.ptct);
     std::cout << "fc2_modpack_ms="
               << micros_to_ms(result.projection.ptct.mlwe_to_rlwe_micros)
               << " fc2_total_ms=" << total_ms
@@ -465,6 +494,7 @@ void run_mha(double input_amplitude,
             linear::reference_multi_head_attention_from_transposed(
                 weights, input, config)),
         mse_limit, max_abs_limit);
+    print_ptct_profile("mha", result.projection.ptct);
     std::cout << "mha_modpack_ms="
               << micros_to_ms(result.projection.ptct.mlwe_to_rlwe_micros)
               << " mha_total_ms=" << total_ms

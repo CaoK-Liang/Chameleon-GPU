@@ -67,10 +67,27 @@ public:
         GpuBackendParmsId parms_id,
         const gpu::GpuDeviceRlweCiphertext& ciphertext_ntt) const override;
 
+    GpuPackedRlweCiphertexts encrypt_symmetric_slot_batch(
+        GpuBackendParmsId parms_id,
+        const std::vector<std::vector<std::complex<double>>>& slot_batches,
+        double scale) const;
+    GpuPackedRlweCiphertexts encrypt_symmetric_real_slot_share_batch(
+        GpuBackendParmsId parms_id,
+        const std::vector<std::vector<double>>& p0_slot_batches,
+        const std::vector<std::vector<double>>& p1_slot_batches,
+        double scale) const;
+    std::vector<std::vector<std::complex<double>>> decrypt_decode_slot_batch(
+        const GpuPackedRlweCiphertexts& ciphertexts) const;
+    std::vector<std::vector<double>> decrypt_decode_real_slot_batch(
+        const GpuPackedRlweCiphertexts& ciphertexts) const;
+
     bool has_phantom_evaluation_keys() const noexcept;
 
     GpuPackedRlweCiphertexts add_ciphertexts(
         const GpuPackedRlweCiphertexts& lhs,
+        const GpuPackedRlweCiphertexts& rhs) const;
+    void add_ciphertexts_inplace(
+        GpuPackedRlweCiphertexts& lhs,
         const GpuPackedRlweCiphertexts& rhs) const;
 
     GpuPackedRlweCiphertexts multiply_ciphertexts(
@@ -84,6 +101,12 @@ public:
         const GpuPackedRlweCiphertexts& lhs,
         const GpuPackedRlweCiphertexts& rhs) const;
 
+    GpuPackedRlweCiphertexts multiply_relinearize_rescale_ciphertexts(
+        const GpuPackedRlweCiphertexts& lhs,
+        const GpuPackedRlweCiphertexts& rhs,
+        double target_scale,
+        bool force_target_scale) const;
+
     GpuPackedRlweCiphertexts rescale_ciphertexts_to_next(
         const GpuPackedRlweCiphertexts& ciphertexts) const;
 
@@ -93,10 +116,17 @@ public:
     GpuPackedRlweCiphertexts apply_galois_ciphertexts(
         const GpuPackedRlweCiphertexts& ciphertexts,
         std::uint32_t galois_elt) const;
+    GpuPackedRlweCiphertexts apply_galois_ciphertexts_many(
+        const GpuPackedRlweCiphertexts& ciphertexts,
+        const std::vector<std::uint32_t>& galois_elts) const;
 
     GpuPackedRlweCiphertexts rotate_ciphertexts(
         const GpuPackedRlweCiphertexts& ciphertexts,
         int steps) const;
+
+    GpuPackedRlweCiphertexts rotate_add_sums_ciphertexts(
+        const GpuPackedRlweCiphertexts& ciphertexts,
+        const std::vector<int>& steps) const;
 
 private:
     std::size_t phantom_chain_index(GpuBackendParmsId parms_id) const;
@@ -105,6 +135,25 @@ private:
         const gpu::GpuDeviceRlweCiphertext& ciphertext) const;
     std::shared_ptr<gpu::GpuDeviceRlweCiphertext> import_ciphertext(
         const PhantomCiphertext& ciphertext) const;
+    PhantomCiphertext export_ciphertext_async(
+        GpuBackendParmsId parms_id,
+        const gpu::GpuDeviceRlweCiphertext& ciphertext) const;
+    std::shared_ptr<gpu::GpuDeviceRlweCiphertext> import_ciphertext_async(
+        const PhantomCiphertext& ciphertext) const;
+    void copy_ciphertext_to_existing_async(
+        const PhantomCiphertext& source,
+        gpu::GpuDeviceRlweCiphertext& destination) const;
+    std::vector<PhantomCiphertext> materialize_phantom_ciphertexts(
+        const GpuPackedRlweCiphertexts& ciphertexts,
+        const char* label) const;
+    GpuPackedRlweCiphertexts make_packed_from_phantom(
+        GpuBackendParmsId parms_id,
+        double scale,
+        std::vector<PhantomCiphertext> phantom_ciphertexts,
+        const char* sync_label) const;
+    void attach_phantom_residency(
+        GpuPackedRlweCiphertexts& packed,
+        std::vector<PhantomCiphertext> phantom_ciphertexts) const;
 
     std::shared_ptr<PhantomCkksRuntime> runtime_;
     NativeGpuCkksBackend native_backend_;

@@ -5,6 +5,10 @@ delivery path is no-SEAL and no-OpenBLAS: PhantomFHE supplies CKKS context/key
 material, Hippo CUDA kernels implement the CKKS/RLWE/MLWE runtime, and cuBLAS is
 used for GPU matrix multiplication.
 
+For a detailed operator-by-operator explanation of how the GPU version
+accelerates the CPU flow, see
+[`README_GPU_ACCELERATION.md`](README_GPU_ACCELERATION.md).
+
 ## Current Status
 
 The migration goal is functionally reached for the default GPU build:
@@ -12,7 +16,8 @@ The migration goal is functionally reached for the default GPU build:
 - Default CKKS-Matrix and Transformer targets do not call `find_package` for
   SEAL/HEXL and do not link `libseal`, `libhexl`, `libopenblas`, `libblas`, or
   `liblapack`.
-- H800/H100 architecture defaults are set to CUDA compute capability `90`.
+- `HIPPO_CUDA_ARCHITECTURES` must match the actual GPU. H800/H100 use compute
+  capability `90`; RTX 4080/4090 class validation machines use `89`.
 - Transformer public operator boundaries no longer expose SEAL context, key, or
   ciphertext types. Layer-to-layer ciphertext transfer uses Hippo GPU runtime
   types such as `GpuPackedRlweCiphertexts`.
@@ -81,9 +86,12 @@ MPC shares
   -> GPU-RLWE-to-MPC share refresh
 ```
 
-The UA/UB matrix path is implemented in `CKKS-Matrix/src/cuda_ppmm.cu`. It uses
-cuBLAS `cublasDgemm` plus custom CUDA digit/modular accumulation kernels; it
-does not use OpenBLAS.
+The UA/UB matrix path is implemented in `CKKS-Matrix/src/cuda_ppmm.cu`. The
+reference path follows the CPU implementation shape: digit panels are converted
+to `double`, multiplied with cuBLAS DGEMM, then rounded back into the RNS
+modular accumulation. The experimental UA fast path can instead use exact
+pedantic FP32 cuBLAS SGEMM with smaller digit bases. None of these paths use
+OpenBLAS.
 
 ### Score And Attention Head
 
@@ -116,7 +124,7 @@ socket runtime and SCI field-to-ring bridge.
 
 ## Build Environment
 
-On the H800 migration machine:
+On the GPU migration machine:
 
 ```bash
 export HIPPO_ROOT=/root/Hippo-GPU-main
@@ -124,7 +132,11 @@ export PHANTOM_ROOT=/root/phantom-fhe-main
 export CUDA_BIN=/usr/local/cuda/bin
 export HIPPO_CUDA_ARCHITECTURES=90
 export PATH="$CUDA_BIN:$PATH"
+export JOBS=${JOBS:-32}
 ```
+
+Use `HIPPO_CUDA_ARCHITECTURES=90` for H800/H100 and `89` for RTX 4080/4090
+class validation machines.
 
 Install baseline packages:
 
@@ -141,7 +153,7 @@ sudo apt-get install -y \
 ```bash
 cd "$HIPPO_ROOT/CKKS-Matrix"
 
-cmake -S . -B build-h800-phantom-no-seal -G Ninja \
+cmake -S . -B build-gpu-phantom-no-seal -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -160,20 +172,20 @@ cmake -S . -B build-h800-phantom-no-seal -G Ninja \
   -DHIPPO_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES"
 
-cmake --build build-h800-phantom-no-seal \
+cmake --build build-gpu-phantom-no-seal \
   --target demo_cuda_ppmm_correctness \
            demo_gpu_ckks_evaluator_no_seal_correctness \
            demo_phantom_ckks_runtime_no_seal \
-  --parallel 112
+  --parallel "$JOBS"
 ```
 
 Run:
 
 ```bash
-export LD_LIBRARY_PATH="$HIPPO_ROOT/CKKS-Matrix/build-h800-phantom-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
-./build-h800-phantom-no-seal/demo_cuda_ppmm_correctness
-./build-h800-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
-./build-h800-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
+export LD_LIBRARY_PATH="$HIPPO_ROOT/CKKS-Matrix/build-gpu-phantom-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
+./build-gpu-phantom-no-seal/demo_cuda_ppmm_correctness
+./build-gpu-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
+./build-gpu-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
 ```
 
 ## Transformer Build
@@ -181,7 +193,7 @@ export LD_LIBRARY_PATH="$HIPPO_ROOT/CKKS-Matrix/build-h800-phantom-no-seal/phant
 ```bash
 cd "$HIPPO_ROOT/Transformer-CKKS"
 
-cmake -S . -B build-h800-no-seal -G Ninja \
+cmake -S . -B build-gpu-no-seal -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -197,23 +209,23 @@ cmake -S . -B build-h800-no-seal -G Ninja \
   -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
-cmake --build build-h800-no-seal \
+cmake --build build-gpu-no-seal \
   --target demo_encoder_24layer demo_no_seal_linear_modpack_correctness \
-  --parallel 112
+  --parallel "$JOBS"
 ```
 
 Run:
 
 ```bash
-export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-h800-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
-./build-h800-no-seal/demo_encoder_24layer \
+export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-gpu-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
+./build-gpu-no-seal/demo_encoder_24layer \
   --model=bert-base --seq=64 --layers=1 \
-  --he-threads=32 --mpc-threads=32
+  --he-threads=64 --mpc-threads=32
 ```
 
 ## Verification Scripts
 
-Use the consolidated H800 gate:
+Use the consolidated no-SEAL GPU gate:
 
 ```bash
 cd "$HIPPO_ROOT"
@@ -248,7 +260,7 @@ demo_no_seal_gelu_moai
 
 and rejects forbidden FHE/BLAS libraries in link output and build metadata.
 
-## Validated H800 Results
+## Validated No-SEAL Results
 
 Recent validation on this machine:
 
@@ -285,22 +297,20 @@ Use:
 scripts/profile_h800_modpack.sh
 ```
 
-Recent ModPack/UA profiling compared the path before and after UA all-RNS-tower
-batching:
+Recent RTX 4080 SUPER validation of the default no-SEAL GPU path uses synthetic
+weights and standalone execution. Sequential one-layer timings:
 
 ```text
-encoder total measured   7875.029 ms -> 7614.472 ms   -3.31%
-stage sum                7854.111 ms -> 7603.267 ms   -3.19%
-QKV                      1074.388 ms ->  983.082 ms   -8.50%
-FC1                      1250.792 ms -> 1186.409 ms   -5.15%
-FC2                      1162.141 ms -> 1124.430 ms   -3.24%
-MHA                       384.499 ms ->  376.508 ms   -2.08%
+bert-base  seq=64   layers=1   total ~= 2.46 s   MSE ~= 1.27e-4
+bert-base  seq=128  layers=1   total ~= 3.01 s   MSE ~= 4.95e-6
+bert-large seq=128  layers=1   total ~= 4.38 s   MSE ~= 8.25e-6
 ```
 
-`UA_ms` may appear larger after this change because the new all-tower path
-synchronizes tower streams at the UA boundary; earlier async tail work was
-partly charged to later rescale/ModPack stages. Compare stage totals and encoder
-totals for performance decisions.
+The default UA path is exact pedantic FP32 SGEMM. FP64 DGEMM and fused
+integer/RNS UA remain comparison paths. A cross-tower batched SGEMM path was
+implemented behind `HIPPO_CUDA_PPMM_UA_GROUPED_GEMM=1`, but full-encoder
+profiles were slower on all three one-layer validation cases, so it remains
+default-off.
 
 ## Runtime Switches
 
@@ -308,6 +318,9 @@ Useful debugging switches:
 
 ```bash
 HIPPO_CUDA_PPMM=1
+HIPPO_CUDA_PPMM_UA_FLOAT32=0
+HIPPO_CUDA_PPMM_UA_FUSED=1
+HIPPO_CUDA_PPMM_UA_GROUPED_GEMM=1
 HIPPO_PHANTOM_EVALUATOR=0
 HIPPO_CUDA_KEYSWITCH_STAGE1_BATCH=0
 ```
@@ -315,11 +328,30 @@ HIPPO_CUDA_KEYSWITCH_STAGE1_BATCH=0
 `HIPPO_CUDA_PPMM=1` forces supported PP-MM calls onto CUDA. The no-SEAL default
 build is not intended to fall back to CPU OpenBLAS.
 
+The default UA path is exact FP32 digit-panel SGEMM. It uses cuBLAS
+`cublasGemmEx` with `CUBLAS_COMPUTE_32F_PEDANTIC` and `CUBLAS_PEDANTIC_MATH`,
+so TF32 is not used. Digit bits are selected by shape: 8 bits for small K when
+exact, 7 bits for medium K, and 6 bits for large K such as FC2/intermediate-size
+paths. `HIPPO_CUDA_PPMM_UA_FLOAT32=0` disables this path and falls back to the
+FP64 DGEMM reference path unless another explicit UA path is enabled.
+`HIPPO_CUDA_PPMM_UA_DIGIT_BITS=6|7|8` can force a value, but unsafe choices fail
+instead of silently producing modular residue errors.
+`HIPPO_CUDA_PPMM_UA_FLOAT32_LEFT_DIGIT_BATCH=0` batches all left digits; the
+default batches up to four left digits per SGEMM to limit temporary memory.
+
+`HIPPO_CUDA_PPMM_UA_FUSED=1` explicitly enables the experimental integer/RNS
+fused UA kernel and takes precedence over the default FP32 path. It remains
+available as a fallback and comparison path.
+
+`HIPPO_CUDA_PPMM_UA_GROUPED_GEMM=1` explicitly enables the experimental
+cross-tower batched SGEMM path. It is intentionally default-off because current
+full-encoder profiles are slower than the normal per-tower SGEMM path.
+
 `HIPPO_PHANTOM_EVALUATOR=0` forces the Hippo-native evaluator fallback for
 debug comparison when the Phantom bridge is enabled by default.
 
-`HIPPO_CUDA_KEYSWITCH_STAGE1_BATCH=0` lets H800 process all switch components in
-one stage-1 batch after checking memory pressure.
+`HIPPO_CUDA_KEYSWITCH_STAGE1_BATCH=0` lets the GPU process all switch components
+in one stage-1 batch after checking memory pressure.
 
 ## Remaining Work
 

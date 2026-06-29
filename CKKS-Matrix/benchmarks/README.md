@@ -1,10 +1,13 @@
 # CKKS-Matrix Benchmarks
 
 This directory contains benchmark helpers for Hippo-GPU CKKS-Matrix operator
-experiments. Full encoder profiling is driven from the repository-level H800
-scripts.
+experiments. Full encoder profiling is driven from the repository-level GPU
+profiling scripts.
 
-## Recommended H800 Profiling
+For the full CPU-to-GPU acceleration design, see
+[`../../README_GPU_ACCELERATION.md`](../../README_GPU_ACCELERATION.md).
+
+## Recommended Profiling
 
 ```bash
 cd /root/Hippo-GPU-main
@@ -19,19 +22,19 @@ ModPack correctness demo, and records one-layer encoder timing.
 
 ```bash
 cd /root/Hippo-GPU-main/CKKS-Matrix
-cmake --build build-h800-phantom-no-seal \
+cmake --build build-gpu-phantom-no-seal \
   --target demo_cuda_ppmm_correctness \
            demo_gpu_ckks_evaluator_no_seal_correctness \
            demo_phantom_ckks_runtime_no_seal \
-  --parallel 112
+  --parallel "${JOBS:-32}"
 ```
 
 Run:
 
 ```bash
-./build-h800-phantom-no-seal/demo_cuda_ppmm_correctness
-./build-h800-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
-./build-h800-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
+./build-gpu-phantom-no-seal/demo_cuda_ppmm_correctness
+./build-gpu-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
+./build-gpu-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
 ```
 
 ## Output Layout
@@ -39,7 +42,7 @@ Run:
 Profiling scripts write under the selected build directory, for example:
 
 ```text
-Transformer-CKKS/build-h800-modpack-profile/profile/
+Transformer-CKKS/build-gpu-modpack-profile/profile/
 ```
 
 Typical files:
@@ -52,3 +55,9 @@ profile_summary.txt
 
 Use `--he-threads` and `--mpc-threads` for encoder runs. The GPU delivery path
 does not use `OPENBLAS_NUM_THREADS`.
+
+The default UA benchmark path is exact pedantic FP32 cuBLAS SGEMM. Use
+`HIPPO_CUDA_PPMM_UA_FLOAT32=0` for the FP64 DGEMM reference path,
+`HIPPO_CUDA_PPMM_UA_FUSED=1` for the experimental fused integer/RNS path, and
+`HIPPO_CUDA_PPMM_UA_GROUPED_GEMM=1` for the experimental cross-tower batched
+SGEMM path.

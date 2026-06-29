@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_mlwe_pipeline.hpp"
 #include "gpu_rlwe_pipeline.hpp"
 #include "linear/conversion_profile.hpp"
 #include "linear/mpc_types.hpp"
@@ -57,6 +58,7 @@ using MultiHeadAttentionRuntimeContext = ckks_matrix::GpuCkksBackend;
 
 struct MultiHeadAttentionKeyBundle {
     std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+    mutable ckks_matrix::GpuPlainMatrixEncodingCache weight_encoding_cache;
 };
 
 MultiHeadAttentionResult run_multi_head_attention(

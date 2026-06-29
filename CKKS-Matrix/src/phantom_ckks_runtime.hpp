@@ -44,13 +44,59 @@ public:
         const std::vector<std::complex<double>>& values,
         double scale,
         std::size_t chain_index = 1);
+    std::vector<PhantomPlaintext> encode_complex_batch(
+        const std::vector<std::vector<std::complex<double>>>& batches,
+        double scale,
+        std::size_t chain_index = 1);
     std::vector<double> decode(const PhantomPlaintext& plaintext);
     std::vector<std::complex<double>> decode_complex(
         const PhantomPlaintext& plaintext);
+    std::vector<std::vector<std::complex<double>>> decode_complex_batch(
+        const std::vector<PhantomPlaintext>& plaintexts);
     PhantomCiphertext encrypt_symmetric(const PhantomPlaintext& plaintext) const;
+    std::vector<PhantomCiphertext> encrypt_symmetric_batch(
+        const std::vector<PhantomPlaintext>& plaintexts) const;
     PhantomCiphertext encrypt_asymmetric(const PhantomPlaintext& plaintext);
     PhantomPlaintext decrypt(const PhantomCiphertext& ciphertext);
+    std::vector<PhantomPlaintext> decrypt_batch(
+        const std::vector<PhantomCiphertext>& ciphertexts);
     std::vector<double> decrypt_decode(const PhantomCiphertext& ciphertext);
+
+    void add_inplace_batch(
+        std::vector<PhantomCiphertext>& lhs,
+        const std::vector<PhantomCiphertext>& rhs) const;
+    void multiply_inplace_batch(
+        std::vector<PhantomCiphertext>& lhs,
+        const std::vector<PhantomCiphertext>& rhs) const;
+    void relinearize_inplace_batch(
+        std::vector<PhantomCiphertext>& ciphertexts) const;
+    void multiply_and_relin_inplace_batch(
+        std::vector<PhantomCiphertext>& lhs,
+        const std::vector<PhantomCiphertext>& rhs) const;
+    void multiply_relin_rescale_inplace_batch(
+        std::vector<PhantomCiphertext>& lhs,
+        std::vector<PhantomCiphertext>& rhs,
+        double target_scale,
+        bool force_target_scale,
+        std::size_t target_chain_index) const;
+    void rescale_to_next_inplace_batch(
+        std::vector<PhantomCiphertext>& ciphertexts) const;
+    void mod_switch_to_next_inplace_batch(
+        std::vector<PhantomCiphertext>& ciphertexts) const;
+    void apply_galois_inplace_batch(
+        std::vector<PhantomCiphertext>& ciphertexts,
+        std::uint32_t galois_elt) const;
+    void apply_galois_inplace_many(
+        std::vector<PhantomCiphertext>& ciphertexts,
+        const std::vector<std::uint32_t>& galois_elts) const;
+    void rotate_inplace_batch(
+        std::vector<PhantomCiphertext>& ciphertexts,
+        int steps) const;
+    void hoisted_rotate_sum_inplace_batch(
+        std::vector<PhantomCiphertext>& ciphertexts,
+        const std::vector<int>& steps,
+        bool add_original) const;
+
     std::vector<std::uint8_t> save_secret_key() const;
     void load_secret_key(const std::vector<std::uint8_t>& payload);
 

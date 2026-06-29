@@ -200,7 +200,8 @@ inline std::uint64_t raw_rlwe_wire_bytes(
     return bytes;
 }
 
-inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext(
+inline void append_raw_rlwe_ciphertext_payload(
+    std::vector<std::uint8_t>& payload,
     const RawRlweCiphertext& ciphertext) {
     if (ciphertext.degree == 0 || ciphertext.tower_count == 0 ||
         ciphertext.components.size() < 2) {
@@ -208,9 +209,6 @@ inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext(
     }
     const std::size_t words_per_component =
         ciphertext.degree * ciphertext.tower_count;
-    std::vector<std::uint8_t> payload;
-    payload.reserve(static_cast<std::size_t>(
-        raw_rlwe_wire_bytes(ciphertext) - sizeof(std::uint64_t)));
     const auto* parms_bytes =
         reinterpret_cast<const std::uint8_t*>(&ciphertext.parms_id);
     payload.insert(payload.end(), parms_bytes,
@@ -230,12 +228,20 @@ inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext(
             payload.end(), component_bytes,
             component_bytes + component.size() * sizeof(std::uint64_t));
     }
+}
+
+inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext(
+    const RawRlweCiphertext& ciphertext) {
+    std::vector<std::uint8_t> payload;
+    payload.reserve(static_cast<std::size_t>(
+        raw_rlwe_wire_bytes(ciphertext) - sizeof(std::uint64_t)));
+    append_raw_rlwe_ciphertext_payload(payload, ciphertext);
     return payload;
 }
 
-inline RawRlweCiphertext unpack_raw_rlwe_ciphertext(
-    const std::vector<std::uint8_t>& payload) {
-    std::size_t offset = 0;
+inline RawRlweCiphertext unpack_raw_rlwe_ciphertext_payload_at(
+    const std::vector<std::uint8_t>& payload,
+    std::size_t& offset) {
     RawRlweCiphertext ciphertext;
     if (payload.size() - offset < sizeof(ckks_matrix::GpuBackendParmsId)) {
         throw std::runtime_error("raw RLWE payload is truncated");
@@ -267,10 +273,61 @@ inline RawRlweCiphertext unpack_raw_rlwe_ciphertext(
         std::memcpy(component.data(), payload.data() + offset, byte_count);
         offset += byte_count;
     }
+    return ciphertext;
+}
+
+inline RawRlweCiphertext unpack_raw_rlwe_ciphertext(
+    const std::vector<std::uint8_t>& payload) {
+    std::size_t offset = 0;
+    RawRlweCiphertext ciphertext =
+        unpack_raw_rlwe_ciphertext_payload_at(payload, offset);
     if (offset != payload.size()) {
         throw std::runtime_error("raw RLWE payload has trailing bytes");
     }
     return ciphertext;
+}
+
+inline std::uint64_t raw_rlwe_batch_wire_bytes(
+    const std::vector<RawRlweCiphertext>& ciphertexts) {
+    std::uint64_t bytes = sizeof(std::uint64_t);
+    bytes += sizeof(std::uint64_t);
+    for (const auto& ciphertext : ciphertexts) {
+        bytes += raw_rlwe_wire_bytes(ciphertext) - sizeof(std::uint64_t);
+    }
+    return bytes;
+}
+
+inline std::vector<std::uint8_t> pack_raw_rlwe_ciphertext_batch(
+    const std::vector<RawRlweCiphertext>& ciphertexts) {
+    std::vector<std::uint8_t> payload;
+    payload.reserve(static_cast<std::size_t>(
+        raw_rlwe_batch_wire_bytes(ciphertexts) - sizeof(std::uint64_t)));
+    append_trivial(
+        payload, static_cast<std::uint64_t>(ciphertexts.size()));
+    for (const auto& ciphertext : ciphertexts) {
+        append_raw_rlwe_ciphertext_payload(payload, ciphertext);
+    }
+    return payload;
+}
+
+inline std::vector<RawRlweCiphertext> unpack_raw_rlwe_ciphertext_batch(
+    const std::vector<std::uint8_t>& payload) {
+    std::size_t offset = 0;
+    const std::uint64_t count = read_trivial<std::uint64_t>(payload, offset);
+    if (count > static_cast<std::uint64_t>(
+                    std::numeric_limits<std::size_t>::max())) {
+        throw std::runtime_error("raw RLWE batch is too large");
+    }
+    std::vector<RawRlweCiphertext> ciphertexts;
+    ciphertexts.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t i = 0; i < count; ++i) {
+        ciphertexts.push_back(
+            unpack_raw_rlwe_ciphertext_payload_at(payload, offset));
+    }
+    if (offset != payload.size()) {
+        throw std::runtime_error("raw RLWE batch payload has trailing bytes");
+    }
+    return ciphertexts;
 }
 
 inline void send_raw_rlwe_ciphertext(TwoPartyRuntime& runtime,
@@ -280,6 +337,17 @@ inline void send_raw_rlwe_ciphertext(TwoPartyRuntime& runtime,
 
 inline RawRlweCiphertext recv_raw_rlwe_ciphertext(TwoPartyRuntime& runtime) {
     return unpack_raw_rlwe_ciphertext(runtime.recv_bytes());
+}
+
+inline void send_raw_rlwe_ciphertext_batch(
+    TwoPartyRuntime& runtime,
+    const std::vector<RawRlweCiphertext>& ciphertexts) {
+    runtime.send_bytes(pack_raw_rlwe_ciphertext_batch(ciphertexts));
+}
+
+inline std::vector<RawRlweCiphertext> recv_raw_rlwe_ciphertext_batch(
+    TwoPartyRuntime& runtime) {
+    return unpack_raw_rlwe_ciphertext_batch(runtime.recv_bytes());
 }
 
 inline std::vector<std::vector<std::uint64_t>>

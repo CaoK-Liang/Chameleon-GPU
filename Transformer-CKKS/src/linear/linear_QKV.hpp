@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_mlwe_pipeline.hpp"
 #include "gpu_rlwe_pipeline.hpp"
 #include "linear/conversion_profile.hpp"
 #include "linear/mpc_types.hpp"
@@ -7,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -79,6 +81,12 @@ using LinearQkvRuntimeContext = ckks_matrix::GpuCkksBackend;
 
 struct LinearQkvKeyBundle {
     std::vector<ckks_matrix::gpu::GpuRlweSwitchKey> modpack_switching_keys;
+    mutable const LinearQkvWeights* stacked_weight_source = nullptr;
+    mutable std::shared_ptr<HostMatrix> stacked_weight_cache;
+    mutable ckks_matrix::GpuPlainMatrixEncodingCache stack_weight_encoding_cache;
+    mutable ckks_matrix::GpuPlainMatrixEncodingCache q_weight_encoding_cache;
+    mutable ckks_matrix::GpuPlainMatrixEncodingCache k_weight_encoding_cache;
+    mutable ckks_matrix::GpuPlainMatrixEncodingCache v_weight_encoding_cache;
 };
 
 LinearQkvResult run_linear_qkv(

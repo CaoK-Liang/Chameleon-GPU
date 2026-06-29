@@ -13,7 +13,10 @@
 #include "nolinear/softmax_euston.hpp"
 #include "runtime/no_seal_ckks_runtime.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -83,6 +86,49 @@ void print_ok(const std::string& name,
               << " degree=" << level.poly_modulus_degree
               << " moduli=" << level.coeff_moduli.size()
               << " key_count=" << key_count << "\n";
+}
+
+double deterministic_input(std::size_t row, std::size_t col) {
+    const double phase =
+        0.013 * static_cast<double>((row % 257) + 1) +
+        0.071 * static_cast<double>((col % 31) + 1);
+    return 0.125 * std::sin(phase) + 0.03125 * std::cos(0.37 * phase);
+}
+
+double deterministic_mask(std::size_t row, std::size_t col) {
+    const double phase =
+        0.019 * static_cast<double>((row % 193) + 3) -
+        0.053 * static_cast<double>((col % 29) + 5);
+    return 0.01 * std::cos(phase);
+}
+
+struct MatrixError {
+    double mse = 0.0;
+    double max_abs = 0.0;
+};
+
+MatrixError compare_host_matrices(const linear::HostMatrix& actual,
+                                  const linear::HostMatrix& expected) {
+    if (actual.size() != expected.size()) {
+        throw std::invalid_argument("matrix row count mismatch");
+    }
+    MatrixError error;
+    std::size_t count = 0;
+    for (std::size_t row = 0; row < actual.size(); ++row) {
+        if (actual[row].size() != expected[row].size()) {
+            throw std::invalid_argument("matrix column count mismatch");
+        }
+        for (std::size_t col = 0; col < actual[row].size(); ++col) {
+            const double diff = actual[row][col] - expected[row][col];
+            error.mse += diff * diff;
+            error.max_abs = std::max(error.max_abs, std::abs(diff));
+            ++count;
+        }
+    }
+    if (count != 0) {
+        error.mse /= static_cast<double>(count);
+    }
+    return error;
 }
 
 int run_qkv() {
@@ -215,9 +261,50 @@ int run_gelu() {
         runtime::make_no_seal_rlwe_evaluation_keys(
             *setup.backend, {}, setup.secret_values,
             config.mask_seed ^ 0x47454c554b4559ULL)};
+
+    linear::HostMatrix input(
+        config.intermediate_size,
+        std::vector<double>(config.sequence_length, 0.0));
+    linear::MpcMatrixShares input_shares;
+    input_shares.p0 = input;
+    input_shares.p1 = input;
+    for (std::size_t row = 0; row < config.intermediate_size; ++row) {
+        for (std::size_t col = 0; col < config.sequence_length; ++col) {
+            const double value = deterministic_input(row, col);
+            const double mask = deterministic_mask(row, col);
+            input[row][col] = value;
+            input_shares.p0[row][col] = mask;
+            input_shares.p1[row][col] = value - mask;
+        }
+    }
+
+    const nolinear::MoaiGeluResult result =
+        nolinear::run_moai_gelu(config, *setup.backend, keys, input_shares);
+    const linear::HostMatrix reference =
+        nolinear::reference_moai_gelu_polynomial(input, config);
+    const MatrixError error = compare_host_matrices(result.gelu, reference);
+    const bool fastpath =
+        std::getenv("HIPPO_SCALAR_CONST_FASTPATH") == nullptr ||
+        std::string(std::getenv("HIPPO_SCALAR_CONST_FASTPATH")) != "0";
+
     print_ok("gelu_moai", *setup.backend,
              keys.evaluation_keys.relin_keys.size() +
                  keys.evaluation_keys.galois_keys.size());
+    std::cout << "gelu_moai correctness"
+              << " fastpath=" << (fastpath ? "on" : "off")
+              << " total_ms=" << result.total_ms
+              << " mpc_to_slot_ms=" << result.mpc_to_slot_rlwe.online_ms
+              << " he_polynomial_ms=" << result.he_polynomial.online_ms
+              << " term_plainmul_ms="
+              << result.he_polynomial.term_plainmul_ms
+              << " term_rescale_ms="
+              << result.he_polynomial.term_rescale_ms
+              << " slot_to_mpc_ms=" << result.slot_rlwe_to_mpc.online_ms
+              << " mse=" << error.mse
+              << " max_abs=" << error.max_abs << "\n";
+    if (error.mse > 1e-3 || error.max_abs > 0.25) {
+        throw std::runtime_error("gelu_moai correctness check failed");
+    }
     return 0;
 }
 

@@ -4,6 +4,7 @@
 #include "linear/conversion_profile.hpp"
 #include "linear/mpc_types.hpp"
 #include "runtime/gpu_coefficient_bridge.hpp"
+#include "runtime/nvtx_range.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -43,18 +44,28 @@ inline GpuLinearInputState prepare_gpu_linear_input(
     const ckks_matrix::MatmulShape& decomp_shape,
     std::size_t rows_per_ciphertext,
     long double scale) {
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "gpu_linear.prepare_input");
     GpuLinearInputState state;
-    auto bridged = transformer_ckks::runtime::gpu_mpc_to_coeff_rlwe_bridge(
-        runtime_context, input_shares, rows_per_ciphertext, scale);
+    auto bridged = [&] {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "gpu_linear.MPC-to-coeff-RLWE");
+        return transformer_ckks::runtime::gpu_mpc_to_coeff_rlwe_bridge(
+            runtime_context, input_shares, rows_per_ciphertext, scale);
+    }();
     state.input_mpc_to_coeff_rlwe = bridged.profile;
     state.input_rlwe = std::move(bridged.ciphertexts);
     if (auto* runtime = transformer_ckks::runtime::active_runtime();
         runtime && runtime->is_alice()) {
         return state;
     }
-    state.input_mlwe = ckks_matrix::decompose_gpu_rlwe_to_mlwe_timed(
-        runtime_context, state.input_rlwe, decomp_shape,
-        rows_per_ciphertext, &state.decomp);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Hippo GPU MLWE.RLWE-to-MLWE");
+        state.input_mlwe = ckks_matrix::decompose_gpu_rlwe_to_mlwe_timed(
+            runtime_context, state.input_rlwe, decomp_shape,
+            rows_per_ciphertext, &state.decomp);
+    }
     return state;
 }
 
@@ -73,23 +84,38 @@ inline GpuLinearProjectionResult run_gpu_linear_projection_from_mlwe(
         modpack_switching_keys,
     bool branch_openmp,
     std::uint64_t mask_seed,
-    const ckks_matrix::PtCtTimingStats& input_decomp) {
+    const ckks_matrix::PtCtTimingStats& input_decomp,
+    ckks_matrix::GpuPlainMatrixEncodingCache* plain_cache) {
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "gpu_linear.projection");
     const auto total_start = std::chrono::steady_clock::now();
     GpuLinearProjectionResult result;
     result.ptct.rlwe_to_mlwe_micros = input_decomp.rlwe_to_mlwe_micros;
 
-    ckks_matrix::GpuMlweMatrixCiphertext product_mlwe =
-        ckks_matrix::multiply_plain_mlwe_matrix_timed(
+    ckks_matrix::GpuMlweMatrixCiphertext product_mlwe;
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Hippo GPU MLWE.PT-CT/UA");
+        product_mlwe = ckks_matrix::multiply_plain_mlwe_matrix_timed(
             runtime_context, input_mlwe, weight_transposed, shape,
+            rows_per_ciphertext, branch_openmp, plain_cache, &result.ptct);
+    }
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Hippo GPU MLWE.ModPack");
+        result.output_gpu_coeff_rlwe = ckks_matrix::pack_mlwe_to_gpu_rlwe_timed(
+            runtime_context, product_mlwe, modpack_switching_keys,
             rows_per_ciphertext, branch_openmp, &result.ptct);
-    result.output_gpu_coeff_rlwe = ckks_matrix::pack_mlwe_to_gpu_rlwe_timed(
-        runtime_context, product_mlwe, modpack_switching_keys,
-        rows_per_ciphertext, branch_openmp, &result.ptct);
-    result.output_shares =
-        transformer_ckks::runtime::gpu_coeff_rlwe_to_mpc_gpu_local(
-            runtime_context, result.output_gpu_coeff_rlwe,
-            shape.plaintext_rows, shape.ciphertext_cols,
-            rows_per_ciphertext, mask_seed, result.output_rlwe_to_mpc);
+    }
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "gpu_linear.coeff-RLWE-to-MPC");
+        result.output_shares =
+            transformer_ckks::runtime::gpu_coeff_rlwe_to_mpc_gpu_local(
+                runtime_context, result.output_gpu_coeff_rlwe,
+                shape.plaintext_rows, shape.ciphertext_cols,
+                rows_per_ciphertext, mask_seed, result.output_rlwe_to_mpc);
+    }
     result.total_ms = gpu_linear_elapsed_ms(total_start);
     return result;
 }
@@ -99,14 +125,20 @@ inline GpuLinearProjectionResult receive_gpu_linear_projection_two_party(
     const ckks_matrix::MatmulShape& shape,
     std::size_t rows_per_ciphertext,
     std::uint64_t mask_seed) {
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "gpu_linear.receive_projection");
     const auto total_start = std::chrono::steady_clock::now();
     GpuLinearProjectionResult result;
     ckks_matrix::GpuPackedRlweCiphertexts empty_ciphertexts;
-    result.output_shares =
-        transformer_ckks::runtime::gpu_coeff_rlwe_to_mpc_gpu_local(
-            runtime_context, empty_ciphertexts,
-            shape.plaintext_rows, shape.ciphertext_cols,
-            rows_per_ciphertext, mask_seed, result.output_rlwe_to_mpc);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "gpu_linear.coeff-RLWE-to-MPC");
+        result.output_shares =
+            transformer_ckks::runtime::gpu_coeff_rlwe_to_mpc_gpu_local(
+                runtime_context, empty_ciphertexts,
+                shape.plaintext_rows, shape.ciphertext_cols,
+                rows_per_ciphertext, mask_seed, result.output_rlwe_to_mpc);
+    }
     result.total_ms = gpu_linear_elapsed_ms(total_start);
     return result;
 }

@@ -353,6 +353,8 @@ make_no_seal_modpack_switching_keys(
             component_key_coeff,
             key_seed ^ (0x4d5041434b455900ULL + component)));
     }
+    ckks_matrix::preload_gpu_modpack_switching_keys(
+        keys, rows_per_ciphertext);
     return keys;
 }
 

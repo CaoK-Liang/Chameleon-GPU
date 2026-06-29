@@ -2,24 +2,14 @@
 
 Hippo-GPU is the GPU migration of the Hippo privacy-preserving Transformer
 inference project. The CPU baseline is kept at `/root/Hippo-main`; this tree
-keeps the same encoder inference flow while replacing the default backend with
+keeps the same encoder-stage order while replacing the default backend with
 PhantomFHE, Hippo CUDA kernels, and CUDA/cuBLAS matrix acceleration.
 
-The default build is no-SEAL and no-OpenBLAS. SEAL, HEXL, OpenBLAS, generic
-BLAS, and LAPACK are not required and are rejected by the H800 dependency gate.
+The default delivery target is no-SEAL and no-OpenBLAS. SEAL, HEXL, OpenBLAS,
+generic BLAS, and LAPACK are not required by default GPU targets and are
+rejected by the dependency gate.
 
-## What This Repository Contains
-
-```text
-Hippo-GPU-main/
-  CKKS-Matrix/          GPU CKKS/RLWE/MLWE kernels, ModPack, PP-MM, demos.
-  Transformer-CKKS/     End-to-end BERT encoder private inference demos.
-  EzPC/                 Optional EzPC/SCI checkout for two-party builds.
-  scripts/              H800 build, dependency-gate, regression, profiling.
-  cmake/                Environment helper scripts.
-
-/root/phantom-fhe-main  PhantomFHE runtime source used by the GPU build.
-```
+## Current Scope
 
 Supported encoder cases:
 
@@ -29,8 +19,41 @@ bert-base   seq=128   12 encoder layers
 bert-large  seq=128   24 encoder layers
 ```
 
-The current demo evaluates continuous encoder blocks. It does not include token
-embedding, attention masks, pooler, or classifier heads.
+The current executable demos run continuous encoder blocks:
+
+```text
+QKV -> Attention score -> softmax_euston -> Attention head
+    -> Multi-head attention -> LayerNorm 1 -> FC1 -> GELU -> FC2 -> LayerNorm 2
+```
+
+The default demos use deterministic synthetic input activations and synthetic
+weights generated from fixed seeds. They are intended for migration,
+correctness, dependency, and performance validation. They do not yet load a
+real BERT checkpoint and do not include tokenizer, embedding lookup, attention
+mask preprocessing, pooler, or classifier heads.
+
+The encrypted operator path itself is not a mock path: QKV/FC/MHA, score/head
+CCMM, softmax, LayerNorm, GELU, ModPack, key-switch, rotation, rescale, and
+share-refresh run through Hippo/Phantom GPU runtime code. The plain reference
+path is used only for error reporting.
+
+For a compact environment/build/run guide, see
+[`README_QUICKSTART_GPU.md`](README_QUICKSTART_GPU.md). For detailed performance
+architecture, see
+[`README_GPU_ACCELERATION.md`](README_GPU_ACCELERATION.md).
+
+## Repository Layout
+
+```text
+Hippo-GPU-main/
+  CKKS-Matrix/          GPU CKKS/RLWE/MLWE kernels, ModPack, PP-MM, demos.
+  Transformer-CKKS/     End-to-end BERT encoder private inference demos.
+  EzPC/                 Optional EzPC/SCI checkout for two-party builds.
+  scripts/              Build, dependency-gate, regression, and profiling.
+  cmake/                Environment helper scripts.
+
+/root/phantom-fhe-main  PhantomFHE runtime source used by the GPU build.
+```
 
 ## Dependency Policy
 
@@ -39,19 +62,17 @@ Allowed default backend dependencies:
 - CUDA runtime and cuBLAS.
 - PhantomFHE from `/root/phantom-fhe-main`.
 - OpenMP and standard system libraries.
-- EzPC/SCI for explicit two-party builds.
+- EzPC/SCI only for explicit two-party builds.
 
 Forbidden in default GPU targets:
 
 - SEAL and HEXL.
 - CPU OpenBLAS, generic BLAS, and LAPACK.
-- Historical compatibility sources that bring those dependencies into the
-  build graph.
+- Compatibility sources that bring those libraries into the build graph.
 
 ## System Requirements
 
-The current machine is treated as an H800/H100 class target, so CUDA
-architecture defaults to `90`.
+Install baseline packages:
 
 ```bash
 sudo apt-get update
@@ -61,25 +82,34 @@ sudo apt-get install -y \
   autoconf automake libtool texinfo yasm nasm
 ```
 
-Environment:
+Set the local environment:
 
 ```bash
 export HIPPO_ROOT=/root/Hippo-GPU-main
 export PHANTOM_ROOT=/root/phantom-fhe-main
 export CUDA_BIN=/usr/local/cuda/bin
-export HIPPO_CUDA_ARCHITECTURES=90
 export PATH="$CUDA_BIN:$PATH"
+export JOBS=${JOBS:-32}
 ```
 
-If PhantomFHE is stored at `/root/phantom-fhe`, set `PHANTOM_ROOT` to that path
-before configuring.
+Set the CUDA architecture for the actual GPU:
+
+```bash
+# H800/H100:
+export HIPPO_CUDA_ARCHITECTURES=90
+
+# RTX 4080/4090 class validation machines:
+# export HIPPO_CUDA_ARCHITECTURES=89
+```
+
+If PhantomFHE is stored elsewhere, set `PHANTOM_ROOT` before configuring.
 
 ## Build CKKS-Matrix
 
 ```bash
 cd "$HIPPO_ROOT/CKKS-Matrix"
 
-cmake -S . -B build-h800-phantom-no-seal -G Ninja \
+cmake -S . -B build-gpu-phantom-no-seal -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -98,16 +128,16 @@ cmake -S . -B build-h800-phantom-no-seal -G Ninja \
   -DHIPPO_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES"
 
-cmake --build build-h800-phantom-no-seal --parallel 112
+cmake --build build-gpu-phantom-no-seal --parallel "$JOBS"
 ```
 
 Run core GPU demos:
 
 ```bash
-export LD_LIBRARY_PATH="$HIPPO_ROOT/CKKS-Matrix/build-h800-phantom-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
-./build-h800-phantom-no-seal/demo_cuda_ppmm_correctness
-./build-h800-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
-./build-h800-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
+export LD_LIBRARY_PATH="$HIPPO_ROOT/CKKS-Matrix/build-gpu-phantom-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
+./build-gpu-phantom-no-seal/demo_cuda_ppmm_correctness
+./build-gpu-phantom-no-seal/demo_gpu_ckks_evaluator_no_seal_correctness
+./build-gpu-phantom-no-seal/demo_phantom_ckks_runtime_no_seal
 ```
 
 ## Build Transformer-CKKS
@@ -117,7 +147,7 @@ Standalone build:
 ```bash
 cd "$HIPPO_ROOT/Transformer-CKKS"
 
-cmake -S . -B build-h800-no-seal -G Ninja \
+cmake -S . -B build-gpu-no-seal -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -132,43 +162,53 @@ cmake -S . -B build-h800-no-seal -G Ninja \
   -DCMAKE_CUDA_ARCHITECTURES="$HIPPO_CUDA_ARCHITECTURES" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
-cmake --build build-h800-no-seal \
+cmake --build build-gpu-no-seal \
   --target demo_encoder_24layer demo_no_seal_linear_modpack_correctness \
-  --parallel 112
+  --parallel "$JOBS"
 ```
 
-Run a one-layer encoder smoke test:
+Run a one-layer smoke test:
 
 ```bash
-export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-h800-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
-./build-h800-no-seal/demo_encoder_24layer \
+export LD_LIBRARY_PATH="$HIPPO_ROOT/Transformer-CKKS/build-gpu-no-seal/phantom-fhe/lib:${LD_LIBRARY_PATH:-}"
+./build-gpu-no-seal/demo_encoder_24layer \
   --model=bert-base --seq=64 --layers=1 \
-  --he-threads=32 --mpc-threads=32
+  --he-threads=64 --mpc-threads=32 \
+  --profile-ops
 ```
 
-Run a full `bert-base seq=128` standalone case:
+Run full supported standalone cases:
 
 ```bash
-./build-h800-no-seal/demo_encoder_24layer \
+./build-gpu-no-seal/demo_encoder_24layer \
+  --model=bert-base --seq=64 --layers=12 \
+  --he-threads=64 --mpc-threads=32
+
+./build-gpu-no-seal/demo_encoder_24layer \
   --model=bert-base --seq=128 --layers=12 \
-  --he-threads=64 --mpc-threads=32 \
-  --hidden-std=1.0 --weight-std=0.02 --share-mask-std=0.003
+  --he-threads=64 --mpc-threads=32
+
+./build-gpu-no-seal/demo_encoder_24layer \
+  --model=bert-large --seq=128 --layers=24 \
+  --he-threads=64 --mpc-threads=32
 ```
 
 ## Two-Party Mode
 
-Two-party execution requires EzPC/SCI:
+Two-party execution requires EzPC/SCI. The loopback verifier builds an SCI
+enabled no-SEAL target and runs Alice/Bob locally:
 
 ```bash
 cd "$HIPPO_ROOT"
 scripts/verify_h800_transformer_no_seal_sci_loopback.sh
 ```
 
-For manual Alice/Bob commands, see `Transformer-CKKS/README.md`.
+Manual Alice/Bob commands are documented in
+[`Transformer-CKKS/README.md`](Transformer-CKKS/README.md).
 
 ## Verification
 
-Run the consolidated H800 gate:
+Run the consolidated gate:
 
 ```bash
 cd "$HIPPO_ROOT"
@@ -187,7 +227,12 @@ LAYERS_LIST="4 8 12 24" scripts/verify_h800_transformer_no_seal_layer_sweep.sh
 
 The dependency gate builds the encoder and QKV/FC/score/attention/nonlinear
 operator demos, checks link output, scans the build graph, and runs the ModPack
-correctness demo.
+correctness demo. Override the architecture to match the actual GPU, for
+example compute capability `89` on RTX 4080/4090 class machines:
+
+```bash
+HIPPO_CUDA_ARCHITECTURES=89 scripts/verify_h800_transformer_no_seal_dependency_gate.sh
+```
 
 ## Profiling
 
@@ -197,9 +242,47 @@ Use:
 scripts/profile_h800_modpack.sh
 ```
 
-This profiles the one-layer encoder and the no-SEAL ModPack correctness path.
-Recent H800 profiling after UA all-RNS-tower batching reduced measured
-`bert-base seq=64` one-layer encoder time from about `7875 ms` to `7614 ms`.
+The encoder demo can also emit per-stage and per-substep timings directly:
+
+```bash
+./build-gpu-no-seal/demo_encoder_24layer \
+  --model=bert-base --seq=64 --layers=1 \
+  --he-threads=64 --mpc-threads=32 \
+  --profile-ops
+```
+
+Current standalone one-layer reference numbers from the RTX 4080 SUPER
+validation build, using synthetic weights and default no-SEAL GPU paths:
+
+```text
+bert-base  seq=64   layers=1   total ~= 2.46 s   MSE ~= 1.27e-4
+bert-base  seq=128  layers=1   total ~= 3.01 s   MSE ~= 4.95e-6
+bert-large seq=128  layers=1   total ~= 4.38 s   MSE ~= 8.25e-6
+```
+
+These are standalone process timings, not two-machine network timings.
+
+## Important Runtime Switches
+
+```bash
+# Disable the default exact FP32 UA path and use the FP64 DGEMM reference path.
+HIPPO_CUDA_PPMM_UA_FLOAT32=0
+
+# Explicitly enable the experimental fused integer/RNS UA kernel.
+HIPPO_CUDA_PPMM_UA_FUSED=1
+
+# Explicitly enable the experimental cross-tower batched SGEMM path.
+# It is currently slower on the validation machines, so it is default-off.
+HIPPO_CUDA_PPMM_UA_GROUPED_GEMM=1
+
+# Force Hippo-native evaluator fallback for debugging.
+HIPPO_PHANTOM_EVALUATOR=0
+```
+
+The default UA path is exact pedantic FP32 digit-panel SGEMM. It disables TF32,
+chooses safe 6/7/8-bit digit bases by shape, and currently beats both the FP64
+DGEMM reference path and the optional fused integer/RNS UA path on the current
+validation workload.
 
 ## Output Files
 

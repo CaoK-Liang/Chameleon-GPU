@@ -20,8 +20,19 @@ require_command() {
 }
 
 require_command cmake
-require_command ninja
 require_command nvcc
+
+CMAKE_GENERATOR="${CMAKE_GENERATOR:-}"
+if [[ -z "${CMAKE_GENERATOR}" ]]; then
+  if command -v ninja >/dev/null; then
+    CMAKE_GENERATOR="Ninja"
+  else
+    CMAKE_GENERATOR="Unix Makefiles"
+  fi
+fi
+if [[ "${CMAKE_GENERATOR}" == "Ninja" ]]; then
+  require_command ninja
+fi
 
 if command -v nvidia-smi >/dev/null; then
   nvidia-smi -L
@@ -29,7 +40,7 @@ fi
 
 cmake -S "${ROOT}/Transformer-CKKS" \
   -B "${BUILD}" \
-  -G Ninja \
+  -G "${CMAKE_GENERATOR}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
@@ -72,7 +83,7 @@ for target in "${targets[@]}"; do
   fi
 done
 
-forbidden_build_refs="$(egrep -R -n -i "${forbidden_pattern}" "${BUILD}/build.ninja" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
+forbidden_build_refs="$(egrep -R -n -i "${forbidden_pattern}" "${BUILD}/build.ninja" "${BUILD}/Makefile" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
 if [[ -n "${forbidden_build_refs}" ]]; then
   echo "no-SEAL build graph contains forbidden legacy library references:" >&2
   echo "${forbidden_build_refs}" >&2
@@ -81,7 +92,7 @@ fi
 
 forbidden_source_refs="$(egrep -R -n -i \
   '/SEAL-|include/SEAL|seal[/]seal[.]h|seal_gpu_ckks_backend\.cpp|seal_helpers\.cpp|seal_low_level\.cpp|rlwe_transpose\.cpp|mlwe_transpose\.cpp|blas_ppmm\.cpp' \
-  "${BUILD}/build.ninja" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
+  "${BUILD}/build.ninja" "${BUILD}/Makefile" "${BUILD}/compile_commands.json" "${BUILD}/CMakeFiles" 2>/dev/null || true)"
 if [[ -n "${forbidden_source_refs}" ]]; then
   echo "no-SEAL build graph contains forbidden SEAL/OpenBLAS compatibility sources or includes:" >&2
   echo "${forbidden_source_refs}" >&2

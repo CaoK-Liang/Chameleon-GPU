@@ -4,6 +4,7 @@
 #include "nolinear/no_seal_gpu_evaluator.hpp"
 #include "runtime/gpu_coefficient_bridge.hpp"
 #include "runtime/gpu_slot_bridge.hpp"
+#include "runtime/nvtx_range.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 #include <array>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -301,12 +303,177 @@ void populate_gelu_result_shape(const MoaiGeluConfig& config,
     result.slot_transfer_ciphertexts = (result.slot_ciphertexts + 1) / 2;
 }
 
+using PackedRlwe = ckks_matrix::GpuPackedRlweCiphertexts;
+
+std::vector<PackedRlwe> multiply_rescale_same_level_batch_gpu(
+    const ckks_matrix::GpuCkksBackend& runtime_context,
+    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
+    const std::vector<std::pair<const PackedRlwe*, const PackedRlwe*>>& pairs,
+    double target_scale,
+    bool force_target_scale) {
+    if (pairs.empty()) {
+        return {};
+    }
+    const PackedRlwe& first_lhs = *pairs.front().first;
+    const PackedRlwe& first_rhs = *pairs.front().second;
+    PackedRlwe lhs_batch;
+    PackedRlwe rhs_batch;
+    lhs_batch.parms_id = first_lhs.parms_id;
+    lhs_batch.scale = first_lhs.scale;
+    rhs_batch.parms_id = first_rhs.parms_id;
+    rhs_batch.scale = first_rhs.scale;
+    std::vector<std::size_t> split_sizes;
+    split_sizes.reserve(pairs.size());
+    for (const auto& pair : pairs) {
+        if (pair.first == nullptr || pair.second == nullptr) {
+            throw std::invalid_argument("GELU batched multiply saw a null pack");
+        }
+        const PackedRlwe& lhs = *pair.first;
+        const PackedRlwe& rhs = *pair.second;
+        if (lhs.parms_id != lhs_batch.parms_id ||
+            rhs.parms_id != rhs_batch.parms_id ||
+            lhs.scale != lhs_batch.scale ||
+            rhs.scale != rhs_batch.scale ||
+            lhs.ciphertexts.size() != rhs.ciphertexts.size()) {
+            throw std::invalid_argument(
+                "GELU batched multiply requires same-level/same-scale pairs");
+        }
+        split_sizes.push_back(lhs.ciphertexts.size());
+        lhs_batch.ciphertexts.insert(
+            lhs_batch.ciphertexts.end(), lhs.ciphertexts.begin(),
+            lhs.ciphertexts.end());
+        rhs_batch.ciphertexts.insert(
+            rhs_batch.ciphertexts.end(), rhs.ciphertexts.begin(),
+            rhs.ciphertexts.end());
+    }
+
+    PackedRlwe batched = no_seal_eval::multiply_rescale(
+        runtime_context, lhs_batch, rhs_batch, evaluation_keys, target_scale,
+        force_target_scale);
+
+    std::vector<PackedRlwe> outputs;
+    outputs.reserve(split_sizes.size());
+    std::size_t offset = 0;
+    for (const std::size_t split_size : split_sizes) {
+        PackedRlwe output;
+        output.parms_id = batched.parms_id;
+        output.scale = batched.scale;
+        output.ciphertexts.reserve(split_size);
+        for (std::size_t i = 0; i < split_size; ++i) {
+            if (offset >= batched.ciphertexts.size()) {
+                throw std::runtime_error("GELU batched multiply split underflow");
+            }
+            output.ciphertexts.push_back(
+                std::move(batched.ciphertexts[offset++]));
+        }
+        outputs.push_back(std::move(output));
+    }
+    if (offset != batched.ciphertexts.size()) {
+        throw std::runtime_error("GELU batched multiply split overflow");
+    }
+    return outputs;
+}
+
+std::vector<PackedRlwe> multiply_const_terms_rescale_batch_gpu(
+    const ckks_matrix::GpuCkksBackend& runtime_context,
+    const std::array<double, 25>& coeffs,
+    const std::vector<PackedRlwe>& powers,
+    ckks_matrix::GpuBackendParmsId target_parms_id,
+    double target_scale,
+    MoaiGeluStage& stage) {
+    if (powers.size() < 25) {
+        throw std::invalid_argument("GELU polynomial powers are incomplete");
+    }
+
+    PackedRlwe batched_products;
+    bool initialized = false;
+    std::vector<std::size_t> split_sizes;
+    split_sizes.reserve(24);
+    const auto plainmul_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE term modswitch/plainmul");
+        for (int i = 1; i < 25; ++i) {
+            PackedRlwe power = no_seal_eval::mod_switch_to(
+                runtime_context, powers[static_cast<std::size_t>(i)],
+                target_parms_id);
+            PackedRlwe product;
+            if (no_seal_eval::scalar_const_fast_path_enabled()) {
+                product = no_seal_eval::multiply_const_ntt(
+                    runtime_context, power,
+                    coeffs[static_cast<std::size_t>(24 - i)], power.scale);
+            } else {
+                const ckks_matrix::GpuCkksPlaintext plain =
+                    no_seal_eval::encode_constant_slots(
+                        runtime_context, power.parms_id,
+                        coeffs[static_cast<std::size_t>(24 - i)],
+                        power.scale);
+                product = no_seal_eval::multiply_plain_ntt(
+                    runtime_context, power, plain);
+            }
+            if (!initialized) {
+                batched_products.parms_id = product.parms_id;
+                batched_products.scale = product.scale;
+                initialized = true;
+            } else if (product.parms_id != batched_products.parms_id ||
+                       product.scale != batched_products.scale) {
+                throw std::invalid_argument(
+                    "GELU polynomial terms must share parms_id and scale");
+            }
+            split_sizes.push_back(product.ciphertexts.size());
+            batched_products.ciphertexts.insert(
+                batched_products.ciphertexts.end(),
+                std::make_move_iterator(product.ciphertexts.begin()),
+                std::make_move_iterator(product.ciphertexts.end()));
+        }
+    }
+    if (!initialized) {
+        return {};
+    }
+    stage.term_plainmul_ms = elapsed_ms(plainmul_start);
+
+    PackedRlwe rescaled;
+    const auto rescale_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE term batched rescale");
+        rescaled =
+            no_seal_eval::rescale_to_next(runtime_context, batched_products);
+        no_seal_eval::set_scale(rescaled, target_scale);
+    }
+    stage.term_rescale_ms = elapsed_ms(rescale_start);
+
+    std::vector<PackedRlwe> terms;
+    terms.reserve(split_sizes.size());
+    std::size_t offset = 0;
+    for (const std::size_t split_size : split_sizes) {
+        PackedRlwe term;
+        term.parms_id = rescaled.parms_id;
+        term.scale = rescaled.scale;
+        term.ciphertexts.reserve(split_size);
+        for (std::size_t i = 0; i < split_size; ++i) {
+            if (offset >= rescaled.ciphertexts.size()) {
+                throw std::runtime_error("GELU term batch split underflow");
+            }
+            term.ciphertexts.push_back(
+                std::move(rescaled.ciphertexts[offset++]));
+        }
+        terms.push_back(std::move(term));
+    }
+    if (offset != rescaled.ciphertexts.size()) {
+        throw std::runtime_error("GELU term batch split overflow");
+    }
+    return terms;
+}
+
 ckks_matrix::GpuPackedRlweCiphertexts eval_moai_gelu_polynomial_gpu(
     const ckks_matrix::GpuCkksBackend& runtime_context,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
     const MoaiGeluConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& input,
     MoaiGeluStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "GELU.HE polynomial");
     const auto start = Clock::now();
     const double target_scale = ckks_scale(config);
     const std::array<double, 25> coeffs =
@@ -319,97 +486,126 @@ ckks_matrix::GpuPackedRlweCiphertexts eval_moai_gelu_polynomial_gpu(
 
     std::vector<ckks_matrix::GpuPackedRlweCiphertexts> x_n(25);
     debug_print_gpu_slots(runtime_context, "input", input);
-    x_n[1] = no_seal_eval::multiply_const_rescale(
-        runtime_context, input, config.input_scale_factor, first_plain_scale,
-        target_scale, true);
+    const auto input_scale_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE input scale");
+        x_n[1] = no_seal_eval::multiply_const_rescale(
+            runtime_context, input, config.input_scale_factor,
+            first_plain_scale, target_scale, true);
+    }
+    stage.input_scale_ms = elapsed_ms(input_scale_start);
     debug_print_gpu_slots(runtime_context, "x1", x_n[1]);
 
-    x_n[2] = no_seal_eval::square_rescale(
-        runtime_context, x_n[1], evaluation_keys, target_scale, true);
-    debug_print_gpu_slots(runtime_context, "x2", x_n[2]);
-    x_n[4] = no_seal_eval::square_rescale(
-        runtime_context, x_n[2], evaluation_keys, target_scale, true);
-    debug_print_gpu_slots(runtime_context, "x4", x_n[4]);
-    x_n[8] = no_seal_eval::square_rescale(
-        runtime_context, x_n[4], evaluation_keys, target_scale, true);
-    debug_print_gpu_slots(runtime_context, "x8", x_n[8]);
-    x_n[16] = no_seal_eval::square_rescale(
-        runtime_context, x_n[8], evaluation_keys, target_scale, true);
-    debug_print_gpu_slots(runtime_context, "x16", x_n[16]);
-
-    for (int i = 2; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 1)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[1], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
+    const auto power_ladder_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE power ladder");
+        x_n[2] = no_seal_eval::square_rescale(
+            runtime_context, x_n[1], evaluation_keys, target_scale, true);
+        debug_print_gpu_slots(runtime_context, "x2", x_n[2]);
+        x_n[4] = no_seal_eval::square_rescale(
+            runtime_context, x_n[2], evaluation_keys, target_scale, true);
+        debug_print_gpu_slots(runtime_context, "x4", x_n[4]);
+        x_n[8] = no_seal_eval::square_rescale(
+            runtime_context, x_n[4], evaluation_keys, target_scale, true);
+        debug_print_gpu_slots(runtime_context, "x8", x_n[8]);
+        x_n[16] = no_seal_eval::square_rescale(
+            runtime_context, x_n[8], evaluation_keys, target_scale, true);
+        debug_print_gpu_slots(runtime_context, "x16", x_n[16]);
     }
+    stage.power_ladder_ms = elapsed_ms(power_ladder_start);
 
-    for (int i = 4; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 2)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[2], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
-    }
+    const auto power_cross_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE cross powers");
+        for (int i = 2; i < 17; i *= 2) {
+            x_n[static_cast<std::size_t>(i + 1)] =
+                no_seal_eval::multiply_rescale(
+                    runtime_context, x_n[1],
+                    x_n[static_cast<std::size_t>(i)],
+                    evaluation_keys, target_scale, true);
+        }
 
-    for (int i = 4; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 3)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[3], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
-    }
+        for (int i = 4; i < 17; i *= 2) {
+            x_n[static_cast<std::size_t>(i + 2)] =
+                no_seal_eval::multiply_rescale(
+                    runtime_context, x_n[2],
+                    x_n[static_cast<std::size_t>(i)],
+                    evaluation_keys, target_scale, true);
+        }
 
-    for (int i = 8; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 4)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[4], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
-    }
+        for (int i = 4; i < 17; i *= 2) {
+            x_n[static_cast<std::size_t>(i + 3)] =
+                no_seal_eval::multiply_rescale(
+                    runtime_context, x_n[3],
+                    x_n[static_cast<std::size_t>(i)],
+                    evaluation_keys, target_scale, true);
+        }
 
-    for (int i = 8; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 5)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[5], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
-    }
+        x_n[12] = no_seal_eval::multiply_rescale(
+            runtime_context, x_n[4], x_n[8], evaluation_keys, target_scale,
+            true);
+        x_n[20] = no_seal_eval::multiply_rescale(
+            runtime_context, x_n[4], x_n[16], evaluation_keys, target_scale,
+            true);
 
-    for (int i = 8; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 6)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[6], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
-    }
+        std::vector<PackedRlwe> x13_to_x15 =
+            multiply_rescale_same_level_batch_gpu(
+                runtime_context, evaluation_keys,
+                {{&x_n[5], &x_n[8]},
+                 {&x_n[6], &x_n[8]},
+                 {&x_n[7], &x_n[8]}},
+                target_scale, true);
+        x_n[13] = std::move(x13_to_x15[0]);
+        x_n[14] = std::move(x13_to_x15[1]);
+        x_n[15] = std::move(x13_to_x15[2]);
 
-    for (int i = 8; i < 17; i *= 2) {
-        x_n[static_cast<std::size_t>(i + 7)] =
-            no_seal_eval::multiply_rescale(
-                runtime_context, x_n[7], x_n[static_cast<std::size_t>(i)],
-                evaluation_keys, target_scale, true);
-    }
+        std::vector<PackedRlwe> x21_to_x23 =
+            multiply_rescale_same_level_batch_gpu(
+                runtime_context, evaluation_keys,
+                {{&x_n[5], &x_n[16]},
+                 {&x_n[6], &x_n[16]},
+                 {&x_n[7], &x_n[16]}},
+                target_scale, true);
+        x_n[21] = std::move(x21_to_x23[0]);
+        x_n[22] = std::move(x21_to_x23[1]);
+        x_n[23] = std::move(x21_to_x23[2]);
 
-    x_n[24] = no_seal_eval::multiply_rescale(
-        runtime_context, x_n[8], x_n[16], evaluation_keys, target_scale,
-        true);
-    debug_print_gpu_slots(runtime_context, "x24", x_n[24]);
-
-    ckks_matrix::GpuPackedRlweCiphertexts result;
-    for (int i = 1; i < 25; ++i) {
-        auto power = no_seal_eval::mod_switch_to(
-            runtime_context, x_n[static_cast<std::size_t>(i)],
-            x_n[24].parms_id);
-        auto term = no_seal_eval::multiply_const_rescale(
-            runtime_context, power,
-            coeffs[static_cast<std::size_t>(24 - i)], power.scale,
+        x_n[24] = no_seal_eval::multiply_rescale(
+            runtime_context, x_n[8], x_n[16], evaluation_keys,
             target_scale, true);
-        if (i == 1) {
-            result = std::move(term);
-        } else {
-            result = no_seal_eval::add(runtime_context, result, term);
+        debug_print_gpu_slots(runtime_context, "x24", x_n[24]);
+    }
+    stage.power_cross_ms = elapsed_ms(power_cross_start);
+
+    std::vector<PackedRlwe> terms = multiply_const_terms_rescale_batch_gpu(
+        runtime_context, coeffs, x_n, x_n[24].parms_id, target_scale, stage);
+    ckks_matrix::GpuPackedRlweCiphertexts result;
+    const auto term_add_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE term add");
+        for (std::size_t i = 0; i < terms.size(); ++i) {
+            if (i == 0) {
+                result = std::move(terms[i]);
+            } else {
+                no_seal_eval::add_inplace(runtime_context, result, terms[i]);
+            }
         }
     }
+    stage.term_add_ms = elapsed_ms(term_add_start);
 
-    no_seal_eval::add_const_inplace(
-        runtime_context, result, coeffs[24], result.scale);
-    no_seal_eval::set_scale(result, target_scale);
+    const auto const_add_start = Clock::now();
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.HE const add");
+        no_seal_eval::add_const_inplace(
+            runtime_context, result, coeffs[24], result.scale);
+        no_seal_eval::set_scale(result, target_scale);
+    }
+    stage.const_add_ms = elapsed_ms(const_add_start);
     debug_print_gpu_slots(runtime_context, "result", result);
     stage.online_ms = elapsed_ms(start);
     return result;
@@ -451,19 +647,25 @@ MoaiGeluResult run_moai_gelu(
     validate_moai_gelu_config(config);
     validate_mpc_shares(input_transposed_shares, config);
     validate_runtime_context_matches_config(config, runtime_context);
+    transformer_ckks::runtime::ScopedNvtxRange total_range("GELU");
 
     const auto total_start = Clock::now();
     MoaiGeluResult result;
     populate_gelu_result_shape(config, result);
 
-    const std::vector<std::vector<double>> p0_slots =
-        pack_gelu_slots(input_transposed_shares.p0, config);
-    const std::vector<std::vector<double>> p1_slots =
-        pack_gelu_slots(input_transposed_shares.p1, config);
-    const ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts =
-        encrypt_slot_vectors_from_shares_gpu(
-            runtime_context, p0_slots, p1_slots, ckks_scale(config),
-            result.mpc_to_slot_rlwe);
+    ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts;
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.MPC-to-slot-RLWE");
+        const std::vector<std::vector<double>> p0_slots =
+            pack_gelu_slots(input_transposed_shares.p0, config);
+        const std::vector<std::vector<double>> p1_slots =
+            pack_gelu_slots(input_transposed_shares.p1, config);
+        input_ciphertexts =
+            encrypt_slot_vectors_from_shares_gpu(
+                runtime_context, p0_slots, p1_slots, ckks_scale(config),
+                result.mpc_to_slot_rlwe);
+    }
     const bool active_alice =
         two_party::active_runtime() &&
         two_party::active_runtime()->is_alice();
@@ -474,9 +676,13 @@ MoaiGeluResult run_moai_gelu(
     }
     if (active_alice) {
         ckks_matrix::GpuPackedRlweCiphertexts empty_ciphertexts;
-        result.gelu_mpc = slot_rlwe_to_mpc_shares_gpu(
-            runtime_context, config, empty_ciphertexts,
-            result.slot_rlwe_to_mpc);
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "GELU.slot-RLWE-to-MPC");
+            result.gelu_mpc = slot_rlwe_to_mpc_shares_gpu(
+                runtime_context, config, empty_ciphertexts,
+                result.slot_rlwe_to_mpc);
+        }
         result.gelu = open_moai_gelu_shares(result.gelu_mpc);
         result.total_ms = elapsed_ms(total_start);
         return result;
@@ -487,8 +693,13 @@ MoaiGeluResult run_moai_gelu(
             runtime_context, key_bundle.evaluation_keys, config,
             input_ciphertexts, result.he_polynomial);
 
-    result.gelu_mpc = slot_rlwe_to_mpc_shares_gpu(
-        runtime_context, config, gelu_ciphertexts, result.slot_rlwe_to_mpc);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "GELU.slot-RLWE-to-MPC");
+        result.gelu_mpc = slot_rlwe_to_mpc_shares_gpu(
+            runtime_context, config, gelu_ciphertexts,
+            result.slot_rlwe_to_mpc);
+    }
     result.gelu = open_moai_gelu_shares(result.gelu_mpc);
     result.total_ms = elapsed_ms(total_start);
     return result;

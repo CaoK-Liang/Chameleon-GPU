@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cuda_ppmm.hpp"
 #include "gpu_rlwe_pipeline.hpp"
 #include "matrix.hpp"
 #include "ptct_timing.hpp"
@@ -27,6 +28,16 @@ struct GpuMlweMatrixCiphertext {
     std::shared_ptr<gpu::GpuDeviceMlweMatrixCiphertext> device_state;
 };
 
+struct GpuPlainMatrixEncodingCache {
+    const HostMatrix* source = nullptr;
+    long double plain_scale = 0.0L;
+    std::size_t rows = 0;
+    std::size_t cols = 0;
+    std::uint64_t version = 0;
+    std::vector<std::int64_t> encoded;
+    cuda_ppmm::SignedMatrixDeviceCache device_digit_cache;
+};
+
 GpuMlweMatrixCiphertext decompose_gpu_rlwe_to_mlwe_timed(
     const GpuCkksBackend& backend,
     const GpuPackedRlweCiphertexts& ciphertexts,
@@ -41,6 +52,7 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
     const MatmulShape& shape,
     std::size_t rows_per_ciphertext,
     bool open_mp,
+    GpuPlainMatrixEncodingCache* plain_cache,
     PtCtTimingStats* timings);
 
 GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
@@ -50,5 +62,13 @@ GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
     std::size_t rows_per_ciphertext,
     bool open_mp,
     PtCtTimingStats* timings);
+
+bool gpu_modpack_device_key_cache_enabled();
+
+bool gpu_modpack_device_key_preupload_enabled();
+
+bool preload_gpu_modpack_switching_keys(
+    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    std::size_t rows_per_ciphertext);
 
 }  // namespace ckks_matrix

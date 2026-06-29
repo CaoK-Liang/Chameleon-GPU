@@ -156,6 +156,45 @@ std::vector<uint64_t> compute_device_signed_times_unsigned(
     return result;
 }
 
+std::vector<uint64_t> compute_device_ua_all_towers(
+    const std::vector<uint64_t>& towers,
+    const std::vector<int64_t>& encoded_u,
+    const std::vector<ckks_matrix::MontgomeryReducer>& reducers,
+    size_t tower_count,
+    size_t rows,
+    size_t shared,
+    size_t poly_degree,
+    size_t active_cols) {
+    uint64_t* d_towers = nullptr;
+    uint64_t* d_result = nullptr;
+    const size_t tower_words = tower_count * shared * poly_degree;
+    const size_t result_words = tower_count * rows * poly_degree;
+    if (towers.size() != tower_words)
+        throw std::runtime_error("UA all-towers input size mismatch");
+
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_towers),
+                          tower_words * sizeof(uint64_t)),
+               "cudaMalloc UA all-towers input");
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&d_result),
+                          result_words * sizeof(uint64_t)),
+               "cudaMalloc UA all-towers result");
+    check_cuda(cudaMemcpy(d_towers, towers.data(),
+                          tower_words * sizeof(uint64_t),
+                          cudaMemcpyHostToDevice),
+               "cudaMemcpy UA all-towers input");
+    ckks_matrix::cuda_ppmm::compute_ua_all_towers_device_to_device(
+        d_towers, encoded_u, reducers, d_result, tower_count, rows, shared,
+        poly_degree, nullptr, 0, active_cols);
+    std::vector<uint64_t> result(result_words);
+    check_cuda(cudaMemcpy(result.data(), d_result,
+                          result_words * sizeof(uint64_t),
+                          cudaMemcpyDeviceToHost),
+               "cudaMemcpy UA all-towers result");
+    cudaFree(d_result);
+    cudaFree(d_towers);
+    return result;
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +240,63 @@ int main() {
             ckks_matrix::cuda_ppmm::compute_ua_tower_device_to_device,
             tower, encoded_u, reducer, rows, shared, poly_degree);
         require_equal("compute_ua_tower_device_to_device", device_actual, expected);
+    }
+
+    {
+        constexpr size_t rows = 9;
+        constexpr size_t shared = 65;
+        constexpr size_t poly_degree = 96;
+        constexpr size_t active_cols = 73;
+        constexpr size_t tower_count = 2;
+        const std::vector<uint64_t> moduli{
+            1152921504606830593ULL,
+            1152921504598720513ULL};
+        std::vector<ckks_matrix::MontgomeryReducer> reducers;
+        reducers.reserve(tower_count);
+        for (uint64_t q : moduli)
+            reducers.emplace_back(q);
+        const auto encoded_u =
+            make_signed_values(rows * shared, 0xAA551337ULL);
+        std::vector<uint64_t> towers(tower_count * shared * poly_degree);
+        for (size_t tower = 0; tower < tower_count; ++tower) {
+            const auto tower_values = make_residue_values(
+                shared * poly_degree, moduli[tower],
+                0xC0FFEE1234ULL + tower);
+            std::copy(tower_values.begin(), tower_values.end(),
+                      towers.begin() + tower * shared * poly_degree);
+        }
+        const auto actual = compute_device_ua_all_towers(
+            towers, encoded_u, reducers, tower_count, rows, shared,
+            poly_degree, active_cols);
+        for (size_t tower = 0; tower < tower_count; ++tower) {
+            std::vector<uint64_t> right_active(shared * active_cols);
+            const uint64_t* tower_data =
+                towers.data() + tower * shared * poly_degree;
+            for (size_t k = 0; k < shared; ++k) {
+                std::copy(tower_data + k * poly_degree,
+                          tower_data + k * poly_degree + active_cols,
+                          right_active.begin() + k * active_cols);
+            }
+            const auto expected_active = exact_signed_times_unsigned(
+                encoded_u, right_active, reducers[tower], rows, shared,
+                active_cols);
+            std::vector<uint64_t> actual_active(rows * active_cols);
+            for (size_t row = 0; row < rows; ++row) {
+                const uint64_t* actual_row =
+                    actual.data() + tower * rows * poly_degree +
+                    row * poly_degree;
+                std::copy(actual_row, actual_row + active_cols,
+                          actual_active.begin() + row * active_cols);
+                for (size_t col = active_cols; col < poly_degree; ++col) {
+                    if (actual_row[col] != 0) {
+                        throw std::runtime_error(
+                            "compute_ua_all_towers_device_to_device wrote inactive columns");
+                    }
+                }
+            }
+            require_equal("compute_ua_all_towers_device_to_device",
+                          actual_active, expected_active);
+        }
     }
 
     {

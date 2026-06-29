@@ -129,6 +129,8 @@ MultiHeadAttentionResult run_multi_head_attention(
     const HostMatrix& output_weight_transposed) {
     validate_multi_head_attention_inputs(
         config, attention_head_transposed_shares, output_weight_transposed);
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "Multi-head attention");
     const auto total_start = std::chrono::steady_clock::now();
     const std::size_t rows_per_ct =
         multi_head_attention_rows_per_ciphertext(config);
@@ -140,14 +142,19 @@ MultiHeadAttentionResult run_multi_head_attention(
     GpuLinearInputState input = prepare_gpu_linear_input(
         runtime_context, attention_head_transposed_shares, shape,
         rows_per_ct, std::ldexp(1.0L, config.scale_bits));
-    GpuLinearProjectionResult projection =
-        gpu_linear_current_party_is_alice()
-            ? receive_gpu_linear_projection_two_party(
-                  runtime_context, shape, rows_per_ct, config.mask_seed)
-            : run_gpu_linear_projection_from_mlwe(
+    GpuLinearProjectionResult projection = [&] {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Multi-head attention.projection");
+        if (gpu_linear_current_party_is_alice()) {
+            return receive_gpu_linear_projection_two_party(
+                runtime_context, shape, rows_per_ct, config.mask_seed);
+        }
+        return run_gpu_linear_projection_from_mlwe(
             runtime_context, input.input_mlwe, output_weight_transposed,
             shape, rows_per_ct, key_bundle.modpack_switching_keys,
-            config.branch_openmp, config.mask_seed, input.decomp);
+            config.branch_openmp, config.mask_seed, input.decomp,
+            &key_bundle.weight_encoding_cache);
+    }();
 
     MultiHeadAttentionResult result;
     result.output_transposed = std::move(projection.output_shares);

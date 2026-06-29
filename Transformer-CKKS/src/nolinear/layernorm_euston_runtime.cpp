@@ -4,6 +4,7 @@
 #include "nolinear/no_seal_gpu_evaluator.hpp"
 #include "runtime/gpu_coefficient_bridge.hpp"
 #include "runtime/gpu_slot_bridge.hpp"
+#include "runtime/nvtx_range.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 #include <algorithm>
@@ -418,6 +419,8 @@ ckks_matrix::GpuPackedRlweCiphertexts center_columns_gpu(
     const EustonLayerNormConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& input,
     EustonLayerNormStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "LayerNorm.HE center");
     const auto start = Clock::now();
     auto sums = sum_by_hidden_rotations_gpu(
         runtime_context, evaluation_keys, config, input);
@@ -444,6 +447,8 @@ ckks_matrix::GpuPackedRlweCiphertexts square_sum_columns_gpu(
     const EustonLayerNormConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& centered,
     EustonLayerNormStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "LayerNorm.HE square + sum");
     const auto start = Clock::now();
     auto square_input = centered;
     const ckks_matrix::GpuCkksLevelInfo level =
@@ -517,6 +522,8 @@ ckks_matrix::GpuPackedRlweCiphertexts sqrt_denominator_gpu(
     const EustonLayerNormConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& square_sums,
     EustonLayerNormStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "LayerNorm.HE sqrt");
     const auto start = Clock::now();
     const double target_scale = ckks_scale(config);
     auto normalized = no_seal_eval::clone(square_sums);
@@ -562,6 +569,8 @@ ckks_matrix::GpuPackedRlweCiphertexts inverse_denominator_gpu(
     const EustonLayerNormConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& roots,
     EustonLayerNormStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "LayerNorm.HE inverse");
     const auto start = Clock::now();
     auto x = no_seal_eval::clone(roots);
     no_seal_eval::set_scale(x, x.scale * config.inverse_bound);
@@ -598,6 +607,8 @@ void normalize_gpu_inplace(
     const ckks_matrix::GpuPackedRlweCiphertexts& inverses,
     ckks_matrix::GpuPackedRlweCiphertexts& centered,
     EustonLayerNormStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "LayerNorm.HE normalize");
     const auto start = Clock::now();
     const double target_scale = ckks_scale(config);
     const double variance_magnify = effective_variance_magnify(config);
@@ -699,19 +710,25 @@ EustonLayerNormResult run_euston_layernorm(
     validate_config(config);
     validate_mpc_shares(input_transposed_shares, config);
     validate_runtime_context_matches_config(config, runtime_context);
+    transformer_ckks::runtime::ScopedNvtxRange total_range("LayerNorm");
 
     const auto total_start = Clock::now();
     EustonLayerNormResult result;
     populate_layernorm_result_shape(config, result);
 
-    const std::vector<std::vector<double>> p0_slots =
-        pack_layernorm_slots(input_transposed_shares.p0, config);
-    const std::vector<std::vector<double>> p1_slots =
-        pack_layernorm_slots(input_transposed_shares.p1, config);
-    const ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts =
-        encrypt_slot_vectors_from_shares_gpu(
-            runtime_context, p0_slots, p1_slots, input_ckks_scale(config),
-            result.mpc_to_slot_rlwe);
+    ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts;
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "LayerNorm.MPC-to-slot-RLWE");
+        const std::vector<std::vector<double>> p0_slots =
+            pack_layernorm_slots(input_transposed_shares.p0, config);
+        const std::vector<std::vector<double>> p1_slots =
+            pack_layernorm_slots(input_transposed_shares.p1, config);
+        input_ciphertexts =
+            encrypt_slot_vectors_from_shares_gpu(
+                runtime_context, p0_slots, p1_slots,
+                input_ckks_scale(config), result.mpc_to_slot_rlwe);
+    }
     const bool active_alice =
         two_party::active_runtime() &&
         two_party::active_runtime()->is_alice();
@@ -722,9 +739,13 @@ EustonLayerNormResult run_euston_layernorm(
     }
     if (active_alice) {
         ckks_matrix::GpuPackedRlweCiphertexts empty_ciphertexts;
-        result.normalized_mpc = slot_rlwe_to_mpc_shares_gpu(
-            runtime_context, config, empty_ciphertexts,
-            result.slot_rlwe_to_mpc);
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "LayerNorm.slot-RLWE-to-MPC");
+            result.normalized_mpc = slot_rlwe_to_mpc_shares_gpu(
+                runtime_context, config, empty_ciphertexts,
+                result.slot_rlwe_to_mpc);
+        }
         apply_public_affine_inplace(result.normalized_mpc, config);
         result.normalized = open_layernorm_shares(result.normalized_mpc);
         result.total_ms = elapsed_ms(total_start);
@@ -754,9 +775,13 @@ EustonLayerNormResult run_euston_layernorm(
                           result.he_normalize);
     debug_print_gpu_slots(runtime_context, "normalized", centered_ciphertexts);
 
-    result.normalized_mpc = slot_rlwe_to_mpc_shares_gpu(
-        runtime_context, config, centered_ciphertexts,
-        result.slot_rlwe_to_mpc);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "LayerNorm.slot-RLWE-to-MPC");
+        result.normalized_mpc = slot_rlwe_to_mpc_shares_gpu(
+            runtime_context, config, centered_ciphertexts,
+            result.slot_rlwe_to_mpc);
+    }
     apply_public_affine_inplace(result.normalized_mpc, config);
     result.normalized = open_layernorm_shares(result.normalized_mpc);
     result.total_ms = elapsed_ms(total_start);

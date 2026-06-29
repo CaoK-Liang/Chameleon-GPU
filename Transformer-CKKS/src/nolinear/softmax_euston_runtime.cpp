@@ -3,6 +3,7 @@
 #include "nolinear/no_seal_gpu_evaluator.hpp"
 #include "runtime/gpu_coefficient_bridge.hpp"
 #include "runtime/gpu_slot_bridge.hpp"
+#include "runtime/nvtx_range.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 #include <algorithm>
@@ -311,6 +312,8 @@ ckks_matrix::GpuPackedRlweCiphertexts row_sum_by_rotations_gpu(
     const EustonSoftmaxConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& exp_ciphertexts,
     EustonSoftmaxStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "softmax_euston.HE rotation sum");
     const auto start = Clock::now();
     auto sums = no_seal_eval::rotate_add_sums(
         runtime_context, exp_ciphertexts, euston_softmax_rotation_steps(config),
@@ -427,6 +430,8 @@ ckks_matrix::GpuPackedRlweCiphertexts eval_exp_gpu(
     const EustonSoftmaxConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     EustonSoftmaxStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "softmax_euston.HE exp approximation");
     const auto start = Clock::now();
     auto input = ciphertexts;
     const ckks_matrix::GpuCkksLevelInfo level =
@@ -450,6 +455,8 @@ ckks_matrix::GpuPackedRlweCiphertexts inverse_sums_gpu(
     const EustonSoftmaxConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& sums,
     EustonSoftmaxStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "softmax_euston.HE inverse");
     const auto start = Clock::now();
     const double scale = ckks_scale(config);
 
@@ -501,6 +508,8 @@ void normalize_with_inverse_gpu_inplace(
     ckks_matrix::GpuPackedRlweCiphertexts& exp_ciphertexts,
     const EustonSoftmaxConfig& config,
     EustonSoftmaxStage& stage) {
+    transformer_ckks::runtime::ScopedNvtxRange range(
+        "softmax_euston.HE normalize");
     const auto start = Clock::now();
     const double scale = ckks_scale(config);
     exp_ciphertexts = no_seal_eval::multiply_rescale(
@@ -570,17 +579,25 @@ EustonSoftmaxResult run_euston_softmax(
     validate_config(config);
     validate_scores(shifted_scores, config);
     validate_runtime_context_matches_config(config, runtime_context);
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "softmax_euston");
     const auto total_start = Clock::now();
     EustonSoftmaxResult result;
     populate_softmax_result_shape(config, result);
 
-    const std::vector<std::vector<double>> packed_scores =
-        pack_column_slots(shifted_scores, config, config.public_exp_shift);
     EustonSoftmaxStage input_pack_stage;
-    ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts =
-        encrypt_slot_vectors_from_plain_gpu(
-            runtime_context, packed_scores, ckks_scale(config),
-            input_pack_stage);
+    ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts;
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "softmax_euston.plaintext-to-slot-RLWE");
+        const std::vector<std::vector<double>> packed_scores =
+            pack_column_slots(shifted_scores, config,
+                              config.public_exp_shift);
+        input_ciphertexts =
+            encrypt_slot_vectors_from_plain_gpu(
+                runtime_context, packed_scores, ckks_scale(config),
+                input_pack_stage);
+    }
     result.mpc_to_slot_rlwe = input_pack_stage;
 
     ckks_matrix::GpuPackedRlweCiphertexts probability_ciphertexts =
@@ -597,9 +614,13 @@ EustonSoftmaxResult run_euston_softmax(
         runtime_context, key_bundle.evaluation_keys, inverses,
         probability_ciphertexts, config, result.he_normalize);
 
-    result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
-        runtime_context, config, probability_ciphertexts,
-        result.slot_rlwe_to_mpc);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "softmax_euston.slot-RLWE-to-MPC");
+        result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+            runtime_context, config, probability_ciphertexts,
+            result.slot_rlwe_to_mpc);
+    }
     result.probabilities = open_mpc_scores(result.probabilities_mpc);
     result.total_ms = elapsed_ms(total_start);
     return result;
@@ -613,25 +634,36 @@ EustonSoftmaxResult run_euston_softmax_mpc(
     validate_config(config);
     validate_score_shares(shifted_score_shares, config);
     validate_runtime_context_matches_config(config, runtime_context);
+    transformer_ckks::runtime::ScopedNvtxRange total_range(
+        "softmax_euston");
     const auto total_start = Clock::now();
     EustonSoftmaxResult result;
     populate_softmax_result_shape(config, result);
 
-    const std::vector<std::vector<double>> p0_slots =
-        pack_column_slots(
-            shifted_score_shares.p0, config, config.public_exp_shift);
-    const std::vector<std::vector<double>> p1_slots =
-        pack_column_slots(shifted_score_shares.p1, config, 0.0);
-    ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts =
-        encrypt_slot_vectors_from_shares_gpu(
-            runtime_context, p0_slots, p1_slots, ckks_scale(config),
-            result.mpc_to_slot_rlwe);
+    ckks_matrix::GpuPackedRlweCiphertexts input_ciphertexts;
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "softmax_euston.MPC-to-slot-RLWE");
+        const std::vector<std::vector<double>> p0_slots =
+            pack_column_slots(
+                shifted_score_shares.p0, config, config.public_exp_shift);
+        const std::vector<std::vector<double>> p1_slots =
+            pack_column_slots(shifted_score_shares.p1, config, 0.0);
+        input_ciphertexts =
+            encrypt_slot_vectors_from_shares_gpu(
+                runtime_context, p0_slots, p1_slots, ckks_scale(config),
+                result.mpc_to_slot_rlwe);
+    }
     if (two_party::active_runtime() &&
         two_party::active_runtime()->is_alice()) {
         ckks_matrix::GpuPackedRlweCiphertexts empty_ciphertexts;
-        result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
-            runtime_context, config, empty_ciphertexts,
-            result.slot_rlwe_to_mpc);
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "softmax_euston.slot-RLWE-to-MPC");
+            result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+                runtime_context, config, empty_ciphertexts,
+                result.slot_rlwe_to_mpc);
+        }
         result.probabilities = open_mpc_scores(result.probabilities_mpc);
         result.total_ms = elapsed_ms(total_start);
         return result;
@@ -651,9 +683,13 @@ EustonSoftmaxResult run_euston_softmax_mpc(
         runtime_context, key_bundle.evaluation_keys, inverses,
         probability_ciphertexts, config, result.he_normalize);
 
-    result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
-        runtime_context, config, probability_ciphertexts,
-        result.slot_rlwe_to_mpc);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "softmax_euston.slot-RLWE-to-MPC");
+        result.probabilities_mpc = slot_rlwe_to_mpc_shares_gpu(
+            runtime_context, config, probability_ciphertexts,
+            result.slot_rlwe_to_mpc);
+    }
     result.probabilities = open_mpc_scores(result.probabilities_mpc);
     result.total_ms = elapsed_ms(total_start);
     return result;

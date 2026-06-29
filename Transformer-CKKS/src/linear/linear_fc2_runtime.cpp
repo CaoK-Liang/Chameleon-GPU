@@ -136,6 +136,7 @@ LinearFc2Result run_linear_fc2(
     const HostMatrix& fc2_weight_transposed) {
     validate_linear_fc2_inputs(
         config, gelu_transposed_shares, fc2_weight_transposed);
+    transformer_ckks::runtime::ScopedNvtxRange total_range("FC2");
     const auto total_start = std::chrono::steady_clock::now();
     const std::size_t rows_per_ct = linear_fc2_rows_per_ciphertext(config);
     const ckks_matrix::MatmulShape shape{
@@ -146,14 +147,18 @@ LinearFc2Result run_linear_fc2(
     GpuLinearInputState input = prepare_gpu_linear_input(
         runtime_context, gelu_transposed_shares, shape, rows_per_ct,
         std::ldexp(1.0L, config.scale_bits));
-    GpuLinearProjectionResult projection =
-        gpu_linear_current_party_is_alice()
-            ? receive_gpu_linear_projection_two_party(
-                  runtime_context, shape, rows_per_ct, config.mask_seed)
-            : run_gpu_linear_projection_from_mlwe(
+    GpuLinearProjectionResult projection = [&] {
+        transformer_ckks::runtime::ScopedNvtxRange range("FC2.projection");
+        if (gpu_linear_current_party_is_alice()) {
+            return receive_gpu_linear_projection_two_party(
+                runtime_context, shape, rows_per_ct, config.mask_seed);
+        }
+        return run_gpu_linear_projection_from_mlwe(
             runtime_context, input.input_mlwe, fc2_weight_transposed, shape,
             rows_per_ct, key_bundle.modpack_switching_keys,
-            config.branch_openmp, config.mask_seed, input.decomp);
+            config.branch_openmp, config.mask_seed, input.decomp,
+            &key_bundle.weight_encoding_cache);
+    }();
 
     LinearFc2Result result;
     result.output_transposed = std::move(projection.output_shares);

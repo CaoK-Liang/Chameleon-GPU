@@ -2,6 +2,7 @@
 
 #include "linear/no_seal_sinc_runtime.hpp"
 #include "matrix.hpp"
+#include "runtime/nvtx_range.hpp"
 #include "runtime/two_party_runtime.hpp"
 
 #include <algorithm>
@@ -424,6 +425,7 @@ AttentionHeadResult run_attention_head(
             "attention_head no-SEAL encrypted batch CCMM currently requires "
             "pretranspose_right_mpc=true");
     }
+    transformer_ckks::runtime::ScopedNvtxRange total_range("Attention head");
 
     const ckks_matrix::GpuBackendParmsId parms_id =
         runtime_context.first_parms_id();
@@ -453,15 +455,19 @@ AttentionHeadResult run_attention_head(
     std::vector<ComplexMatrix> right_complex_p0;
     std::vector<ComplexMatrix> left_complex_p1;
     std::vector<ComplexMatrix> right_complex_p1;
-    make_attention_head_complex_block_batches(
-        v_transposed_shares.p0, softmax_transposed_shares.p0, config,
-        left_complex_p0, right_complex_p0);
-    make_attention_head_complex_block_batches(
-        v_transposed_shares.p1, softmax_transposed_shares.p1, config,
-        left_complex_p1, right_complex_p1);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Attention head.prepare_blocks");
+        make_attention_head_complex_block_batches(
+            v_transposed_shares.p0, softmax_transposed_shares.p0, config,
+            left_complex_p0, right_complex_p0);
+        make_attention_head_complex_block_batches(
+            v_transposed_shares.p1, softmax_transposed_shares.p1, config,
+            left_complex_p1, right_complex_p1);
 
-    right_complex_p0 = transpose_complex_block_batch(right_complex_p0);
-    right_complex_p1 = transpose_complex_block_batch(right_complex_p1);
+        right_complex_p0 = transpose_complex_block_batch(right_complex_p0);
+        right_complex_p1 = transpose_complex_block_batch(right_complex_p1);
+    }
 
     AttentionHeadResult result;
     std::vector<ComplexMatrix> product_complex_p0;
@@ -475,6 +481,8 @@ AttentionHeadResult run_attention_head(
         const std::size_t chunk_count =
             std::min(slot_capacity, total_complex_blocks - offset);
         const auto chunk_start = Clock::now();
+        transformer_ckks::runtime::ScopedNvtxRange chunk_range(
+            "Attention head.chunk." + std::to_string(offset));
 
         AttentionHeadChunkProfile chunk;
         chunk.offset = offset;
@@ -489,14 +497,24 @@ AttentionHeadResult run_attention_head(
         const std::vector<ComplexMatrix> right_p1 =
             slice_complex_blocks(right_complex_p1, offset, chunk_count);
 
-        NoSealComplexSincEncryption left_ct =
-            no_seal_encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
+        NoSealComplexSincEncryption left_ct;
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "Attention head.MPC-to-SinC.left");
+            left_ct =
+                no_seal_encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
                 runtime_context, left_p0, left_p1, config.block_dim,
                 ckks_scale(config), config.sinc_pack_column_threads);
-        NoSealComplexSincEncryption right_ct =
-            no_seal_encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
+        }
+        NoSealComplexSincEncryption right_ct;
+        {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "Attention head.MPC-to-SinC.right");
+            right_ct =
+                no_seal_encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu(
                 runtime_context, right_p0, right_p1, config.block_dim,
                 ckks_scale(config), config.sinc_pack_column_threads);
+        }
         chunk.mpc_to_sinc_left = left_ct.profile;
         chunk.mpc_to_sinc_right = right_ct.profile;
         add_profile(result.mpc_to_sinc, left_ct.profile);
@@ -506,22 +524,32 @@ AttentionHeadResult run_attention_head(
         NoSealComplexSincShares product_shares;
         if (two_party::active_runtime() &&
             two_party::active_runtime()->is_alice()) {
+            transformer_ckks::runtime::ScopedNvtxRange range(
+                "Attention head.SinC-to-MPC");
             product_shares =
                 no_seal_secure_complex_sinc_columns_to_mpc_shares_gpu(
                     runtime_context, product_ct.columns, config.block_dim,
                     chunk_count, config.mask_seed ^ (0x9e37ULL + offset));
         } else {
             const auto ccmm_start = Clock::now();
-            product_ct.columns = no_seal_rlwe_batch_ccmm_right_transposed_gpu(
-                runtime_context, key_bundle.evaluation_keys, left_ct.columns,
-                right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+            {
+                transformer_ckks::runtime::ScopedNvtxRange range(
+                    "Attention head.batch-CCMM");
+                product_ct.columns = no_seal_rlwe_batch_ccmm_right_transposed_gpu(
+                    runtime_context, key_bundle.evaluation_keys, left_ct.columns,
+                    right_ct.columns, config.block_dim, &chunk.ccmm_stats);
+            }
             chunk.ccmm_ms = elapsed_ms(ccmm_start);
             result.total_ccmm_ms += chunk.ccmm_ms;
 
-            product_shares =
-                no_seal_secure_complex_sinc_columns_to_mpc_shares_gpu(
+            {
+                transformer_ckks::runtime::ScopedNvtxRange range(
+                    "Attention head.SinC-to-MPC");
+                product_shares =
+                    no_seal_secure_complex_sinc_columns_to_mpc_shares_gpu(
                     runtime_context, product_ct.columns, config.block_dim,
                     chunk_count, config.mask_seed ^ (0x9e37ULL + offset));
+            }
             append_no_seal_gpu_sinc_columns(
                 result.output_gpu_sinc_columns,
                 std::move(product_ct.columns));
@@ -543,12 +571,16 @@ AttentionHeadResult run_attention_head(
 
     finish_profile(result.mpc_to_sinc);
     finish_profile(result.sinc_to_mpc);
-    result.output_transposed.p0 =
-        reassemble_attention_head_from_complex_products(
-            product_complex_p0, config);
-    result.output_transposed.p1 =
-        reassemble_attention_head_from_complex_products(
-            product_complex_p1, config);
+    {
+        transformer_ckks::runtime::ScopedNvtxRange range(
+            "Attention head.reassemble");
+        result.output_transposed.p0 =
+            reassemble_attention_head_from_complex_products(
+                product_complex_p0, config);
+        result.output_transposed.p1 =
+            reassemble_attention_head_from_complex_products(
+                product_complex_p1, config);
+    }
     result.total_ms = elapsed_ms(total_start);
     return result;
 }
