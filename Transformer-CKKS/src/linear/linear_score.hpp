@@ -43,6 +43,7 @@ struct LinearScoreResult {
     bool has_gpu_sinc_columns() const {
         return !score_gpu_sinc_columns.ciphertexts.empty();
     }
+    ConversionProfile qk_slot_rlwe_to_mpc;
     ConversionProfile mpc_to_sinc;
     ConversionProfile sinc_to_mpc;
     std::vector<LinearScoreChunkProfile> chunks;

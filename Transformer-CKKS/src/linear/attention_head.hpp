@@ -44,6 +44,7 @@ struct AttentionHeadResult {
         return !output_gpu_sinc_columns.ciphertexts.empty();
     }
 
+    ConversionProfile v_slot_rlwe_to_mpc;
     ConversionProfile mpc_to_sinc;
     ConversionProfile sinc_to_mpc;
     std::vector<AttentionHeadChunkProfile> chunks;

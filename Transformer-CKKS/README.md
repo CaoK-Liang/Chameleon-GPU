@@ -32,5 +32,13 @@ Run:
   --he-threads=64 --mpc-threads=32
 ```
 
+Two-party loopback uses a separate SCI-enabled build and launches Alice/Bob as
+two OS processes:
+
+```bash
+scripts/run_two_party_loopback.sh
+```
+
 See the repository root [README.md](../README.md) for dependencies, full model
-commands, final timing/communication numbers, and dependency-gate checks.
+commands, two-party loopback details, final timing/communication numbers, and
+dependency-gate checks.

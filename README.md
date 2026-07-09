@@ -138,6 +138,31 @@ scripts/run_final_models.sh
 
 Logs are written to `Transformer-CKKS/build-final/final_runs/`.
 
+## Two-Party Loopback
+
+`scripts/run_final_models.sh` is the standalone local measurement path. To run
+the privacy inference as a real two-party loopback, use the SCI-enabled script
+below. It builds `Transformer-CKKS/build-final-2pc` with
+`TRANSFORMER_CKKS_USE_EZPC_SCI=ON`, then starts two OS processes: Alice listens
+on localhost and Bob connects to the same port.
+
+```bash
+scripts/run_two_party_loopback.sh
+```
+
+Useful overrides:
+
+```bash
+MODEL=bert-base SEQ=64 LAYERS=1 PORT=18123 \
+  scripts/run_two_party_loopback.sh
+```
+
+By default the script uses `/root/EzPC/SCI/build-ninja/install` when present,
+otherwise `/root/EzPC/SCI/build/install`. Override with
+`SCI_INSTALL_PREFIX=/path/to/sci/install` if needed. Logs are written to
+`Transformer-CKKS/build-final-2pc/two_party_loopback/` and contain separate
+`two_party=ALICE` and `two_party=BOB` runs plus socket communication counters.
+
 ## Final Validation Results
 
 Measured on this machine with two RTX 4080 SUPER GPUs. The executable uses one

@@ -120,6 +120,10 @@ inline std::uint32_t galois_elt_from_step(
                     modulus));
 }
 
+inline std::uint32_t conjugation_galois_elt(std::size_t ring_degree) {
+    return static_cast<std::uint32_t>(2 * ring_degree - 1);
+}
+
 inline std::vector<std::uint64_t> make_galois_ntt_permutation_table(
     std::size_t degree,
     std::uint32_t galois_elt) {
@@ -798,6 +802,57 @@ inline ckks_matrix::GpuPackedRlweCiphertexts rotate(
         galois_elt_from_step(level.poly_modulus_degree, level.slot_generator,
                              steps),
         evaluation_keys);
+}
+
+inline ckks_matrix::GpuPackedRlweCiphertexts conjugate(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+    const auto level = backend.level_info(ciphertexts.parms_id);
+#if HIPPO_ENABLE_PHANTOM
+    if (const auto* phantom_backend = phantom_backend_or_null(backend);
+        phantom_backend != nullptr &&
+        phantom_backend->has_phantom_evaluation_keys()) {
+        return phantom_backend->apply_galois_ciphertexts(
+            ciphertexts, conjugation_galois_elt(level.poly_modulus_degree));
+    }
+#endif
+    return apply_galois(
+        backend, ciphertexts,
+        conjugation_galois_elt(level.poly_modulus_degree), evaluation_keys);
+}
+
+inline ckks_matrix::GpuPackedRlweCiphertexts real_extract(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
+    auto conj = conjugate(backend, ciphertexts, evaluation_keys);
+    return add(backend, ciphertexts, conj);
+}
+
+inline ckks_matrix::GpuPackedRlweCiphertexts multiply_i(
+    const ckks_matrix::GpuCkksBackend& backend,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
+    const auto level = backend.level_info(ciphertexts.parms_id);
+    const auto& gpu_context = backend.gpu_context(ciphertexts.parms_id);
+    ckks_matrix::GpuPackedRlweCiphertexts output;
+    output.parms_id = ciphertexts.parms_id;
+    output.scale = ciphertexts.scale;
+    output.ciphertexts.reserve(ciphertexts.ciphertexts.size());
+    for (const auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument("GPU RLWE multiply-i saw an empty ciphertext");
+        }
+        auto shifted =
+            ckks_matrix::gpu::gpu_clone_rlwe_ciphertext(*ciphertext);
+        ckks_matrix::gpu::gpu_negacyclic_shift_rlwe_ciphertext_inplace(
+            gpu_context, shifted, level.poly_modulus_degree / 2);
+        shifted.scale = ciphertext->scale;
+        output.ciphertexts.push_back(
+            std::make_shared<ckks_matrix::gpu::GpuDeviceRlweCiphertext>(
+                std::move(shifted)));
+    }
+    return output;
 }
 
 inline ckks_matrix::GpuPackedRlweCiphertexts rotate_add_sums(

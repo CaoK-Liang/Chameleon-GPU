@@ -3,6 +3,7 @@
 #include "linear/linear_fc1.hpp"
 #include "linear/linear_fc2.hpp"
 #include "linear/linear_score.hpp"
+#include "linear/gpu_linear_runtime.hpp"
 #include "linear/multi_head_attention.hpp"
 #include "native_gpu_ckks_backend.hpp"
 #include "nolinear/gelu_moai.hpp"
@@ -427,7 +428,8 @@ std::uint64_t qkv_comm(const linear::LinearQkvResult& result) {
 }
 
 std::uint64_t linear_score_comm(const linear::LinearScoreResult& result) {
-    return result.mpc_to_sinc.total_comm_bytes +
+    return result.qk_slot_rlwe_to_mpc.total_comm_bytes +
+           result.mpc_to_sinc.total_comm_bytes +
            result.sinc_to_mpc.total_comm_bytes;
 }
 
@@ -441,7 +443,8 @@ std::uint64_t softmax_comm(const nolinear::EustonSoftmaxResult& result) {
 }
 
 std::uint64_t attention_head_comm(const linear::AttentionHeadResult& result) {
-    return result.mpc_to_sinc.total_comm_bytes +
+    return result.v_slot_rlwe_to_mpc.total_comm_bytes +
+           result.mpc_to_sinc.total_comm_bytes +
            result.sinc_to_mpc.total_comm_bytes;
 }
 
@@ -641,6 +644,9 @@ void print_score_operator_profile(const linear::LinearScoreResult& result) {
               << result.total_ms
               << " comm_MB=" << bytes_to_mb(linear_score_comm(result))
               << '\n';
+    print_profile_step("Q/K slot-RLWE->MPC bridge",
+                       result.qk_slot_rlwe_to_mpc.total_ms,
+                       result.qk_slot_rlwe_to_mpc.total_comm_bytes);
     print_profile_step("MPC->SinC total", result.mpc_to_sinc.total_ms,
                        result.mpc_to_sinc.total_comm_bytes);
     print_ccmm_stats("Attention score", aggregate_ccmm_stats(result.chunks));
@@ -657,6 +663,9 @@ void print_attention_operator_profile(
               << result.total_ms
               << " comm_MB=" << bytes_to_mb(attention_head_comm(result))
               << '\n';
+    print_profile_step("V slot-RLWE->MPC bridge",
+                       result.v_slot_rlwe_to_mpc.total_ms,
+                       result.v_slot_rlwe_to_mpc.total_comm_bytes);
     print_profile_step("MPC->SinC total", result.mpc_to_sinc.total_ms,
                        result.mpc_to_sinc.total_comm_bytes);
     print_ccmm_stats("Attention head", aggregate_ccmm_stats(result.chunks));
@@ -1361,7 +1370,8 @@ int main(int argc, char** argv) {
         }
 
         std::cout << "conversion details:\n";
-        print_conversion_detail("QKV input MPC->coeff", qkv.input_mpc_to_coeff_rlwe);
+        print_conversion_detail("QKV input MPC->coeff",
+                                qkv.input_mpc_to_coeff_rlwe);
         if (qkv.stack_fused) {
             print_conversion_detail("QKV stack output coeff->MPC",
                                     qkv.stack_profile.output_rlwe_to_mpc);

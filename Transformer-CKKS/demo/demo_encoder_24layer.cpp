@@ -3,6 +3,7 @@
 #undef main
 
 #include "runtime/two_party_share_refresh.hpp"
+#include "linear/gpu_linear_runtime.hpp"
 #include "phantom_gpu_ckks_backend.hpp"
 #include "plaintext/bert_plaintext.hpp"
 
@@ -1266,8 +1267,13 @@ int main(int argc, char** argv) {
                   << " he_threads=" << he_threads
                   << " mpc_threads=" << mpc_threads
                   << " qkv_stack_fusion="
-                  << (qkv_stack_fusion ? "true" : "false")
-                  << " qkv_parallel=" << (qkv_parallel ? "true" : "false")
+                  << (qkv_config.stack_fusion ? "true" : "false")
+                  << " linear_poly_modulus_degree="
+		                  << qkv_config.poly_modulus_degree
+	                  << " linear_coeff_modulus_bits="
+	                  << modulus_bits_to_string(qkv_config.coeff_modulus_bits)
+	                  << " linear_scale=2^" << qkv_config.scale_bits
+	                  << " qkv_parallel=" << (qkv_parallel ? "true" : "false")
                   << " qkv_projection_threads=" << qkv_projection_threads
                   << " softmax=softmax_euston_mpc"
                   << " softmax_public_exp_shift="
@@ -1425,11 +1431,12 @@ int main(int argc, char** argv) {
         const auto& fc1_secret_values = fc1_setup.secret_values;
         const auto& gelu_secret_values = gelu_setup.secret_values;
         const auto& fc2_secret_values = fc2_setup.secret_values;
-        linear::LinearQkvKeyBundle qkv_modpack_keys{
+        linear::LinearQkvKeyBundle qkv_modpack_keys;
+        qkv_modpack_keys.modpack_switching_keys =
             runtime::make_no_seal_modpack_switching_keys(
                 qkv_context, linear::rows_per_ciphertext(qkv_config),
                 qkv_secret_values,
-                qkv_config.mask_seed ^ 0x514b564d504bULL)};
+                qkv_config.mask_seed ^ 0x514b564d504bULL);
         linear::LinearScoreKeyBundle score_key_bundle{
             runtime::make_no_seal_rlwe_evaluation_keys(
                 score_context, linear::linear_score_galois_elts(score_config),
@@ -1447,32 +1454,37 @@ int main(int argc, char** argv) {
                 linear::attention_head_galois_elts(attention_config),
                 attention_secret_values,
                 attention_config.mask_seed ^ 0x4154544b4559ULL)};
-        linear::MultiHeadAttentionKeyBundle mha_modpack_keys{
+        linear::MultiHeadAttentionKeyBundle mha_modpack_keys;
+        mha_modpack_keys.modpack_switching_keys =
             runtime::make_no_seal_modpack_switching_keys(
                 mha_context,
                 linear::multi_head_attention_rows_per_ciphertext(mha_config),
                 mha_secret_values,
-                mha_config.mask_seed ^ 0x4d48414d504bULL)};
+                mha_config.mask_seed ^ 0x4d48414d504bULL);
         nolinear::EustonLayerNormKeyBundle layernorm_key_bundle{
             runtime::make_no_seal_rlwe_evaluation_keys(
                 layernorm_context,
                 nolinear::euston_layernorm_galois_elts(layernorm_config),
                 layernorm_secret_values,
                 layernorm_config.mask_seed ^ 0x4c4e4b4559ULL)};
-        linear::LinearFc1KeyBundle fc1_modpack_keys{
+        linear::LinearFc1KeyBundle fc1_modpack_keys;
+        fc1_modpack_keys.modpack_switching_keys =
             runtime::make_no_seal_modpack_switching_keys(
-                fc1_context, linear::linear_fc1_rows_per_ciphertext(fc1_config),
+                fc1_context,
+                linear::linear_fc1_rows_per_ciphertext(fc1_config),
                 fc1_secret_values,
-                fc1_config.mask_seed ^ 0x4643314d504bULL)};
+                fc1_config.mask_seed ^ 0x4643314d504bULL);
         nolinear::MoaiGeluKeyBundle gelu_key_bundle{
             runtime::make_no_seal_rlwe_evaluation_keys(
                 gelu_context, {}, gelu_secret_values,
                 gelu_config.mask_seed ^ 0x47454c554b4559ULL)};
-        linear::LinearFc2KeyBundle fc2_modpack_keys{
+        linear::LinearFc2KeyBundle fc2_modpack_keys;
+        fc2_modpack_keys.modpack_switching_keys =
             runtime::make_no_seal_modpack_switching_keys(
-                fc2_context, linear::linear_fc2_rows_per_ciphertext(fc2_config),
+                fc2_context,
+                linear::linear_fc2_rows_per_ciphertext(fc2_config),
                 fc2_secret_values,
-                fc2_config.mask_seed ^ 0x4643324d504bULL)};
+                fc2_config.mask_seed ^ 0x4643324d504bULL);
         if (two_party) {
             runtime::warmup_sci_bridge_runtime();
         }

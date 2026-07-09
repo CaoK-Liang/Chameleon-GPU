@@ -193,10 +193,10 @@ LinearQkvResult run_linear_qkv(
     const long double scale = std::ldexp(1.0L, config.scale_bits);
     const ckks_matrix::MatmulShape shape{
         config.hidden_size, config.hidden_size, config.sequence_length};
-    ckks_matrix::validate_panel_matmul_shape(
-        shape, config.poly_modulus_degree);
     const ckks_matrix::MatmulShape stacked_shape{
         3 * config.hidden_size, config.hidden_size, config.sequence_length};
+    ckks_matrix::validate_panel_matmul_shape(
+        shape, config.poly_modulus_degree);
     if (config.stack_fusion) {
         ckks_matrix::validate_panel_matmul_shape(
             stacked_shape, config.poly_modulus_degree);

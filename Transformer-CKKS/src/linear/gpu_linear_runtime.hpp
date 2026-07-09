@@ -9,8 +9,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -36,6 +36,12 @@ inline double gpu_linear_elapsed_ms(
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - start)
         .count();
+}
+
+inline void finish_conversion_profile(ConversionProfile& profile) {
+    profile.total_comm_bytes =
+        profile.offline_comm_bytes + profile.online_comm_bytes;
+    profile.total_ms = profile.offline_ms + profile.online_ms;
 }
 
 inline GpuLinearInputState prepare_gpu_linear_input(
