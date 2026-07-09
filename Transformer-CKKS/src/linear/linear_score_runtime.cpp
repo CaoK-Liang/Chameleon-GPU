@@ -662,16 +662,11 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
                 ckks_matrix::gpu::gpu_add_rns_poly_to_rlwe_c0_inplace(
                     gpu_context, *result.columns.ciphertexts[col],
                     device_plain);
-
-                two_party::gpu_bridge_detail::RawRlweCiphertext raw;
-                raw.parms_id = parms_id;
-                raw.scale = static_cast<double>(scale);
-                raw.degree = ring_degree;
-                raw.tower_count = level.coeff_moduli.size();
-                raw.components.resize(2);
-                result.profile.online_comm_bytes +=
-                    two_party::gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
             }
+            result.profile.online_comm_bytes +=
+                two_party::gpu_bridge_detail::
+                    raw_rlwe_batch_wire_bytes_for_moduli(
+                        matrix_dim, ring_degree, level.coeff_moduli, 2);
             result.profile.online_ms = elapsed_ms(total_start);
             finish_profile(result.profile);
             return result;
@@ -697,7 +692,8 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
                 raw.parms_id = parms_id;
                 raw.scale = static_cast<double>(scale);
                 raw.degree = ring_degree;
-                raw.tower_count = level.coeff_moduli.size();
+                two_party::gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                    raw, level.coeff_moduli);
                 raw.components = std::move(encrypted_components);
                 raw_columns.push_back(std::move(raw));
                 result.profile.online_ms += elapsed_ms(online_start);
@@ -779,10 +775,13 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
             raw.parms_id = parms_id;
             raw.scale = static_cast<double>(scale);
             raw.degree = ring_degree;
-            raw.tower_count = level.coeff_moduli.size();
+            two_party::gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                raw, level.coeff_moduli);
             raw.components = encrypted_components;
             result.profile.online_comm_bytes +=
-                two_party::gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
+                two_party::gpu_bridge_detail::
+                    raw_rlwe_batch_wire_bytes_for_moduli(
+                        1, ring_degree, level.coeff_moduli, 2);
             if (runtime && runtime->is_alice()) {
                 two_party::gpu_bridge_detail::send_raw_rlwe_ciphertext(
                     *runtime, raw);
@@ -959,7 +958,8 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
             masked.parms_id = p1_parms_id;
             masked.scale = p1_active_scale;
             masked.degree = p1_ring_degree;
-            masked.tower_count = p1_moduli.size();
+            two_party::gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                masked, p1_moduli);
             masked.components =
                 two_party::gpu_bridge_detail::
                     download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
@@ -1021,13 +1021,16 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
         masked.parms_id = parms_id;
         masked.scale = active_scale;
         masked.degree = ring_degree;
-        masked.tower_count = moduli.size();
+        two_party::gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+            masked, moduli);
         masked.components =
             two_party::gpu_bridge_detail::
                 download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
                     runtime_context, columns, col, neg_p1_plain_ntt);
         shares.profile.online_comm_bytes +=
-            two_party::gpu_bridge_detail::raw_rlwe_wire_bytes(masked);
+            two_party::gpu_bridge_detail::
+                raw_rlwe_batch_wire_bytes_for_moduli(
+                    1, ring_degree, moduli, 2);
 
         const std::vector<std::uint64_t> coeffs =
             runtime_context.decrypt_rlwe_to_coeffs(

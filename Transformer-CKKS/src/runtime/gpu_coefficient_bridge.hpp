@@ -204,6 +204,12 @@ inline std::uint64_t raw_rlwe_wire_bytes(
     return bytes;
 }
 
+inline void set_raw_rlwe_ciphertext_moduli(
+    RawRlweCiphertext& ciphertext,
+    const std::vector<std::uint64_t>& coeff_moduli) {
+    ciphertext.tower_count = coeff_moduli.size();
+}
+
 inline bool raw_rlwe_batch_has_shared_shape(
     const std::vector<RawRlweCiphertext>& ciphertexts) {
     if (ciphertexts.empty()) {
@@ -248,6 +254,18 @@ inline std::uint64_t raw_rlwe_compact_batch_wire_bytes_for_shape(
         ciphertext_count * component_count * degree * tower_count *
         sizeof(std::uint64_t));
     return bytes;
+}
+
+inline std::uint64_t raw_rlwe_batch_wire_bytes_for_moduli(
+    std::size_t ciphertext_count,
+    std::size_t degree,
+    const std::vector<std::uint64_t>& coeff_moduli,
+    std::size_t component_count) {
+    if (ciphertext_count == 0) {
+        return 2 * sizeof(std::uint64_t);
+    }
+    return raw_rlwe_compact_batch_wire_bytes_for_shape(
+        ciphertext_count, degree, coeff_moduli.size(), component_count);
 }
 
 inline std::uint64_t raw_rlwe_batch_wire_bytes_for_shape(
@@ -657,7 +675,8 @@ inline GpuCoeffRlweBridgeResult gpu_mpc_to_coeff_rlwe_bridge(
             raw.parms_id = parms_id;
             raw.scale = static_cast<double>(scale);
             raw.degree = ring_degree;
-            raw.tower_count = level.coeff_moduli.size();
+            gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                raw, level.coeff_moduli);
             raw.components = encrypted_components;
             result.profile.online_comm_bytes +=
                 gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
@@ -808,7 +827,8 @@ inline linear::MpcMatrixShares gpu_coeff_rlwe_to_mpc_gpu_local(
                 masked.parms_id = backend_parms_id;
                 masked.scale = ciphertexts.scale;
                 masked.degree = ring_degree;
-                masked.tower_count = moduli.size();
+                gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                    masked, moduli);
                 masked.components =
                     gpu_bridge_detail::
                         download_gpu_rlwe_ciphertext_with_c0_ntt_mask(

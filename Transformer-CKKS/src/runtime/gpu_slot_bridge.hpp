@@ -337,8 +337,8 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
                 gpu_slot_bridge_detail::split_half_packed_slot_ciphertexts(
                     backend, transfer_ciphertexts, p0_slots.size());
             result.profile.online_comm_bytes =
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_shape(
-                    transfer_count, ring_degree, level.coeff_moduli.size(), 2);
+                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+                    transfer_count, ring_degree, level.coeff_moduli, 2);
             result.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return result;
@@ -350,9 +350,8 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
                 phantom_backend->encrypt_symmetric_real_slot_share_batch(
                     parms_id, p0_slots, p1_slots, scale);
             result.profile.online_comm_bytes =
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_shape(
-                    p0_slots.size(), ring_degree, level.coeff_moduli.size(),
-                    2);
+                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+                    p0_slots.size(), ring_degree, level.coeff_moduli, 2);
             result.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return result;
@@ -462,7 +461,8 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
                 raw.parms_id = parms_id;
                 raw.scale = scale;
                 raw.degree = ring_degree;
-                raw.tower_count = level.coeff_moduli.size();
+                gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                    raw, level.coeff_moduli);
                 raw.components = std::move(encrypted_components);
                 raw_batch.push_back(std::move(raw));
             }
@@ -502,7 +502,8 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
             raw.parms_id = parms_id;
             raw.scale = scale;
             raw.degree = ring_degree;
-            raw.tower_count = level.coeff_moduli.size();
+            gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                raw, level.coeff_moduli);
             raw.components = encrypted_components;
             result.profile.online_comm_bytes +=
                 gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
@@ -551,7 +552,8 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
             raw.parms_id = parms_id;
             raw.scale = scale;
             raw.degree = ring_degree;
-            raw.tower_count = level.coeff_moduli.size();
+            gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                raw, level.coeff_moduli);
             raw.components = encrypted_components;
             result.profile.online_comm_bytes +=
                 gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
@@ -640,8 +642,8 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
                 }
             }
             shares.profile.online_comm_bytes =
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_shape(
-                    expected_count, ring_degree, level.coeff_moduli.size(), 2);
+                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+                    expected_count, ring_degree, level.coeff_moduli, 2);
             shares.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return shares;
@@ -767,7 +769,8 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
             masked.parms_id = parms_id;
             masked.scale = ciphertexts.scale;
             masked.degree = ring_degree;
-            masked.tower_count = level.coeff_moduli.size();
+            gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                masked, level.coeff_moduli);
             masked.components =
                 ckks_matrix::gpu::gpu_download_rlwe_ciphertext(packed);
             masked_batch.push_back(std::move(masked));
@@ -845,7 +848,8 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
                 masked.parms_id = parms_id;
                 masked.scale = ciphertexts.scale;
                 masked.degree = ring_degree;
-                masked.tower_count = level.coeff_moduli.size();
+                gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                    masked, level.coeff_moduli);
                 masked.components =
                     gpu_bridge_detail::
                         download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
@@ -910,7 +914,8 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
             raw.parms_id = parms_id;
             raw.scale = ciphertexts.scale;
             raw.degree = ring_degree;
-            raw.tower_count = level.coeff_moduli.size();
+            gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+                raw, level.coeff_moduli);
             raw.components = ckks_matrix::gpu::gpu_download_rlwe_ciphertext(
                 *ciphertexts.ciphertexts[ct_index]);
             shares.profile.online_comm_bytes +=
@@ -941,7 +946,8 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
         masked.parms_id = parms_id;
         masked.scale = ciphertexts.scale;
         masked.degree = ring_degree;
-        masked.tower_count = level.coeff_moduli.size();
+        gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
+            masked, level.coeff_moduli);
         masked.components =
             gpu_bridge_detail::
                 download_gpu_rlwe_ciphertext_with_c0_ntt_mask(

@@ -18,8 +18,8 @@ set(HIPPO_USE_OPENBLAS OFF CACHE BOOL
     "Removed: Hippo-GPU CKKS-Matrix builds use CUDA/cuBLAS, not CPU OpenBLAS" FORCE)
 option(HIPPO_USE_PHANTOM "Build PhantomFHE-backed no-SEAL CKKS runtime targets" ON)
 set(PHANTOM_ROOT "/root/phantom-fhe-main" CACHE PATH "PhantomFHE source root")
-set(HIPPO_CUDA_ARCHITECTURES "90" CACHE STRING
-    "CUDA architectures for Hippo GPU kernels; 90 matches H800/H100 Hopper GPUs")
+set(HIPPO_CUDA_ARCHITECTURES "89" CACHE STRING
+    "CUDA architectures for Hippo GPU kernels; 89 matches RTX 4080/4090 Ada GPUs, use 90 for H800/H100")
 if(HIPPO_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)

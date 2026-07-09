@@ -47,6 +47,7 @@ struct StageSummary {
 
 struct ErrorStats {
     double mse = 0.0;
+    double mean_abs_error = 0.0;
     double max_abs_error = 0.0;
     std::size_t worst_head = 0;
     std::size_t worst_row = 0;
@@ -87,6 +88,10 @@ bool env_flag_enabled(const char* name, bool default_value = false) {
              normalized == "off" || normalized == "no");
 }
 
+std::string env_string(const char* name, const std::string& fallback) {
+    const char* value = std::getenv(name);
+    return value == nullptr ? fallback : std::string(value);
+}
 
 std::uint64_t splitmix64(std::uint64_t& state) {
     std::uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
@@ -263,11 +268,13 @@ ErrorStats compare_matrices(const HostMatrix& actual,
     }
     ErrorStats stats;
     long double squared = 0.0L;
+    long double abs_sum = 0.0L;
     for (std::size_t r = 0; r < rows; ++r) {
         for (std::size_t c = 0; c < cols; ++c) {
             const double diff = actual[r][c] - expected[r][c];
             const double abs_diff = std::abs(diff);
             squared += static_cast<long double>(diff) * diff;
+            abs_sum += abs_diff;
             if (abs_diff > stats.max_abs_error) {
                 stats.max_abs_error = abs_diff;
                 stats.worst_row = r;
@@ -279,6 +286,8 @@ ErrorStats compare_matrices(const HostMatrix& actual,
     }
     stats.mse = static_cast<double>(
         squared / static_cast<long double>(rows * cols));
+    stats.mean_abs_error = static_cast<double>(
+        abs_sum / static_cast<long double>(rows * cols));
     return stats;
 }
 
@@ -290,6 +299,7 @@ ErrorStats compare_score_matrices(
     }
     ErrorStats stats;
     long double squared = 0.0L;
+    long double abs_sum = 0.0L;
     std::size_t count = 0;
     for (std::size_t h = 0; h < actual.size(); ++h) {
         const std::size_t rows = ckks_matrix::row_count(actual[h]);
@@ -303,6 +313,7 @@ ErrorStats compare_score_matrices(
                 const double diff = actual[h][r][c] - expected[h][r][c];
                 const double abs_diff = std::abs(diff);
                 squared += static_cast<long double>(diff) * diff;
+                abs_sum += abs_diff;
                 ++count;
                 if (abs_diff > stats.max_abs_error) {
                     stats.max_abs_error = abs_diff;
@@ -317,6 +328,8 @@ ErrorStats compare_score_matrices(
     }
     stats.mse = static_cast<double>(
         squared / static_cast<long double>(count));
+    stats.mean_abs_error = static_cast<double>(
+        abs_sum / static_cast<long double>(count));
     return stats;
 }
 

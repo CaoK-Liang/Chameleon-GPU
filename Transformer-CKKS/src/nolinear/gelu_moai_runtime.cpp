@@ -149,9 +149,8 @@ const std::array<double, 25>& moai_gelu_coeff_high_to_low() {
 }
 
 double eval_moai_poly_scalar(double x) {
-    const auto& coeffs = moai_gelu_coeff_high_to_low();
     double y = 0.0;
-    for (double coeff : coeffs) {
+    for (double coeff : moai_gelu_coeff_high_to_low()) {
         y = y * x + coeff;
     }
     return y;
@@ -729,7 +728,8 @@ linear::HostMatrix reference_moai_gelu_polynomial(
                       std::vector<double>(config.sequence_length, 0.0));
     for (std::size_t row = 0; row < config.intermediate_size; ++row) {
         for (std::size_t col = 0; col < config.sequence_length; ++col) {
-            output[row][col] = eval_moai_poly_scalar(input_transposed[row][col]);
+            output[row][col] =
+                eval_moai_poly_scalar(input_transposed[row][col]);
         }
     }
     return output;

@@ -15,9 +15,11 @@ struct MoaiGeluConfig {
     bool transposed_input = true;
 
     std::size_t poly_modulus_degree = 32768;
+    // Degree-24 MOAI GELU has large negative-tail cancellation after
+    // input scaling; 45-bit middle primes preserve enough CKKS precision.
     std::vector<int> coeff_modulus_bits =
-        {60, 40, 40, 40, 40, 40, 40, 40, 60};
-    int scale_bits = 40;
+        {60, 45, 45, 45, 45, 45, 45, 45, 60};
+    int scale_bits = 45;
     int he_threads = 8;
     int mpc_threads = 32;
 

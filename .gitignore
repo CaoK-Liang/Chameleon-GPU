@@ -18,6 +18,7 @@
 /Transformer-CKKS/data/
 /Transformer-CKKS/inference.txt
 /Transformer-CKKS/_*_2pc
+/models/
 *.log
 *.tmp
 *.sqlite

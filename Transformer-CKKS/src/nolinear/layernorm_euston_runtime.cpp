@@ -14,8 +14,10 @@
 #include <cstdlib>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace transformer_ckks::nolinear {
@@ -44,22 +46,28 @@ void debug_print_gpu_slots(
         ciphertexts.ciphertexts.empty() || !ciphertexts.ciphertexts.front()) {
         return;
     }
-    const auto components =
-        ckks_matrix::gpu::gpu_download_rlwe_ciphertext(
-            *ciphertexts.ciphertexts.front());
-    const std::vector<std::uint64_t> plain_ntt =
-        runtime_context.decrypt_rlwe_to_ntt_poly(
-            ciphertexts.parms_id, components, ciphertexts.scale);
-    const std::vector<std::complex<double>> decoded =
-        runtime_context.decode_slots_from_ntt_poly(
-            ciphertexts.parms_id, plain_ntt, ciphertexts.scale);
     double max_abs = 0.0;
     double first = 0.0;
-    if (!decoded.empty()) {
-        first = decoded.front().real();
-    }
-    for (const auto& slot : decoded) {
-        max_abs = std::max(max_abs, std::abs(slot.real()));
+    bool saw_first = false;
+    for (const auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            continue;
+        }
+        const auto components =
+            ckks_matrix::gpu::gpu_download_rlwe_ciphertext(*ciphertext);
+        const std::vector<std::uint64_t> plain_ntt =
+            runtime_context.decrypt_rlwe_to_ntt_poly(
+                ciphertexts.parms_id, components, ciphertexts.scale);
+        const std::vector<std::complex<double>> decoded =
+            runtime_context.decode_slots_from_ntt_poly(
+                ciphertexts.parms_id, plain_ntt, ciphertexts.scale);
+        if (!decoded.empty() && !saw_first) {
+            first = decoded.front().real();
+            saw_first = true;
+        }
+        for (const auto& slot : decoded) {
+            max_abs = std::max(max_abs, std::abs(slot.real()));
+        }
     }
     const ckks_matrix::GpuCkksLevelInfo level =
         runtime_context.level_info(ciphertexts.parms_id);
@@ -125,6 +133,60 @@ double effective_variance_magnify(const EustonLayerNormConfig& config) {
     return raw;
 }
 
+HostMatrix unpack_layernorm_slots(
+    const std::vector<std::vector<double>>& decoded,
+    const EustonLayerNormConfig& config);
+
+HostMatrix make_matrix_like(const EustonLayerNormConfig& config,
+                            double value = 0.0) {
+    return HostMatrix(
+        config.hidden_size,
+        std::vector<double>(config.sequence_length, value));
+}
+
+HostMatrix subtract_matrices(const HostMatrix& lhs,
+                             const HostMatrix& rhs,
+                             const EustonLayerNormConfig& config) {
+    HostMatrix out = make_matrix_like(config);
+    for (std::size_t feature = 0; feature < config.hidden_size; ++feature) {
+        for (std::size_t token = 0; token < config.sequence_length; ++token) {
+            out[feature][token] = lhs[feature][token] - rhs[feature][token];
+        }
+    }
+    return out;
+}
+
+HostMatrix decode_layernorm_ciphertexts(
+    const ckks_matrix::GpuCkksBackend& runtime_context,
+    const EustonLayerNormConfig& config,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
+    if (ciphertexts.ciphertexts.empty()) {
+        return {};
+    }
+    std::vector<std::vector<double>> decoded_slots;
+    decoded_slots.reserve(ciphertexts.ciphertexts.size());
+    for (const auto& ciphertext : ciphertexts.ciphertexts) {
+        if (!ciphertext) {
+            throw std::invalid_argument(
+                "LayerNorm diagnostics saw a null ciphertext");
+        }
+        const auto components =
+            ckks_matrix::gpu::gpu_download_rlwe_ciphertext(*ciphertext);
+        const std::vector<std::uint64_t> plain_ntt =
+            runtime_context.decrypt_rlwe_to_ntt_poly(
+                ciphertexts.parms_id, components, ciphertexts.scale);
+        const std::vector<std::complex<double>> decoded =
+            runtime_context.decode_slots_from_ntt_poly(
+                ciphertexts.parms_id, plain_ntt, ciphertexts.scale);
+        std::vector<double> real_slots(decoded.size(), 0.0);
+        for (std::size_t i = 0; i < decoded.size(); ++i) {
+            real_slots[i] = decoded[i].real();
+        }
+        decoded_slots.push_back(std::move(real_slots));
+    }
+    return unpack_layernorm_slots(decoded_slots, config);
+}
+
 void validate_config(const EustonLayerNormConfig& config) {
     if (config.sequence_length != 64 &&
         config.sequence_length != 128 &&
@@ -157,8 +219,22 @@ void validate_config(const EustonLayerNormConfig& config) {
     if (config.variance_magnify <= 0.0 || config.calibration_sum_sq < 0.0 ||
         config.epsilon < 0.0 ||
         config.inverse_bound <= 0.0 ||
-        config.inverse_iters < 0) {
+        config.inverse_iters < 0 ||
+        (config.sqrt_poly_degree != 2 && config.sqrt_poly_degree != 3) ||
+        config.inverse_product_min_gate < 0.0 ||
+        config.inverse_product_min_gate > 1.0) {
         throw std::invalid_argument("invalid Euston LayerNorm approximation parameter");
+    }
+    if (config.sqrt_domain_preferred_min >=
+            config.sqrt_domain_preferred_max ||
+        config.sqrt_domain_hard_min >= config.sqrt_domain_hard_max) {
+        throw std::invalid_argument("invalid LayerNorm sqrt approximation domain");
+    }
+    if (config.enforce_sqrt_domain &&
+        (config.sqrt_domain_hard_min <= -1.0 ||
+         config.sqrt_domain_hard_max <= config.sqrt_domain_hard_min)) {
+        throw std::invalid_argument(
+            "LayerNorm hard sqrt domain must stay inside sqrt(1+x)");
     }
     if (!config.gamma.empty() && config.gamma.size() != config.hidden_size) {
         throw std::invalid_argument("LayerNorm gamma size mismatch");
@@ -186,8 +262,14 @@ void validate_mpc_shares(const linear::MpcMatrixShares& shares,
                           config.sequence_length, "LayerNorm p1");
 }
 
-double sqrt_one_plus_plain_approx(double x) {
-    return 1.0 + 0.5 * x - 0.125 * x * x;
+double sqrt_one_plus_plain_approx(double x,
+                                  const EustonLayerNormConfig& config) {
+    const double x2 = x * x;
+    double result = 1.0 + 0.5 * x - 0.125 * x2;
+    if (config.sqrt_poly_degree >= 3) {
+        result += 0.0625 * x2 * x;
+    }
+    return result;
 }
 
 double inverse_euston_plain_approx(double x,
@@ -348,6 +430,49 @@ void multiply_const_scale_one_gpu_inplace(
         runtime_context, ciphertexts, plain);
 }
 
+void compensate_rescale_to_target_gpu(
+    const ckks_matrix::GpuCkksBackend& runtime_context,
+    ckks_matrix::GpuPackedRlweCiphertexts& rescaled,
+    ckks_matrix::GpuBackendParmsId input_parms_id,
+    double lhs_scale,
+    double rhs_scale,
+    double target_scale) {
+    const auto input_level = runtime_context.level_info(input_parms_id);
+    if (input_level.coeff_moduli.empty()) {
+        throw std::invalid_argument(
+            "LayerNorm rescale compensation saw an empty modulus chain");
+    }
+    const double dropped_modulus =
+        static_cast<double>(input_level.coeff_moduli.back());
+    const double actual_scale = lhs_scale * rhs_scale / dropped_modulus;
+    if (!(actual_scale > 0.0) || !std::isfinite(actual_scale)) {
+        throw std::invalid_argument("invalid LayerNorm rescale actual scale");
+    }
+    const double correction = target_scale / actual_scale;
+    if (std::abs(correction - 1.0) > 1e-12) {
+        multiply_const_scale_one_gpu_inplace(
+            runtime_context, rescaled, correction);
+    }
+    no_seal_eval::set_scale(rescaled, target_scale);
+}
+
+ckks_matrix::GpuPackedRlweCiphertexts multiply_const_to_metadata_scale_gpu(
+    const ckks_matrix::GpuCkksBackend& runtime_context,
+    const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
+    double coefficient,
+    double output_scale) {
+    const double encoded_scalar =
+        coefficient * output_scale / ciphertexts.scale;
+    ckks_matrix::GpuPackedRlweCiphertexts output =
+        no_seal_eval::multiply_plain_ntt(
+            runtime_context, ciphertexts,
+            no_seal_eval::encode_constant_slots(
+                runtime_context, ciphertexts.parms_id,
+                encoded_scalar, 1.0));
+    no_seal_eval::set_scale(output, output_scale);
+    return output;
+}
+
 ckks_matrix::GpuPackedRlweCiphertexts multiply_const_rescale_to_target_gpu(
     const ckks_matrix::GpuCkksBackend& runtime_context,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
@@ -476,35 +601,36 @@ ckks_matrix::GpuPackedRlweCiphertexts sqrt_one_plus_approx_gpu(
     const EustonLayerNormConfig& config,
     const ckks_matrix::GpuPackedRlweCiphertexts& x,
     double target_scale) {
-    if (config.use_euston_scale_metadata_tricks) {
-        auto x2 = no_seal_eval::square_rescale(
+    if (config.use_euston_scale_metadata_tricks &&
+        config.sqrt_poly_degree < 3) {
+        const double sum_scale = 2.0 * x.scale;
+        const auto x2 = no_seal_eval::square_rescale(
             runtime_context, x, evaluation_keys, target_scale, false);
-        no_seal_eval::negate_inplace(runtime_context, x2);
-        const double common_scale = 8.0 * x2.scale;
-        no_seal_eval::set_scale(x2, common_scale);
+        auto x2_term = multiply_const_to_metadata_scale_gpu(
+            runtime_context, x2, -0.125, sum_scale);
 
         auto half_x = no_seal_eval::mod_switch_to(
             runtime_context, x, x2.parms_id);
-        const double half_raw_factor =
-            common_scale / (2.0 * half_x.scale);
-        multiply_const_scale_one_gpu_inplace(
-            runtime_context, half_x, half_raw_factor);
-        const double sum_scale = 2.0 * common_scale;
-        no_seal_eval::set_scale(half_x, sum_scale);
-        multiply_const_scale_one_gpu_inplace(runtime_context, x2, 2.0);
-        no_seal_eval::set_scale(x2, sum_scale);
+        half_x = multiply_const_to_metadata_scale_gpu(
+            runtime_context, half_x, 0.5, sum_scale);
 
         no_seal_eval::add_const_inplace(
             runtime_context, half_x, 1.0, half_x.scale);
-        return no_seal_eval::add(runtime_context, half_x, x2);
+        auto result = no_seal_eval::add(runtime_context, half_x, x2_term);
+        return result;
     }
 
     auto x2 = no_seal_eval::square_rescale(
         runtime_context, x, evaluation_keys, target_scale, true);
-    auto x2_scaled = no_seal_eval::multiply_const_rescale(
-        runtime_context, x2, -1.0 / 8.0, target_scale, target_scale, true);
-    auto half_x = no_seal_eval::multiply_const_rescale(
-        runtime_context, x, 0.5, target_scale, target_scale, true);
+    compensate_rescale_to_target_gpu(
+        runtime_context, x2, x.parms_id, x.scale, x.scale, target_scale);
+    debug_print_gpu_slots(runtime_context, "sqrt_x2", x2);
+    auto x2_scaled = multiply_const_rescale_to_target_gpu(
+        runtime_context, x2, -1.0 / 8.0, target_scale);
+    debug_print_gpu_slots(runtime_context, "sqrt_x2_term", x2_scaled);
+    auto half_x = multiply_const_rescale_to_target_gpu(
+        runtime_context, x, 0.5, target_scale);
+    debug_print_gpu_slots(runtime_context, "sqrt_half_x", half_x);
     half_x = no_seal_eval::mod_switch_to(
         runtime_context, half_x, x2_scaled.parms_id);
     no_seal_eval::set_scale(half_x, target_scale);
@@ -513,6 +639,22 @@ ckks_matrix::GpuPackedRlweCiphertexts sqrt_one_plus_approx_gpu(
     no_seal_eval::set_scale(x2_scaled, half_x.scale);
     half_x = no_seal_eval::add(runtime_context, half_x, x2_scaled);
     no_seal_eval::set_scale(half_x, target_scale);
+    if (config.sqrt_poly_degree >= 3) {
+        auto x3 = no_seal_eval::multiply_rescale(
+            runtime_context, x, x2, evaluation_keys, target_scale, true);
+        compensate_rescale_to_target_gpu(
+            runtime_context, x3, x2.parms_id, x.scale, x2.scale,
+            target_scale);
+        debug_print_gpu_slots(runtime_context, "sqrt_x3", x3);
+        auto x3_scaled = multiply_const_rescale_to_target_gpu(
+            runtime_context, x3, 1.0 / 16.0, target_scale);
+        debug_print_gpu_slots(runtime_context, "sqrt_x3_term", x3_scaled);
+        half_x = no_seal_eval::mod_switch_to(
+            runtime_context, half_x, x3_scaled.parms_id);
+        no_seal_eval::set_scale(half_x, x3_scaled.scale);
+        half_x = no_seal_eval::add(runtime_context, half_x, x3_scaled);
+        no_seal_eval::set_scale(half_x, target_scale);
+    }
     return half_x;
 }
 
@@ -549,11 +691,22 @@ ckks_matrix::GpuPackedRlweCiphertexts sqrt_denominator_gpu(
     }
     no_seal_eval::add_const_inplace(
         runtime_context, normalized, -1.0, normalized.scale);
+    if (metadata_magnify && config.sqrt_poly_degree >= 3) {
+        normalized = multiply_const_rescale_to_target_gpu(
+            runtime_context, normalized, 1.0, target_scale);
+    }
+    debug_print_gpu_slots(runtime_context, "sqrt_input", normalized);
     auto roots = sqrt_one_plus_approx_gpu(
         runtime_context, evaluation_keys, config, normalized, target_scale);
     const double inverse_input_scale =
-        target_scale * config.variance_magnify;
-    if (roots.scale < inverse_input_scale / 4.0) {
+        target_scale *
+        (config.sqrt_poly_degree >= 3
+             ? std::min(variance_magnify, 3.0)
+             : variance_magnify);
+    const double raise_threshold =
+        config.sqrt_poly_degree >= 3 ? inverse_input_scale
+                                     : inverse_input_scale / 4.0;
+    if (roots.scale < raise_threshold) {
         const double raw_factor = inverse_input_scale / roots.scale;
         multiply_const_scale_one_gpu_inplace(
             runtime_context, roots, raw_factor);
@@ -631,6 +784,9 @@ void apply_public_affine_inplace(linear::MpcMatrixShares& shares,
     }
     const std::size_t rows = ckks_matrix::row_count(shares.p0);
     const std::size_t cols = ckks_matrix::col_count(shares.p0);
+    const two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
+    const bool add_public_beta =
+        runtime == nullptr || !runtime->enabled() || runtime->is_alice();
     for (std::size_t feature = 0; feature < rows; ++feature) {
         const double gamma =
             config.gamma.empty() ? 1.0 : config.gamma[feature];
@@ -638,7 +794,8 @@ void apply_public_affine_inplace(linear::MpcMatrixShares& shares,
             config.beta.empty() ? 0.0 : config.beta[feature];
         for (std::size_t token = 0; token < cols; ++token) {
             shares.p0[feature][token] =
-                gamma * shares.p0[feature][token] + beta;
+                gamma * shares.p0[feature][token] +
+                (add_public_beta ? beta : 0.0);
             shares.p1[feature][token] =
                 gamma * shares.p1[feature][token];
         }
@@ -752,28 +909,57 @@ EustonLayerNormResult run_euston_layernorm(
         return result;
     }
     debug_print_gpu_slots(runtime_context, "input", input_ciphertexts);
+    HostMatrix diagnostic_input;
+    if (config.collect_diagnostics) {
+        diagnostic_input = decode_layernorm_ciphertexts(
+            runtime_context, config, input_ciphertexts);
+    }
 
     ckks_matrix::GpuPackedRlweCiphertexts centered_ciphertexts =
         center_columns_gpu(runtime_context, key_bundle.evaluation_keys,
                            config, input_ciphertexts, result.he_center);
     debug_print_gpu_slots(runtime_context, "centered", centered_ciphertexts);
+    if (config.collect_diagnostics) {
+        result.diagnostics.available = true;
+        result.diagnostics.centered = decode_layernorm_ciphertexts(
+            runtime_context, config, centered_ciphertexts);
+        result.diagnostics.mean = subtract_matrices(
+            diagnostic_input, result.diagnostics.centered, config);
+    }
     const ckks_matrix::GpuPackedRlweCiphertexts square_sums =
         square_sum_columns_gpu(runtime_context, key_bundle.evaluation_keys,
                                config, centered_ciphertexts,
                                result.he_square_sum);
     debug_print_gpu_slots(runtime_context, "square_sums", square_sums);
+    if (config.collect_diagnostics) {
+        result.diagnostics.sum_sq = decode_layernorm_ciphertexts(
+            runtime_context, config, square_sums);
+    }
     const ckks_matrix::GpuPackedRlweCiphertexts roots =
         sqrt_denominator_gpu(runtime_context, key_bundle.evaluation_keys,
                              config, square_sums, result.he_sqrt);
     debug_print_gpu_slots(runtime_context, "roots", roots);
+    if (config.collect_diagnostics) {
+        result.diagnostics.sqrt_normalized_sum =
+            decode_layernorm_ciphertexts(runtime_context, config, roots);
+    }
     const ckks_matrix::GpuPackedRlweCiphertexts inverses =
         inverse_denominator_gpu(runtime_context, key_bundle.evaluation_keys,
                                 config, roots, result.he_inverse);
     debug_print_gpu_slots(runtime_context, "inverses", inverses);
+    if (config.collect_diagnostics) {
+        result.diagnostics.inverse_sqrt_normalized_sum =
+            decode_layernorm_ciphertexts(runtime_context, config, inverses);
+    }
     normalize_gpu_inplace(runtime_context, key_bundle.evaluation_keys,
                           config, inverses, centered_ciphertexts,
                           result.he_normalize);
     debug_print_gpu_slots(runtime_context, "normalized", centered_ciphertexts);
+    if (config.collect_diagnostics) {
+        result.diagnostics.normalized_pre_affine =
+            decode_layernorm_ciphertexts(
+                runtime_context, config, centered_ciphertexts);
+    }
 
     {
         transformer_ckks::runtime::ScopedNvtxRange range(
@@ -784,6 +970,9 @@ EustonLayerNormResult run_euston_layernorm(
     }
     apply_public_affine_inplace(result.normalized_mpc, config);
     result.normalized = open_layernorm_shares(result.normalized_mpc);
+    if (config.collect_diagnostics) {
+        result.diagnostics.normalized = result.normalized;
+    }
     result.total_ms = elapsed_ms(total_start);
     return result;
 }
@@ -837,18 +1026,27 @@ linear::HostMatrix reference_euston_layernorm(
     return output;
 }
 
-linear::HostMatrix reference_euston_layernorm_approx(
+EustonLayerNormDiagnostics reference_euston_layernorm_diagnostics(
     const linear::HostMatrix& input_transposed,
     const EustonLayerNormConfig& config) {
     validate_config(config);
     validate_matrix_shape(input_transposed, config.hidden_size,
                           config.sequence_length,
-                          "LayerNorm approximate reference input");
-    HostMatrix output(config.hidden_size,
-                      std::vector<double>(config.sequence_length, 0.0));
+                          "LayerNorm diagnostics reference input");
+    EustonLayerNormDiagnostics diagnostics;
+    diagnostics.available = true;
+    diagnostics.mean = make_matrix_like(config);
+    diagnostics.centered = make_matrix_like(config);
+    diagnostics.sum_sq = make_matrix_like(config);
+    diagnostics.sqrt_normalized_sum = make_matrix_like(config);
+    diagnostics.inverse_sqrt_normalized_sum = make_matrix_like(config);
+    diagnostics.normalized_pre_affine = make_matrix_like(config);
+    diagnostics.normalized = make_matrix_like(config);
+
     const double variance_magnify = effective_variance_magnify(config);
     const double final_factor =
-        std::sqrt(static_cast<double>(config.hidden_size) / variance_magnify);
+        std::sqrt(static_cast<double>(config.hidden_size) /
+                  variance_magnify);
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
         double mean = 0.0;
         for (std::size_t feature = 0; feature < config.hidden_size; ++feature) {
@@ -865,21 +1063,282 @@ linear::HostMatrix reference_euston_layernorm_approx(
         const double normalized_sum =
             (sum_sq + static_cast<double>(config.hidden_size) * config.epsilon) /
                 variance_magnify - 1.0;
-        const double root =
-            sqrt_one_plus_plain_approx(normalized_sum);
-        const double inverse =
-            inverse_euston_plain_approx(root, config);
+        const double root = sqrt_one_plus_plain_approx(normalized_sum, config);
+        const double inverse = inverse_euston_plain_approx(root, config);
+
         for (std::size_t feature = 0; feature < config.hidden_size; ++feature) {
+            const double centered = input_transposed[feature][token] - mean;
+            const double pre_affine = centered * final_factor * inverse;
             const double gamma =
                 config.gamma.empty() ? 1.0 : config.gamma[feature];
             const double beta =
                 config.beta.empty() ? 0.0 : config.beta[feature];
-            output[feature][token] =
-                gamma * (input_transposed[feature][token] - mean) *
-                    final_factor * inverse + beta;
+            diagnostics.mean[feature][token] = mean;
+            diagnostics.centered[feature][token] = centered;
+            diagnostics.sum_sq[feature][token] = sum_sq;
+            diagnostics.sqrt_normalized_sum[feature][token] = root;
+            diagnostics.inverse_sqrt_normalized_sum[feature][token] = inverse;
+            diagnostics.normalized_pre_affine[feature][token] = pre_affine;
+            diagnostics.normalized[feature][token] =
+                gamma * pre_affine + beta;
         }
     }
-    return output;
+    return diagnostics;
+}
+
+linear::HostMatrix reference_euston_layernorm_approx(
+    const linear::HostMatrix& input_transposed,
+    const EustonLayerNormConfig& config) {
+    return reference_euston_layernorm_diagnostics(
+        input_transposed, config).normalized;
+}
+
+EustonLayerNormCalibration calibrate_euston_layernorm(
+    const linear::HostMatrix& input_transposed,
+    const EustonLayerNormConfig& base_config,
+    double max_calibration_sum_sq) {
+    validate_config(base_config);
+    validate_matrix_shape(input_transposed, base_config.hidden_size,
+                          base_config.sequence_length,
+                          "LayerNorm calibration input");
+    if (max_calibration_sum_sq < 0.0) {
+        throw std::invalid_argument(
+            "LayerNorm calibration cap must be non-negative");
+    }
+
+    double min_sum_sq = std::numeric_limits<double>::infinity();
+    double max_sum_sq = 0.0;
+    long double total_sum_sq = 0.0L;
+    std::vector<double> token_sum_sqs;
+    token_sum_sqs.reserve(base_config.sequence_length);
+    for (std::size_t token = 0; token < base_config.sequence_length; ++token) {
+        double mean = 0.0;
+        for (std::size_t feature = 0; feature < base_config.hidden_size;
+             ++feature) {
+            mean += input_transposed[feature][token];
+        }
+        mean /= static_cast<double>(base_config.hidden_size);
+
+        double sum_sq = 0.0;
+        for (std::size_t feature = 0; feature < base_config.hidden_size;
+             ++feature) {
+            const double centered = input_transposed[feature][token] - mean;
+            sum_sq += centered * centered;
+        }
+        min_sum_sq = std::min(min_sum_sq, sum_sq);
+        max_sum_sq = std::max(max_sum_sq, sum_sq);
+        total_sum_sq += sum_sq;
+        token_sum_sqs.push_back(sum_sq);
+    }
+    const double avg_sum_sq = static_cast<double>(
+        total_sum_sq /
+        static_cast<long double>(base_config.sequence_length));
+    const double epsilon_sum =
+        static_cast<double>(base_config.hidden_size) * base_config.epsilon;
+
+    std::vector<double> candidate_magnifies;
+    auto add_candidate_magnify = [&](double value) {
+        if (value <= 0.0 || !std::isfinite(value)) {
+            return;
+        }
+        if (max_calibration_sum_sq > 0.0 &&
+            value > max_calibration_sum_sq) {
+            return;
+        }
+        candidate_magnifies.push_back(value);
+    };
+    if (base_config.use_euston_scale_metadata_tricks) {
+        const double upper = std::max({
+            64.0, max_sum_sq * 2.0, avg_sum_sq * 4.0,
+            base_config.variance_magnify});
+        for (double value = 64.0; value <= upper * 1.0001; value *= 2.0) {
+            add_candidate_magnify(value);
+        }
+    } else {
+        add_candidate_magnify(min_sum_sq);
+        add_candidate_magnify(avg_sum_sq);
+        add_candidate_magnify(max_sum_sq);
+        add_candidate_magnify(base_config.variance_magnify);
+    }
+    add_candidate_magnify(effective_variance_magnify(base_config));
+    add_candidate_magnify(avg_sum_sq);
+    add_candidate_magnify(max_sum_sq);
+    auto add_domain_targets = [&](double low, double high) {
+        if (low <= -1.0 || high <= low) {
+            return;
+        }
+        add_candidate_magnify((max_sum_sq + epsilon_sum) / (1.0 + high));
+        add_candidate_magnify((min_sum_sq + epsilon_sum) / (1.0 + low));
+        add_candidate_magnify((avg_sum_sq + epsilon_sum) / 1.0);
+        add_candidate_magnify(
+            std::sqrt((max_sum_sq + epsilon_sum) *
+                      (min_sum_sq + epsilon_sum) /
+                      ((1.0 + high) * (1.0 + low))));
+    };
+    add_domain_targets(base_config.sqrt_domain_preferred_min,
+                       base_config.sqrt_domain_preferred_max);
+    add_domain_targets(base_config.sqrt_domain_hard_min,
+                       base_config.sqrt_domain_hard_max);
+    if (candidate_magnifies.empty()) {
+        add_candidate_magnify(
+            max_calibration_sum_sq > 0.0
+                ? max_calibration_sum_sq
+                : std::max(avg_sum_sq, base_config.variance_magnify));
+    }
+    std::sort(candidate_magnifies.begin(), candidate_magnifies.end());
+    candidate_magnifies.erase(
+        std::unique(candidate_magnifies.begin(), candidate_magnifies.end()),
+        candidate_magnifies.end());
+
+    std::vector<double> candidate_inverse_bounds{
+        1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0};
+    candidate_inverse_bounds.push_back(base_config.inverse_bound);
+    std::sort(candidate_inverse_bounds.begin(),
+              candidate_inverse_bounds.end());
+    candidate_inverse_bounds.erase(
+        std::unique(candidate_inverse_bounds.begin(),
+                    candidate_inverse_bounds.end()),
+        candidate_inverse_bounds.end());
+
+    const HostMatrix exact =
+        reference_euston_layernorm(input_transposed, base_config);
+    EustonLayerNormCalibration best;
+    best.sum_sq_min = min_sum_sq;
+    best.sum_sq_avg = avg_sum_sq;
+    best.sum_sq_max = max_sum_sq;
+    best.inverse_iters = base_config.inverse_iters;
+    double best_objective = std::numeric_limits<double>::infinity();
+
+    for (double magnify : candidate_magnifies) {
+        for (double inverse_bound : candidate_inverse_bounds) {
+            EustonLayerNormConfig candidate = base_config;
+            candidate.calibration_sum_sq = magnify;
+            candidate.variance_magnify = magnify;
+            candidate.inverse_bound = inverse_bound;
+            const double effective_magnify =
+                effective_variance_magnify(candidate);
+            const double domain_min =
+                (min_sum_sq + epsilon_sum) / effective_magnify - 1.0;
+            const double domain_max =
+                (max_sum_sq + epsilon_sum) / effective_magnify - 1.0;
+            const double sqrt_input_min = domain_min + 1.0;
+            const double sqrt_input_max = domain_max + 1.0;
+            const bool in_preferred_domain =
+                domain_min >= candidate.sqrt_domain_preferred_min &&
+                domain_max <= candidate.sqrt_domain_preferred_max;
+            const bool in_hard_domain =
+                domain_min >= candidate.sqrt_domain_hard_min &&
+                domain_max <= candidate.sqrt_domain_hard_max;
+            if (candidate.enforce_sqrt_domain && !in_hard_domain) {
+                continue;
+            }
+            if (sqrt_input_min <= 0.0 || sqrt_input_max >= 2.0) {
+                continue;
+            }
+            double inverse_product_min =
+                std::numeric_limits<double>::infinity();
+            double inverse_product_max = 0.0;
+            long double sqrt_center_sum = 0.0L;
+            bool inverse_quality_ok = true;
+            for (const double sum_sq : token_sum_sqs) {
+                const double sqrt_input =
+                    (sum_sq + epsilon_sum) / effective_magnify;
+                const double centered_input = sqrt_input - 1.0;
+                const double root =
+                    sqrt_one_plus_plain_approx(centered_input, candidate);
+                const double inverse =
+                    inverse_euston_plain_approx(root, candidate);
+                const double product = root * inverse;
+                if (!std::isfinite(root) || !std::isfinite(inverse) ||
+                    !std::isfinite(product) || root <= 0.0 ||
+                    root >= candidate.inverse_bound * 2.0 ||
+                    product < candidate.inverse_product_min_gate) {
+                    inverse_quality_ok = false;
+                    break;
+                }
+                inverse_product_min =
+                    std::min(inverse_product_min, product);
+                inverse_product_max =
+                    std::max(inverse_product_max, product);
+                sqrt_center_sum +=
+                    static_cast<long double>(centered_input) * centered_input;
+            }
+            if (!inverse_quality_ok) {
+                continue;
+            }
+            const double sqrt_center_mse = static_cast<double>(
+                sqrt_center_sum /
+                static_cast<long double>(token_sum_sqs.size()));
+            const EustonLayerNormDiagnostics approx_diag =
+                reference_euston_layernorm_diagnostics(
+                    input_transposed, candidate);
+            const HostMatrix& approx = approx_diag.normalized;
+
+            long double squared = 0.0L;
+            double max_abs_error = 0.0;
+            std::size_t count = 0;
+            bool finite = true;
+            for (std::size_t feature = 0;
+                 feature < candidate.hidden_size; ++feature) {
+                for (std::size_t token = 0;
+                     token < candidate.sequence_length; ++token) {
+                    const double actual = approx[feature][token];
+                    const double expected = exact[feature][token];
+                    if (!std::isfinite(actual)) {
+                        finite = false;
+                        break;
+                    }
+                    const double diff = actual - expected;
+                    squared += static_cast<long double>(diff) * diff;
+                    max_abs_error =
+                        std::max(max_abs_error, std::abs(diff));
+                    ++count;
+                }
+                if (!finite) {
+                    break;
+                }
+            }
+            if (!finite || count == 0) {
+                continue;
+            }
+            const double mse = static_cast<double>(
+                squared / static_cast<long double>(count));
+            const double preferred_penalty = in_preferred_domain ? 0.0 : 1.0;
+            const double inverse_product_low =
+                std::max(0.0, 1.0 - inverse_product_min);
+            const double inverse_product_high =
+                std::max(0.0, inverse_product_max - 1.0);
+            const double objective =
+                mse + 1.0e-6 * max_abs_error * max_abs_error +
+                1.0e-3 * sqrt_center_mse +
+                1.0e-2 * (inverse_product_low * inverse_product_low +
+                           inverse_product_high * inverse_product_high) +
+                preferred_penalty;
+            if (objective < best_objective) {
+                best_objective = objective;
+                best.calibration_sum_sq = magnify;
+                best.effective_variance_magnify =
+                    effective_magnify;
+                best.inverse_bound = inverse_bound;
+                best.inverse_iters = candidate.inverse_iters;
+                best.approx_mse = mse;
+                best.approx_max_abs_error = max_abs_error;
+                best.sqrt_domain_min = domain_min;
+                best.sqrt_domain_max = domain_max;
+                best.sqrt_input_min = sqrt_input_min;
+                best.sqrt_input_max = sqrt_input_max;
+                best.inverse_product_min = inverse_product_min;
+                best.inverse_product_max = inverse_product_max;
+                best.sqrt_domain_preferred = in_preferred_domain;
+            }
+        }
+    }
+
+    if (!std::isfinite(best_objective)) {
+        throw std::runtime_error(
+            "LayerNorm calibration failed to find finite parameters");
+    }
+    return best;
 }
 
 }  // namespace transformer_ckks::nolinear

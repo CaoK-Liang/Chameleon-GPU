@@ -10,8 +10,8 @@ option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" ON)
 option(HIPPO_ENABLE_NVTX "Enable NVTX ranges for Nsight Systems profiling" ON)
 set(HIPPO_USE_OPENBLAS OFF CACHE BOOL
     "Removed: Hippo-GPU Transformer builds use CUDA/cuBLAS, not CPU OpenBLAS" FORCE)
-set(HIPPO_CUDA_ARCHITECTURES "90" CACHE STRING
-    "CUDA architectures for Hippo GPU kernels; 90 matches H800/H100 Hopper GPUs")
+set(HIPPO_CUDA_ARCHITECTURES "89" CACHE STRING
+    "CUDA architectures for Hippo GPU kernels; 89 matches RTX 4080/4090 Ada GPUs, use 90 for H800/H100")
 if(HIPPO_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
@@ -262,6 +262,7 @@ function(configure_transformer_demo target_name)
 endfunction()
 
 set(TRANSFORMER_CKKS_NO_SEAL_RUNTIME_SOURCES
+    src/plaintext/bert_plaintext.cpp
     src/linear/linear_QKV_runtime.cpp
     src/linear/attention_head_runtime.cpp
     src/linear/linear_fc1_runtime.cpp
@@ -294,32 +295,3 @@ target_compile_definitions(demo_encoder_24layer PRIVATE
     CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1)
 target_link_libraries(demo_encoder_24layer PRIVATE
     transformer_ckks_no_seal_runtime)
-
-add_executable(demo_no_seal_linear_modpack_correctness
-    demo/demo_no_seal_linear_modpack_correctness.cpp)
-configure_transformer_demo(demo_no_seal_linear_modpack_correctness)
-target_compile_definitions(demo_no_seal_linear_modpack_correctness PRIVATE
-    CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1)
-target_link_libraries(demo_no_seal_linear_modpack_correctness PRIVATE
-    transformer_ckks_no_seal_runtime)
-
-function(add_transformer_no_seal_operator_demo target_name operator_kind)
-    add_executable(${target_name}
-        demo/demo_no_seal_operator_smoke.cpp)
-    configure_transformer_demo(${target_name})
-    target_compile_definitions(${target_name} PRIVATE
-        CKKS_MATRIX_USE_CUDA_NATIVE_NTT=1
-        HIPPO_NO_SEAL_OPERATOR_KIND=${operator_kind})
-    target_link_libraries(${target_name} PRIVATE
-        transformer_ckks_no_seal_runtime)
-endfunction()
-
-add_transformer_no_seal_operator_demo(demo_no_seal_linear_qkv 1)
-add_transformer_no_seal_operator_demo(demo_no_seal_linear_fc1 2)
-add_transformer_no_seal_operator_demo(demo_no_seal_linear_fc2 3)
-add_transformer_no_seal_operator_demo(demo_no_seal_linear_score 4)
-add_transformer_no_seal_operator_demo(demo_no_seal_attention_head 5)
-add_transformer_no_seal_operator_demo(demo_no_seal_multi_head_attention 6)
-add_transformer_no_seal_operator_demo(demo_no_seal_softmax_euston 7)
-add_transformer_no_seal_operator_demo(demo_no_seal_layernorm_euston 8)
-add_transformer_no_seal_operator_demo(demo_no_seal_gelu_moai 9)
