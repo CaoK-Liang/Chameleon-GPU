@@ -7,8 +7,8 @@
 #include <string>
 #include <utility>
 
-#if HIPPO_ENABLE_NVTX
-#if HIPPO_NVTX_USE_LEGACY
+#if CHAMELEON_ENABLE_NVTX
+#if CHAMELEON_NVTX_USE_LEGACY
 #define NVTX_SUPPRESS_V2_DEPRECATION_WARNING
 #include <nvToolsExt.h>
 #else
@@ -19,9 +19,9 @@
 namespace transformer_ckks::runtime {
 
 inline bool nvtx_ranges_enabled() {
-#if HIPPO_ENABLE_NVTX
+#if CHAMELEON_ENABLE_NVTX
     static const bool enabled = [] {
-        const char* value = std::getenv("HIPPO_NVTX");
+        const char* value = std::getenv("CHAMELEON_NVTX");
         if (value == nullptr) {
             return true;
         }
@@ -53,7 +53,7 @@ public:
     ScopedNvtxRange& operator=(const ScopedNvtxRange&) = delete;
 
     ~ScopedNvtxRange() {
-#if HIPPO_ENABLE_NVTX
+#if CHAMELEON_ENABLE_NVTX
         if (active_) {
             nvtxRangePop();
         }
@@ -62,7 +62,7 @@ public:
 
 private:
     void push(const char* name) {
-#if HIPPO_ENABLE_NVTX
+#if CHAMELEON_ENABLE_NVTX
         if (nvtx_ranges_enabled()) {
             nvtxRangePushA(name);
             active_ = true;

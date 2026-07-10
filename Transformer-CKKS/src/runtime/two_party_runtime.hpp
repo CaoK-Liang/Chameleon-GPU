@@ -376,7 +376,7 @@ public:
         return peer;
     }
 
-    linear::MpcMatrixShares reconstruct_matrix_shares_for_compat(
+    linear::MpcMatrixShares reconstruct_matrix_shares_for_validation(
         const linear::MpcMatrixShares& local_only,
         const char* label) {
         if (!enabled()) {
@@ -399,14 +399,14 @@ public:
         }
         if (!config_.quiet) {
             std::cout << "[2PC] " << party_name(config_.party)
-                      << " reconstructed compatibility shares for " << label
+                      << " reconstructed validation shares for " << label
                       << ", wire_delta=" << (comm_bytes() - before)
                       << " bytes\n";
         }
         return full;
     }
 
-    linear::MpcScoreShares reconstruct_score_shares_for_compat(
+    linear::MpcScoreShares reconstruct_score_shares_for_validation(
         const linear::MpcScoreShares& local_only,
         const char* label) {
         if (!enabled()) {
@@ -425,7 +425,7 @@ public:
         }
         if (!config_.quiet) {
             std::cout << "[2PC] " << party_name(config_.party)
-                      << " reconstructed compatibility score shares for " << label
+                      << " reconstructed validation score shares for " << label
                       << ", wire_delta=" << (comm_bytes() - before)
                       << " bytes\n";
         }

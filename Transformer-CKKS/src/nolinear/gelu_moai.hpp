@@ -55,7 +55,7 @@ struct MoaiGeluResult {
 
 MoaiGeluConfig bert_large_128_moai_gelu_config();
 MoaiGeluConfig bert_large_256_moai_gelu_config();
-MoaiGeluConfig bert_base_64_moai_gelu_config();
+MoaiGeluConfig gpt2_64_moai_gelu_config();
 MoaiGeluConfig bert_base_128_moai_gelu_config();
 
 using MoaiGeluRuntimeContext = ckks_matrix::GpuCkksBackend;

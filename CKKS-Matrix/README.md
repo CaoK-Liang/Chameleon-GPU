@@ -1,6 +1,6 @@
 # CKKS-Matrix GPU Runtime
 
-`CKKS-Matrix` contains the low-level Hippo-GPU CKKS/RLWE/MLWE runtime used by
+`CKKS-Matrix` contains the low-level Chameleon-GPU CKKS/RLWE/MLWE runtime used by
 the final Transformer encoder build.
 
 The final project build is driven from the repository root and primarily builds
@@ -9,7 +9,7 @@ the implementation library for:
 
 - Phantom-backed CKKS runtime adapters.
 - GPU coefficient-RLWE and slot-RLWE containers.
-- Hippo CUDA PP-MM, ModPack, raw-RLWE, SinC, and share bridge kernels.
+- Chameleon CUDA PP-MM, ModPack, raw-RLWE, SinC, and share bridge kernels.
 - CUDA/cuBLAS/cuBLASLt matrix paths.
 
 The final default path does not require SEAL, HEXL, OpenBLAS, generic BLAS, or

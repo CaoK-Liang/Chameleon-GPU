@@ -105,7 +105,7 @@ inline int f2r_output_bits_for_scale(
 inline int gpu_coeff_f2r_share_integer_bits() {
     constexpr int kDefaultShareIntegerBits = 20;
     const char* value =
-        std::getenv("HIPPO_GPU_COEFF_F2R_SHARE_INTEGER_BITS");
+        std::getenv("CHAMELEON_GPU_COEFF_F2R_SHARE_INTEGER_BITS");
     if (value == nullptr || *value == '\0') {
         return kDefaultShareIntegerBits;
     }
@@ -113,7 +113,7 @@ inline int gpu_coeff_f2r_share_integer_bits() {
     const long parsed = std::strtol(value, &end, 10);
     if (end == value || *end != '\0' || parsed < 1 || parsed > 22) {
         throw std::invalid_argument(
-            "HIPPO_GPU_COEFF_F2R_SHARE_INTEGER_BITS must be in [1,22]");
+            "CHAMELEON_GPU_COEFF_F2R_SHARE_INTEGER_BITS must be in [1,22]");
     }
     return static_cast<int>(parsed);
 }
@@ -168,7 +168,7 @@ struct RawRlweCiphertext {
 };
 
 constexpr std::uint64_t kRawRlweCompactBatchMagic =
-    0x484950504f435054ULL;  // "HIPPOCPT"
+    0x4348414d524c5745ULL;  // "CHAMRLWE"
 
 template <typename T>
 inline void append_trivial(std::vector<std::uint8_t>& out, const T& value) {

@@ -34,7 +34,7 @@ double elapsed_ms(const Clock::time_point& start) {
 }
 
 bool debug_no_seal_gelu_enabled() {
-    const char* value = std::getenv("HIPPO_DEBUG_GELU_NO_SEAL");
+    const char* value = std::getenv("CHAMELEON_DEBUG_GELU_NO_SEAL");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -183,7 +183,8 @@ void validate_runtime_context_matches_config(
         throw std::invalid_argument(
             "MOAI GELU GPU runtime poly_modulus_degree mismatch");
     }
-    if (level.coeff_moduli.size() != config.coeff_modulus_bits.size()) {
+    if (config.coeff_modulus_bits.size() < 2 ||
+        level.coeff_moduli.size() + 1 != config.coeff_modulus_bits.size()) {
         throw std::invalid_argument(
             "MOAI GELU GPU runtime modulus count mismatch");
     }
@@ -196,7 +197,7 @@ void validate_runtime_context_matches_config(
     }
     if (!runtime_context.has_secret_key()) {
         throw std::invalid_argument(
-            "MOAI GELU no-SEAL runtime needs a Hippo-owned secret key");
+            "MOAI GELU no-SEAL runtime needs a Chameleon-owned secret key");
     }
 }
 
@@ -624,7 +625,7 @@ MoaiGeluConfig bert_large_256_moai_gelu_config() {
     return config;
 }
 
-MoaiGeluConfig bert_base_64_moai_gelu_config() {
+MoaiGeluConfig gpt2_64_moai_gelu_config() {
     MoaiGeluConfig config;
     config.sequence_length = 64;
     config.intermediate_size = 3072;

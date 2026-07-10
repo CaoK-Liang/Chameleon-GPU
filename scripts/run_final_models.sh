@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HIPPO_ROOT="${HIPPO_ROOT:-/root/Hippo-GPU-main}"
-BUILD_DIR="${BUILD_DIR:-$HIPPO_ROOT/Transformer-CKKS/build-final}"
+CHAMELEON_ROOT="${CHAMELEON_ROOT:-/root/Chameleon-GPU}"
+BUILD_DIR="${BUILD_DIR:-$CHAMELEON_ROOT/Transformer-CKKS/build-final}"
 DEMO="$BUILD_DIR/demo_encoder_24layer"
 LOG_DIR="${LOG_DIR:-$BUILD_DIR/final_runs}"
 HE_THREADS="${HE_THREADS:-64}"
 MPC_THREADS="${MPC_THREADS:-32}"
+LAYERS_MODE="${LAYERS_MODE:-full}"
 
 if [[ ! -x "$DEMO" ]]; then
   echo "Missing executable: $DEMO" >&2
@@ -21,6 +22,9 @@ run_case() {
   local seq="$2"
   local layers="$3"
   local log_name="$4"
+  if [[ "${LAYERS_MODE}" == "smoke" ]]; then
+    layers=1
+  fi
   local log_path="$LOG_DIR/$log_name"
 
   echo "Running $model seq=$seq layers=$layers"
@@ -35,6 +39,6 @@ run_case() {
   grep -E 'total\(measured\)|encoder_24layer_total_MSE_vs_plain_reference' "$log_path"
 }
 
-run_case bert-base 64 12 bert_base_64_layers12.log
-run_case bert-base 128 12 bert_base_128_layers12.log
-run_case bert-large 128 24 bert_large_128_layers24.log
+run_case gpt2 64 12 gpt2_64.log
+run_case bert-base 128 12 bert_base_128.log
+run_case bert-large 128 24 bert_large_128.log

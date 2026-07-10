@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Hugging Face BERT front/back plaintext tensors for Hippo-GPU.
+"""Export Hugging Face BERT front/back plaintext tensors for Chameleon-GPU.
 
 This script intentionally avoids depending on transformers. It downloads or
 reads a PyTorch BERT checkpoint, tokenizes English text with a small WordPiece
@@ -287,7 +287,7 @@ def export(args: argparse.Namespace) -> None:
     write_f32(out_dir / "reference_pooler_from_embedding.f32.bin", pooled)
 
     manifest = {
-        "format": "hippo_bert_plaintext_v1",
+        "format": "chameleon_bert_plaintext_v1",
         "source_model_dir": str(model_dir),
         "sequence_length": seq,
         "hidden_size": hidden,

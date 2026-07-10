@@ -3,7 +3,7 @@
 #include "linear/no_seal_sinc_runtime.hpp"
 #include "matrix.hpp"
 #include "modular_arith.hpp"
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
 #include "phantom_gpu_ckks_backend.hpp"
 #endif
 #include "runtime/gpu_coefficient_bridge.hpp"
@@ -59,29 +59,29 @@ bool env_enabled_or_default(const char* name, bool default_value) {
 }
 
 bool batch_cmt_native_galois_enabled() {
-    return env_enabled_or_default("HIPPO_BATCH_CMT_NATIVE_GALOIS", false);
+    return env_enabled_or_default("CHAMELEON_BATCH_CMT_NATIVE_GALOIS", false);
 }
 
 bool batch_cmt_many_galois_enabled() {
-    return env_enabled_or_default("HIPPO_BATCH_CMT_MANY_GALOIS", false);
+    return env_enabled_or_default("CHAMELEON_BATCH_CMT_MANY_GALOIS", false);
 }
 
 bool cmt_batched_independent_galois_enabled() {
-    return env_enabled_or_default("HIPPO_CMT_HOISTED_GALOIS", false);
+    return env_enabled_or_default("CHAMELEON_CMT_HOISTED_GALOIS", false);
 }
 
 bool cmt_rk_direct_enabled() {
-    return env_enabled_or_default("HIPPO_CMT_RK_DIRECT", true);
+    return env_enabled_or_default("CHAMELEON_CMT_RK_DIRECT", true);
 }
 
 bool cmt_rk_batch_keys_enabled() {
-    return env_enabled_or_default("HIPPO_CMT_RK_BATCH_KEYS", true);
+    return env_enabled_or_default("CHAMELEON_CMT_RK_BATCH_KEYS", true);
 }
 
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
 const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*
 phantom_linear_backend_or_null(const ckks_matrix::GpuCkksBackend& backend) {
-    if (!env_enabled_or_default("HIPPO_PHANTOM_EVALUATOR", true)) {
+    if (!env_enabled_or_default("CHAMELEON_PHANTOM_EVALUATOR", true)) {
         return nullptr;
     }
     return dynamic_cast<
@@ -235,7 +235,8 @@ void validate_runtime_context_matches_config(
         throw std::invalid_argument(
             "linear_score GPU runtime poly_modulus_degree mismatch");
     }
-    if (level.coeff_moduli.size() != config.coeff_modulus_bits.size()) {
+    if (config.coeff_modulus_bits.size() < 2 ||
+        level.coeff_moduli.size() + 1 != config.coeff_modulus_bits.size()) {
         throw std::invalid_argument(
             "linear_score GPU runtime modulus count mismatch");
     }
@@ -248,7 +249,7 @@ void validate_runtime_context_matches_config(
     }
     if (!runtime_context.has_secret_key()) {
         throw std::invalid_argument(
-            "linear_score no-SEAL runtime needs a Hippo-owned secret key");
+            "linear_score no-SEAL runtime needs a Chameleon-owned secret key");
     }
 }
 
@@ -471,7 +472,7 @@ std::size_t normalized_sinc_column_threads(
 }
 
 int sinc_to_mpc_column_threads() {
-    const char* env = std::getenv("HIPPO_SINC_TO_MPC_COLUMN_THREADS");
+    const char* env = std::getenv("CHAMELEON_SINC_TO_MPC_COLUMN_THREADS");
     if (env != nullptr && *env != '\0') {
         char* end = nullptr;
         const long parsed = std::strtol(env, &end, 10);
@@ -631,10 +632,10 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
             runtime_context, parms_id, p1_blocks, matrix_dim, scale,
             precompute, column_threads, "SinC encryption p1");
 
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (runtime == nullptr &&
         env_enabled_or_default(
-            "HIPPO_SINC_PHANTOM_BATCH_ENCRYPT_ZERO", true)) {
+            "CHAMELEON_SINC_PHANTOM_BATCH_ENCRYPT_ZERO", true)) {
         if (const auto* phantom_backend =
                 phantom_linear_backend_or_null(runtime_context);
             phantom_backend != nullptr) {
@@ -1719,7 +1720,7 @@ ckks_matrix::GpuPackedRlweCiphertexts add_no_seal_gpu_rlwe_ciphertexts(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_linear_backend_or_null(backend)) {
         return phantom_backend->add_ciphertexts(lhs, rhs);
     }
@@ -1865,7 +1866,7 @@ ckks_matrix::GpuPackedRlweCiphertexts sub_no_seal_gpu_rlwe_ciphertexts(
 	    const ckks_matrix::GpuPackedRlweCiphertexts& input,
 	    std::size_t subring_degree,
 	    int sign) {
-	    if (!env_enabled_or_default("HIPPO_CMT_ITERATIVE_TWEAK", true)) {
+	    if (!env_enabled_or_default("CHAMELEON_CMT_ITERATIVE_TWEAK", true)) {
 	        return tweak_subring_coeff_gpu_recursive(
 	            backend, input, subring_degree, sign);
 	    }
@@ -2221,7 +2222,7 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     std::uint32_t galois_elt,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     const auto* phantom_backend = phantom_linear_backend_or_null(backend);
     if (!batch_cmt_native_galois_enabled() &&
         phantom_backend != nullptr &&
@@ -2297,7 +2298,7 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
         native_galois_owned_inputs.reserve(dim - 1);
         native_galois_input_ptrs.reserve(dim - 1);
     }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     const auto* phantom_backend =
         !use_native_batched_galois &&
                 batch_cmt_many_galois_enabled() &&
@@ -2351,7 +2352,7 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
                 native_galois_owned_inputs.push_back(std::move(input));
                 continue;
             }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
             if (use_phantom_many_galois) {
                 batched_galois_targets.push_back(t);
                 batched_galois_elts.push_back(
@@ -2393,7 +2394,7 @@ ckks_matrix::GpuPackedRlweCiphertexts apply_galois_gpu_rlwe_ciphertexts(
         }
     }
 
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (use_phantom_many_galois &&
         !batched_galois_inputs.ciphertexts.empty()) {
         ckks_matrix::GpuPackedRlweCiphertexts batched_galois_outputs =
@@ -2682,7 +2683,7 @@ std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> relinearize_d3_gpu(
     }
 
     ckks_matrix::GpuPackedRlweCiphertexts relined;
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_linear_backend_or_null(backend);
         phantom_backend != nullptr &&
         phantom_backend->has_phantom_evaluation_keys()) {
@@ -2718,7 +2719,7 @@ std::pair<NoSealGpuRkMatrix, NoSealGpuRkMatrix> relinearize_d3_gpu(
 ckks_matrix::GpuPackedRlweCiphertexts rescale_gpu_rlwe_ciphertexts_to_next(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_linear_backend_or_null(backend)) {
         return phantom_backend->rescale_ciphertexts_to_next(ciphertexts);
     }
@@ -2928,7 +2929,7 @@ LinearScoreConfig bert_large_256_score_config() {
     return config;
 }
 
-LinearScoreConfig bert_base_64_score_config() {
+LinearScoreConfig gpt2_64_score_config() {
     LinearScoreConfig config;
     config.sequence_length = 64;
     config.hidden_size = kBertBaseHiddenSize;
@@ -2941,7 +2942,7 @@ LinearScoreConfig bert_base_64_score_config() {
 }
 
 LinearScoreConfig bert_base_128_score_config() {
-    LinearScoreConfig config = bert_base_64_score_config();
+    LinearScoreConfig config = gpt2_64_score_config();
     config.sequence_length = 128;
     return config;
 }

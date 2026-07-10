@@ -67,7 +67,7 @@ inline GpuLinearInputState prepare_gpu_linear_input(
     }
     {
         transformer_ckks::runtime::ScopedNvtxRange range(
-            "Hippo GPU MLWE.RLWE-to-MLWE");
+            "Chameleon GPU MLWE.RLWE-to-MLWE");
         state.input_mlwe = ckks_matrix::decompose_gpu_rlwe_to_mlwe_timed(
             runtime_context, state.input_rlwe, decomp_shape,
             rows_per_ciphertext, &state.decomp);
@@ -86,7 +86,7 @@ inline GpuLinearProjectionResult run_gpu_linear_projection_from_mlwe(
     const HostMatrix& weight_transposed,
     const ckks_matrix::MatmulShape& shape,
     std::size_t rows_per_ciphertext,
-    const std::vector<ckks_matrix::HippoGpuModPackSwitchingKey>&
+    const std::vector<ckks_matrix::ChameleonGpuModPackSwitchingKey>&
         modpack_switching_keys,
     bool branch_openmp,
     std::uint64_t mask_seed,
@@ -101,14 +101,14 @@ inline GpuLinearProjectionResult run_gpu_linear_projection_from_mlwe(
     ckks_matrix::GpuMlweMatrixCiphertext product_mlwe;
     {
         transformer_ckks::runtime::ScopedNvtxRange range(
-            "Hippo GPU MLWE.PT-CT/UA");
+            "Chameleon GPU MLWE.PT-CT/UA");
         product_mlwe = ckks_matrix::multiply_plain_mlwe_matrix_timed(
             runtime_context, input_mlwe, weight_transposed, shape,
             rows_per_ciphertext, branch_openmp, plain_cache, &result.ptct);
     }
     {
         transformer_ckks::runtime::ScopedNvtxRange range(
-            "Hippo GPU MLWE.ModPack");
+            "Chameleon GPU MLWE.ModPack");
         result.output_gpu_coeff_rlwe = ckks_matrix::pack_mlwe_to_gpu_rlwe_timed(
             runtime_context, product_mlwe, modpack_switching_keys,
             rows_per_ciphertext, branch_openmp, &result.ptct);

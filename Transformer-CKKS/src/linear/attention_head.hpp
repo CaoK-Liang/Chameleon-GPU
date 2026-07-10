@@ -54,7 +54,7 @@ struct AttentionHeadResult {
 
 AttentionHeadConfig bert_large_128_attention_head_config();
 AttentionHeadConfig bert_large_256_attention_head_config();
-AttentionHeadConfig bert_base_64_attention_head_config();
+AttentionHeadConfig gpt2_64_attention_head_config();
 AttentionHeadConfig bert_base_128_attention_head_config();
 
 std::vector<std::uint32_t> attention_head_galois_elts(

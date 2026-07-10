@@ -17,6 +17,231 @@ namespace {
 
 namespace plaintext = transformer_ckks::plaintext;
 
+enum class RlweWireFraming {
+    kIndividual,
+    kCompactBatch,
+};
+
+enum class RlweWireSender {
+    kAlice,
+    kBob,
+};
+
+std::uint64_t checked_wire_product(std::uint64_t lhs,
+                                   std::uint64_t rhs,
+                                   const char* label) {
+    if (rhs != 0 && lhs > std::numeric_limits<std::uint64_t>::max() / rhs) {
+        throw std::overflow_error(std::string(label) + " wire-size overflow");
+    }
+    return lhs * rhs;
+}
+
+std::uint64_t expected_rlwe_wire_bytes(
+    std::size_t poly_modulus_degree,
+    std::size_t wire_ciphertext_count,
+    std::size_t component_count,
+    std::size_t active_towers,
+    RlweWireFraming framing,
+    std::size_t batch_count) {
+    if (poly_modulus_degree == 0 || wire_ciphertext_count == 0 ||
+        component_count == 0 || active_towers == 0 || batch_count == 0) {
+        throw std::invalid_argument("RLWE wire parity shape must be non-zero");
+    }
+    const std::uint64_t words_per_ciphertext = checked_wire_product(
+        checked_wire_product(component_count, poly_modulus_degree,
+                             "RLWE component/degree"),
+        active_towers, "RLWE tower");
+    const std::uint64_t payload_per_ciphertext = checked_wire_product(
+        words_per_ciphertext, sizeof(std::uint64_t), "RLWE payload");
+
+    if (framing == RlweWireFraming::kIndividual) {
+        if (batch_count != 1) {
+            throw std::invalid_argument(
+                "individual RLWE wire framing requires batch_count=1");
+        }
+        const std::uint64_t header_per_ciphertext =
+            sizeof(std::uint64_t) +
+            sizeof(ckks_matrix::GpuBackendParmsId) + sizeof(double) +
+            3 * sizeof(std::uint64_t);
+        return checked_wire_product(
+            wire_ciphertext_count,
+            header_per_ciphertext + payload_per_ciphertext,
+            "individual RLWE batch");
+    }
+
+    if (wire_ciphertext_count % batch_count != 0) {
+        throw std::invalid_argument(
+            "compact RLWE wire ciphertext count is not batch aligned");
+    }
+    const std::uint64_t ciphertexts_per_batch =
+        wire_ciphertext_count / batch_count;
+    const std::uint64_t compact_header =
+        sizeof(std::uint64_t) +  // send_bytes length prefix
+        sizeof(std::uint64_t) +  // compact-batch magic
+        sizeof(std::uint64_t) +  // ciphertext count
+        sizeof(ckks_matrix::GpuBackendParmsId) + sizeof(double) +
+        3 * sizeof(std::uint64_t);
+    const std::uint64_t batch_payload = checked_wire_product(
+        ciphertexts_per_batch, payload_per_ciphertext,
+        "compact RLWE batch payload");
+    return checked_wire_product(
+        batch_count, compact_header + batch_payload,
+        "compact RLWE batches");
+}
+
+void require_rlwe_wire_parity(
+    std::size_t layer,
+    const char* bridge,
+    std::size_t poly_modulus_degree,
+    std::size_t logical_ciphertext_count,
+    std::size_t wire_ciphertext_count,
+    std::size_t component_count,
+    std::size_t active_towers,
+    RlweWireFraming framing,
+    std::size_t batch_count,
+    RlweWireSender sender,
+    std::uint64_t reported_wire_bytes) {
+    if (component_count != 2) {
+        throw std::runtime_error(
+            std::string(bridge) + " parity gate requires two RLWE components");
+    }
+    if (logical_ciphertext_count < wire_ciphertext_count) {
+        throw std::runtime_error(
+            std::string(bridge) + " parity gate has more wire than logical ciphertexts");
+    }
+    const std::uint64_t expected = expected_rlwe_wire_bytes(
+        poly_modulus_degree, wire_ciphertext_count, component_count,
+        active_towers, framing, batch_count);
+    const runtime::TwoPartyRuntime* live_runtime = runtime::active_runtime();
+    const bool current_party_sends = live_runtime == nullptr ||
+        (live_runtime->is_alice() == (sender == RlweWireSender::kAlice));
+    const bool bytes_match = live_runtime == nullptr
+        ? reported_wire_bytes == expected
+        : (!current_party_sends || reported_wire_bytes >= expected);
+    if (!bytes_match) {
+        throw std::runtime_error(
+            std::string(bridge) + " RLWE wire parity failed: expected=" +
+            std::to_string(expected) + " reported=" +
+            std::to_string(reported_wire_bytes));
+    }
+    std::cout << "[wire-parity] layer=" << layer
+              << " bridge=" << bridge
+              << " N=" << poly_modulus_degree
+              << " logical_cts=" << logical_ciphertext_count
+              << " wire_cts=" << wire_ciphertext_count
+              << " components=" << component_count
+              << " active_towers=" << active_towers
+              << " wire_bytes=" << expected
+              << " reported_bytes=" << reported_wire_bytes
+              << " framing="
+              << (framing == RlweWireFraming::kCompactBatch
+                      ? "compact-batch"
+                      : "individual")
+              << " batches=" << batch_count
+              << " sender="
+              << (sender == RlweWireSender::kAlice ? "ALICE" : "BOB")
+              << " byte_check="
+              << (current_party_sends ? "sender" : "receiver-shape-only")
+              << " status=PASS\n";
+}
+
+std::size_t first_data_level_towers(const std::vector<int>& modulus_bits,
+                                        const char* label) {
+    if (modulus_bits.size() < 2) {
+        throw std::invalid_argument(
+            std::string(label) + " needs at least one data and one special prime");
+    }
+    return modulus_bits.size() - 1;
+}
+
+std::size_t ceil_div(std::size_t value, std::size_t divisor) {
+    if (divisor == 0) {
+        throw std::invalid_argument("ceil_div divisor must be non-zero");
+    }
+    return (value + divisor - 1) / divisor;
+}
+
+void require_linear_wire_parity(
+    std::size_t layer,
+    const char* input_bridge,
+    const char* output_bridge,
+    std::size_t poly_modulus_degree,
+    std::size_t input_ciphertexts,
+    std::size_t output_ciphertexts,
+    std::size_t data_towers,
+    std::uint64_t input_bytes,
+    std::uint64_t output_bytes) {
+    if (data_towers < 2) {
+        throw std::runtime_error(
+            std::string(input_bridge) + " needs two first-data-level towers");
+    }
+    require_rlwe_wire_parity(
+        layer, input_bridge, poly_modulus_degree, input_ciphertexts,
+        input_ciphertexts, 2, data_towers, RlweWireFraming::kIndividual,
+        1, RlweWireSender::kAlice, input_bytes);
+    require_rlwe_wire_parity(
+        layer, output_bridge, poly_modulus_degree, output_ciphertexts,
+        output_ciphertexts, 2, data_towers - 1,
+        RlweWireFraming::kIndividual, 1, RlweWireSender::kBob,
+        output_bytes);
+}
+
+void require_sinc_wire_parity(
+    std::size_t layer,
+    const char* input_bridge,
+    const char* output_bridge,
+    std::size_t poly_modulus_degree,
+    std::size_t matrix_dim,
+    std::size_t chunk_count,
+    std::size_t data_towers,
+    std::uint64_t input_bytes,
+    std::uint64_t output_bytes) {
+    if (data_towers < 2 || chunk_count == 0) {
+        throw std::runtime_error(
+            std::string(input_bridge) + " has an invalid SinC parity shape");
+    }
+    const std::size_t input_batches = 2 * chunk_count;
+    const std::size_t input_ciphertexts = input_batches * matrix_dim;
+    require_rlwe_wire_parity(
+        layer, input_bridge, poly_modulus_degree, input_ciphertexts,
+        input_ciphertexts, 2, data_towers,
+        RlweWireFraming::kCompactBatch, input_batches,
+        RlweWireSender::kAlice, input_bytes);
+
+    const std::size_t output_ciphertexts = chunk_count * matrix_dim;
+    const std::size_t output_batches = runtime::active_runtime() != nullptr
+        ? chunk_count
+        : output_ciphertexts;
+    require_rlwe_wire_parity(
+        layer, output_bridge, poly_modulus_degree, output_ciphertexts,
+        output_ciphertexts, 2, data_towers - 1,
+        RlweWireFraming::kCompactBatch, output_batches,
+        RlweWireSender::kBob, output_bytes);
+}
+
+void require_slot_wire_parity(
+    std::size_t layer,
+    const char* input_bridge,
+    const char* output_bridge,
+    std::size_t poly_modulus_degree,
+    std::size_t logical_ciphertexts,
+    std::size_t transfer_ciphertexts,
+    std::size_t input_towers,
+    std::size_t output_towers,
+    std::uint64_t input_bytes,
+    std::uint64_t output_bytes) {
+    require_rlwe_wire_parity(
+        layer, input_bridge, poly_modulus_degree, logical_ciphertexts,
+        transfer_ciphertexts, 2, input_towers,
+        RlweWireFraming::kCompactBatch, 1, RlweWireSender::kAlice,
+        input_bytes);
+    require_rlwe_wire_parity(
+        layer, output_bridge, poly_modulus_degree, logical_ciphertexts,
+        transfer_ciphertexts, 2, output_towers,
+        RlweWireFraming::kCompactBatch, 1, RlweWireSender::kBob,
+        output_bytes);
+}
+
 HostMatrix add_public_bias_to_matrix(const HostMatrix& matrix,
                                      const std::vector<double>& bias) {
     if (bias.empty()) {
@@ -265,7 +490,7 @@ HostMatrix open_matrix_for_stage_parity(
     const std::string& label) {
     if (two_party != nullptr && two_party->enabled()) {
         return open_shares(
-            two_party->reconstruct_matrix_shares_for_compat(
+            two_party->reconstruct_matrix_shares_for_validation(
                 shares, label.c_str()));
     }
     return open_shares(shares);
@@ -277,7 +502,7 @@ std::vector<HostMatrix> open_scores_for_stage_parity(
     const std::string& label) {
     if (two_party != nullptr && two_party->enabled()) {
         return linear::open_score_shares(
-            two_party->reconstruct_score_shares_for_compat(
+            two_party->reconstruct_score_shares_for_validation(
                 shares, label.c_str()));
     }
     return linear::open_score_shares(shares);
@@ -831,7 +1056,6 @@ NoSealBackendSetup make_no_seal_backend_setup(
     ckks_matrix::phantom_runtime::PhantomCkksParameters parameters;
     parameters.poly_modulus_degree = poly_modulus_degree;
     parameters.coeff_modulus_bits = coeff_modulus_bits;
-    parameters.coeff_modulus_bits.push_back(coeff_modulus_bits.back());
     parameters.special_modulus_size = 1;
     parameters.generate_public_key = false;
     parameters.generate_evaluation_keys = generate_evaluation_keys;
@@ -872,10 +1096,15 @@ int main(int argc, char** argv) {
         const std::string model = arg_value(argc, argv, "--model=", "bert-large");
         const std::size_t seq =
             static_cast<std::size_t>(std::stoull(arg_value(argc, argv, "--seq=", "128")));
-        if (model == "bert-base") {
-            if (seq != 64 && seq != 128) {
+        if (model == "gpt2") {
+            if (seq != 64) {
                 throw std::invalid_argument(
-                    "demo_encoder_24layer supports bert-base --seq=64 or --seq=128");
+                    "demo_encoder_24layer supports gpt2 --seq=64");
+            }
+        } else if (model == "bert-base") {
+            if (seq != 128) {
+                throw std::invalid_argument(
+                    "demo_encoder_24layer supports bert-base --seq=128");
             }
         } else if (model == "bert-large") {
             if (seq != 128) {
@@ -884,10 +1113,10 @@ int main(int argc, char** argv) {
             }
         } else {
             throw std::invalid_argument(
-                "--model must be bert-large or bert-base");
+                "--model must be gpt2, bert-base, or bert-large");
         }
         const std::string default_layers =
-            model == "bert-base" ? "12" : "24";
+            (model == "gpt2" || model == "bert-base") ? "12" : "24";
         const std::size_t layers =
             static_cast<std::size_t>(
                 std::stoull(arg_value(argc, argv, "--layers=", default_layers)));
@@ -908,7 +1137,7 @@ int main(int argc, char** argv) {
         const bool verbose = has_arg(argc, argv, "--verbose");
         const bool profile_ops =
             has_arg(argc, argv, "--profile-ops") ||
-            env_flag_enabled("HIPPO_PROFILE_OPS", false);
+            env_flag_enabled("CHAMELEON_PROFILE_OPS", false);
         const std::string bert_plaintext_dir =
             arg_value(argc, argv, "--bert-plaintext-dir=", "");
         const bool allow_bert_attention_mask_padding =
@@ -944,28 +1173,26 @@ int main(int argc, char** argv) {
         nolinear::MoaiGeluConfig gelu_config;
         linear::LinearFc2Config fc2_config;
 
-        if (model == "bert-base") {
-            if (seq == 64) {
-                qkv_config = linear::bert_base_64_config();
-                score_config = linear::bert_base_64_score_config();
-                softmax_config = nolinear::bert_base_64_euston_softmax_config();
-                attention_config = linear::bert_base_64_attention_head_config();
-                mha_config = linear::bert_base_64_multi_head_attention_config();
-                layernorm_config = nolinear::bert_base_64_euston_layernorm_config();
-                fc1_config = linear::bert_base_64_linear_fc1_config();
-                gelu_config = nolinear::bert_base_64_moai_gelu_config();
-                fc2_config = linear::bert_base_64_linear_fc2_config();
-            } else {
-                qkv_config = linear::bert_base_128_config();
-                score_config = linear::bert_base_128_score_config();
-                softmax_config = nolinear::bert_base_128_euston_softmax_config();
-                attention_config = linear::bert_base_128_attention_head_config();
-                mha_config = linear::bert_base_128_multi_head_attention_config();
-                layernorm_config = nolinear::bert_base_128_euston_layernorm_config();
-                fc1_config = linear::bert_base_128_linear_fc1_config();
-                gelu_config = nolinear::bert_base_128_moai_gelu_config();
-                fc2_config = linear::bert_base_128_linear_fc2_config();
-            }
+        if (model == "gpt2") {
+            qkv_config = linear::gpt2_64_config();
+            score_config = linear::gpt2_64_score_config();
+            softmax_config = nolinear::gpt2_64_euston_softmax_config();
+            attention_config = linear::gpt2_64_attention_head_config();
+            mha_config = linear::gpt2_64_multi_head_attention_config();
+            layernorm_config = nolinear::gpt2_64_euston_layernorm_config();
+            fc1_config = linear::gpt2_64_linear_fc1_config();
+            gelu_config = nolinear::gpt2_64_moai_gelu_config();
+            fc2_config = linear::gpt2_64_linear_fc2_config();
+        } else if (model == "bert-base") {
+            qkv_config = linear::bert_base_128_config();
+            score_config = linear::bert_base_128_score_config();
+            softmax_config = nolinear::bert_base_128_euston_softmax_config();
+            attention_config = linear::bert_base_128_attention_head_config();
+            mha_config = linear::bert_base_128_multi_head_attention_config();
+            layernorm_config = nolinear::bert_base_128_euston_layernorm_config();
+            fc1_config = linear::bert_base_128_linear_fc1_config();
+            gelu_config = nolinear::bert_base_128_moai_gelu_config();
+            fc2_config = linear::bert_base_128_linear_fc2_config();
         } else {
             qkv_config = linear::bert_large_128_config();
             score_config = linear::bert_large_128_score_config();
@@ -1029,17 +1256,17 @@ int main(int argc, char** argv) {
                 std::stoi(softmax_inverse_iters_arg);
         }
         if (has_arg(argc, argv, "--softmax-no-scale-metadata-tricks") ||
-            env_flag_enabled("HIPPO_SOFTMAX_NO_SCALE_METADATA_TRICKS", false)) {
+            env_flag_enabled("CHAMELEON_SOFTMAX_NO_SCALE_METADATA_TRICKS", false)) {
             softmax_config.use_euston_scale_metadata_tricks = false;
         }
         softmax_config.public_exp_shift_margin = std::stod(
             arg_value(argc, argv, "--softmax-calibration-shift-margin=",
-                      env_string("HIPPO_SOFTMAX_CALIBRATION_SHIFT_MARGIN",
+                      env_string("CHAMELEON_SOFTMAX_CALIBRATION_SHIFT_MARGIN",
                                  std::to_string(
                                      softmax_config.public_exp_shift_margin))));
         const std::string softmax_inverse_bounds_arg =
             arg_value(argc, argv, "--softmax-calibration-inverse-bounds=",
-                      env_string("HIPPO_SOFTMAX_CALIBRATION_INVERSE_BOUNDS",
+                      env_string("CHAMELEON_SOFTMAX_CALIBRATION_INVERSE_BOUNDS",
                                  ""));
         if (!softmax_inverse_bounds_arg.empty()) {
             softmax_config.inverse_bound_candidates =
@@ -1049,7 +1276,7 @@ int main(int argc, char** argv) {
         }
         softmax_config.row_sum_min_gate = std::stod(
             arg_value(argc, argv, "--softmax-row-sum-min-gate=",
-                      env_string("HIPPO_SOFTMAX_ROW_SUM_MIN_GATE",
+                      env_string("CHAMELEON_SOFTMAX_ROW_SUM_MIN_GATE",
                                  std::to_string(
                                      softmax_config.row_sum_min_gate))));
         const std::string softmax_exp_rr_arg =
@@ -1072,28 +1299,28 @@ int main(int argc, char** argv) {
         }
         const bool softmax_allow_out_of_domain =
             has_arg(argc, argv, "--softmax-allow-out-of-domain") ||
-            env_flag_enabled("HIPPO_SOFTMAX_ALLOW_OUT_OF_DOMAIN", false);
+            env_flag_enabled("CHAMELEON_SOFTMAX_ALLOW_OUT_OF_DOMAIN", false);
         softmax_config.enforce_exp_domain =
             !softmax_allow_out_of_domain ||
             has_arg(argc, argv, "--softmax-enforce-exp-domain") ||
             has_arg(argc, argv, "--softmax-hard-domain-gate") ||
-            env_flag_enabled("HIPPO_SOFTMAX_ENFORCE_EXP_DOMAIN", false);
+            env_flag_enabled("CHAMELEON_SOFTMAX_ENFORCE_EXP_DOMAIN", false);
         const bool softmax_hard_domain_gate =
             has_arg(argc, argv, "--softmax-hard-domain-gate") ||
-            env_flag_enabled("HIPPO_SOFTMAX_HARD_DOMAIN_GATE", false);
+            env_flag_enabled("CHAMELEON_SOFTMAX_HARD_DOMAIN_GATE", false);
         const bool softmax_print_domain_rows =
             has_arg(argc, argv, "--softmax-print-domain-rows") ||
-            env_flag_enabled("HIPPO_SOFTMAX_PRINT_DOMAIN_ROWS", false);
+            env_flag_enabled("CHAMELEON_SOFTMAX_PRINT_DOMAIN_ROWS", false);
         const bool softmax_auto_calibrate =
             !has_arg(argc, argv, "--softmax-no-auto-calibrate") &&
             (has_arg(argc, argv, "--softmax-auto-calibrate") ||
-             env_flag_enabled("HIPPO_SOFTMAX_AUTO_CALIBRATE", true));
+             env_flag_enabled("CHAMELEON_SOFTMAX_AUTO_CALIBRATE", true));
         const bool softmax_evaluator_mae_gate =
             !has_arg(argc, argv, "--softmax-disable-evaluator-mae-gate") &&
-            env_flag_enabled("HIPPO_SOFTMAX_EVALUATOR_MAE_GATE", true);
+            env_flag_enabled("CHAMELEON_SOFTMAX_EVALUATOR_MAE_GATE", true);
         const double softmax_evaluator_mae_tolerance = std::stod(
             arg_value(argc, argv, "--softmax-evaluator-mae-tolerance=",
-                      env_string("HIPPO_SOFTMAX_EVALUATOR_MAE_TOLERANCE",
+                      env_string("CHAMELEON_SOFTMAX_EVALUATOR_MAE_TOLERANCE",
                                  "1e-4")));
         const int softmax_calibration_max_inverse_iters = std::stoi(
             arg_value(
@@ -1125,7 +1352,7 @@ int main(int argc, char** argv) {
         }
         const std::string layernorm_sqrt_degree_arg =
             arg_value(argc, argv, "--layernorm-sqrt-poly-degree=",
-                      env_string("HIPPO_LAYERNORM_SQRT_POLY_DEGREE", ""));
+                      env_string("CHAMELEON_LAYERNORM_SQRT_POLY_DEGREE", ""));
         if (!layernorm_sqrt_degree_arg.empty()) {
             layernorm_config.sqrt_poly_degree =
                 std::stoi(layernorm_sqrt_degree_arg);
@@ -1137,14 +1364,14 @@ int main(int argc, char** argv) {
         const std::string layernorm_inverse_product_gate_arg =
             arg_value(
                 argc, argv, "--layernorm-inverse-product-min-gate=",
-                env_string("HIPPO_LAYERNORM_INVERSE_PRODUCT_MIN_GATE", ""));
+                env_string("CHAMELEON_LAYERNORM_INVERSE_PRODUCT_MIN_GATE", ""));
         if (!layernorm_inverse_product_gate_arg.empty()) {
             layernorm_config.inverse_product_min_gate =
                 std::stod(layernorm_inverse_product_gate_arg);
         }
         const bool nonlinear_long_chain =
             has_arg(argc, argv, "--nonlinear-long-chain") ||
-            env_flag_enabled("HIPPO_NONLINEAR_LONG_CHAIN", false);
+            env_flag_enabled("CHAMELEON_NONLINEAR_LONG_CHAIN", false);
         if (nonlinear_long_chain) {
             if (softmax_coeff_modulus_bits_arg.empty() &&
                 softmax_config.exp_range_reduction_power > 0) {
@@ -1182,16 +1409,16 @@ int main(int argc, char** argv) {
                                    "--layernorm-coeff-modulus-bits");
         }
         if (has_arg(argc, argv, "--no-layernorm-hard-sqrt-domain") ||
-            env_flag_enabled("HIPPO_DISABLE_LAYERNORM_HARD_SQRT_DOMAIN",
+            env_flag_enabled("CHAMELEON_DISABLE_LAYERNORM_HARD_SQRT_DOMAIN",
                              false)) {
             layernorm_config.enforce_sqrt_domain = false;
         }
         const bool layernorm_auto_calibrate =
             !has_arg(argc, argv, "--no-layernorm-auto-calibrate") &&
-            !env_flag_enabled("HIPPO_DISABLE_LAYERNORM_AUTO_CALIBRATE", false);
+            !env_flag_enabled("CHAMELEON_DISABLE_LAYERNORM_AUTO_CALIBRATE", false);
         const bool layernorm_diagnostics =
             has_arg(argc, argv, "--layernorm-diagnostics") ||
-            env_flag_enabled("HIPPO_LAYERNORM_DIAGNOSTICS", false);
+            env_flag_enabled("CHAMELEON_LAYERNORM_DIAGNOSTICS", false);
         const double layernorm_calibration_cap = std::stod(
             arg_value(argc, argv, "--layernorm-calibration-cap=", "0.0"));
         if (layernorm_calibration_cap < 0.0) {
@@ -1576,6 +1803,7 @@ int main(int argc, char** argv) {
                         0x4643325745494748ULL, weight_amplitude);
 
         std::vector<StageSummary> aggregate_stages;
+        std::vector<ConversionSummary> aggregate_conversions;
         double reference_total_ms = 0.0;
         double measured_total_ms = 0.0;
 
@@ -1599,7 +1827,7 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer << '\n';
                 if (two_party) {
                     linear::MpcMatrixShares input_check =
-                        two_party->reconstruct_matrix_shares_for_compat(
+                        two_party->reconstruct_matrix_shares_for_validation(
                             state_shares, "encoder24 layer input debug");
                     const HostMatrix input_open = open_shares(input_check);
                     const ErrorStats input_error =
@@ -2145,6 +2373,7 @@ int main(int argc, char** argv) {
             reference_total_ms += elapsed_ms(reference_start);
 
             std::vector<StageSummary> layer_stages;
+            std::vector<ConversionSummary> layer_extra_conversions;
             const auto layer_start = Clock::now();
             runtime::ScopedNvtxRange layer_nvtx(
                 runtime::nvtx_encoder_layer_name(layer));
@@ -2164,6 +2393,56 @@ int main(int argc, char** argv) {
                     qkv_config, qkv_context, qkv_modpack_keys,
                     state_shares, qkv_weights);
             }();
+            {
+                const std::size_t rows_per_ct =
+                    qkv_config.poly_modulus_degree /
+                    qkv_config.sequence_length;
+                const std::size_t input_cts =
+                    ceil_div(qkv_config.hidden_size, rows_per_ct);
+                const std::size_t data_towers =
+                    first_data_level_towers(
+                        qkv_config.coeff_modulus_bits, "QKV");
+                if (qkv.stack_fused) {
+                    require_linear_wire_parity(
+                        layer, "QKV.MPC->coeff-RLWE",
+                        "QKV.coeff-RLWE->MPC",
+                        qkv_config.poly_modulus_degree, input_cts,
+                        ceil_div(3 * qkv_config.hidden_size, rows_per_ct),
+                        data_towers,
+                        qkv.input_mpc_to_coeff_rlwe.online_comm_bytes,
+                        qkv.stack_profile.output_rlwe_to_mpc.online_comm_bytes);
+                } else {
+                    require_rlwe_wire_parity(
+                        layer, "QKV.MPC->coeff-RLWE",
+                        qkv_config.poly_modulus_degree, input_cts, input_cts,
+                        2, data_towers, RlweWireFraming::kIndividual, 1,
+                        RlweWireSender::kAlice,
+                        qkv.input_mpc_to_coeff_rlwe.online_comm_bytes);
+                    const std::size_t projection_cts =
+                        ceil_div(qkv_config.hidden_size, rows_per_ct);
+                    require_rlwe_wire_parity(
+                        layer, "Q.coeff-RLWE->MPC",
+                        qkv_config.poly_modulus_degree, projection_cts,
+                        projection_cts, 2, data_towers - 1,
+                        RlweWireFraming::kIndividual, 1,
+                        RlweWireSender::kBob,
+                        qkv.q_profile.output_rlwe_to_mpc.online_comm_bytes);
+                    require_rlwe_wire_parity(
+                        layer, "K.coeff-RLWE->MPC",
+                        qkv_config.poly_modulus_degree, projection_cts,
+                        projection_cts, 2, data_towers - 1,
+                        RlweWireFraming::kIndividual, 1,
+                        RlweWireSender::kBob,
+                        qkv.k_profile.output_rlwe_to_mpc.online_comm_bytes);
+                    require_rlwe_wire_parity(
+                        layer, "V.coeff-RLWE->MPC",
+                        qkv_config.poly_modulus_degree, projection_cts,
+                        projection_cts, 2, data_towers - 1,
+                        RlweWireFraming::kIndividual, 1,
+                        RlweWireSender::kBob,
+                        qkv.v_profile.output_rlwe_to_mpc.online_comm_bytes);
+                }
+            }
             if (bert_layer) {
                 add_public_bias_to_shares(qkv.q, bert_layer->query_bias,
                                           two_party.get());
@@ -2172,7 +2451,8 @@ int main(int argc, char** argv) {
                 add_public_bias_to_shares(qkv.v, bert_layer->value_bias,
                                           two_party.get());
             }
-            layer_stages.push_back({"QKV", qkv.total_ms, qkv_comm(qkv)});
+            layer_stages.push_back(
+                {"Attention layer", qkv.total_ms, qkv_comm(qkv)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Q max_abs p0=" << max_abs_matrix(qkv.q.p0)
@@ -2224,6 +2504,15 @@ int main(int argc, char** argv) {
                     score_config, score_context, score_key_bundle, qkv.q,
                     qkv.k);
             }();
+            require_sinc_wire_parity(
+                layer, "AttentionScore.MPC->SinC",
+                "AttentionScore.SinC->MPC",
+                score_config.poly_modulus_degree, score_config.block_dim,
+                score.chunks.size(),
+                first_data_level_towers(
+                    score_config.coeff_modulus_bits, "Attention score"),
+                score.mpc_to_sinc.online_comm_bytes,
+                score.sinc_to_mpc.online_comm_bytes);
             layer_stages.push_back({"Attention score", score.total_ms,
                                     linear_score_comm(score)});
             if (verbose) {
@@ -2261,7 +2550,29 @@ int main(int argc, char** argv) {
                     layer_softmax_config, softmax_context, softmax_key_bundle,
                     score.scores);
             }();
-            layer_stages.push_back({"softmax_euston", softmax.total_ms,
+            {
+                const std::size_t input_towers =
+                    first_data_level_towers(
+                        layer_softmax_config.coeff_modulus_bits, "Softmax");
+                const std::size_t consumed_towers =
+                    static_cast<std::size_t>(
+                        layer_softmax_config.inverse_iters +
+                        layer_softmax_config.exp_range_reduction_power + 6);
+                if (input_towers <= consumed_towers) {
+                    throw std::runtime_error(
+                        "Softmax first-data-level modulus chain is too short");
+                }
+                require_slot_wire_parity(
+                    layer, "Softmax.MPC->slot-RLWE",
+                    "Softmax.slot-RLWE->MPC",
+                    layer_softmax_config.poly_modulus_degree,
+                    softmax.slot_ciphertexts,
+                    softmax.slot_transfer_ciphertexts, input_towers,
+                    input_towers - consumed_towers,
+                    softmax.mpc_to_slot_rlwe.online_comm_bytes,
+                    softmax.slot_rlwe_to_mpc.online_comm_bytes);
+            }
+            layer_stages.push_back({"Softmax", softmax.total_ms,
                                     softmax_comm(softmax)});
             if (verbose || softmax_evaluator_mae_gate) {
                 const auto softmax_open =
@@ -2318,6 +2629,15 @@ int main(int argc, char** argv) {
                     attention_config, attention_context, attention_key_bundle,
                     softmax.probabilities_mpc, qkv.v);
             }();
+            require_sinc_wire_parity(
+                layer, "AttentionHead.MPC->SinC",
+                "AttentionHead.SinC->MPC",
+                attention_config.poly_modulus_degree,
+                attention_config.block_dim, attention.chunks.size(),
+                first_data_level_towers(
+                    attention_config.coeff_modulus_bits, "Attention head"),
+                attention.mpc_to_sinc.online_comm_bytes,
+                attention.sinc_to_mpc.online_comm_bytes);
             layer_stages.push_back({"Attention head", attention.total_ms,
                                     attention_head_comm(attention)});
             if (verbose) {
@@ -2352,6 +2672,21 @@ int main(int argc, char** argv) {
                     mha_config, mha_context, mha_modpack_keys,
                     attention.output_transposed, mha_weight_transposed);
             }();
+            {
+                const std::size_t rows_per_ct =
+                    mha_config.poly_modulus_degree /
+                    mha_config.sequence_length;
+                const std::size_t cts =
+                    ceil_div(mha_config.hidden_size, rows_per_ct);
+                require_linear_wire_parity(
+                    layer, "MHA.MPC->coeff-RLWE",
+                    "MHA.coeff-RLWE->MPC",
+                    mha_config.poly_modulus_degree, cts, cts,
+                    first_data_level_towers(
+                        mha_config.coeff_modulus_bits, "MHA"),
+                    mha.input_mpc_to_coeff_rlwe.online_comm_bytes,
+                    mha.projection.output_rlwe_to_mpc.online_comm_bytes);
+            }
             if (bert_layer) {
                 add_public_bias_to_shares(
                     mha.output_transposed,
@@ -2394,8 +2729,11 @@ int main(int argc, char** argv) {
                     0x4d48415245465200ULL + layer,
                     share_mask_amplitude, std::ldexp(1.0, 20), 1024.0,
                     refresh_ms, refresh_comm);
-                layer_stages.push_back({"MHA two-party share refresh",
-                                        refresh_ms, refresh_comm});
+                layer_stages.back().ms += refresh_ms;
+                layer_stages.back().comm_bytes += refresh_comm;
+                append_conversion(
+                    layer_extra_conversions, "MHA MPC share refresh",
+                    refresh_ms, refresh_comm);
                 if (verbose) {
                     std::cerr << "[encoder24] layer " << layer
                               << " MHA share refresh ms=" << refresh_ms
@@ -2415,8 +2753,7 @@ int main(int argc, char** argv) {
                         layer, "Residual add after attention"));
                 return add_shares(state_shares, mha.output_transposed);
             }();
-            layer_stages.push_back({"Residual add after attention",
-                                    elapsed_ms(attn_residual_start), 0});
+            layer_stages.back().ms += elapsed_ms(attn_residual_start);
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " attention residual max_abs p0="
@@ -2454,7 +2791,17 @@ int main(int argc, char** argv) {
                     layernorm1_config, layernorm_context,
                     layernorm_key_bundle, attn_residual);
             }();
-            layer_stages.push_back({"LayerNorm 1", layernorm1.total_ms,
+            require_slot_wire_parity(
+                layer, "LayerNorm1.MPC->slot-RLWE",
+                "LayerNorm1.slot-RLWE->MPC",
+                layernorm1_config.poly_modulus_degree,
+                layernorm1.slot_ciphertexts,
+                layernorm1.slot_transfer_ciphertexts,
+                first_data_level_towers(
+                    layernorm1_config.coeff_modulus_bits, "LayerNorm1"),
+                1, layernorm1.mpc_to_slot_rlwe.online_comm_bytes,
+                layernorm1.slot_rlwe_to_mpc.online_comm_bytes);
+            layer_stages.push_back({"LayerNorm1", layernorm1.total_ms,
                                     layernorm_comm(layernorm1)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -2515,6 +2862,21 @@ int main(int argc, char** argv) {
                     fc1_config, fc1_context, fc1_modpack_keys,
                     layernorm1.normalized_mpc, fc1_weight_transposed);
             }();
+            {
+                const std::size_t rows_per_ct =
+                    fc1_config.poly_modulus_degree /
+                    fc1_config.sequence_length;
+                require_linear_wire_parity(
+                    layer, "FC1.MPC->coeff-RLWE",
+                    "FC1.coeff-RLWE->MPC",
+                    fc1_config.poly_modulus_degree,
+                    ceil_div(fc1_config.hidden_size, rows_per_ct),
+                    ceil_div(fc1_config.intermediate_size, rows_per_ct),
+                    first_data_level_towers(
+                        fc1_config.coeff_modulus_bits, "FC1"),
+                    fc1.input_mpc_to_coeff_rlwe.online_comm_bytes,
+                    fc1.projection.output_rlwe_to_mpc.online_comm_bytes);
+            }
             if (bert_layer) {
                 add_public_bias_to_shares(
                     fc1.output_transposed, bert_layer->intermediate_bias,
@@ -2559,8 +2921,11 @@ int main(int argc, char** argv) {
                     0x4643315245465200ULL + layer,
                     share_mask_amplitude, std::ldexp(1.0, 20), 10.0,
                     refresh_ms, refresh_comm);
-                layer_stages.push_back({"FC1 two-party share refresh",
-                                        refresh_ms, refresh_comm});
+                layer_stages.back().ms += refresh_ms;
+                layer_stages.back().comm_bytes += refresh_comm;
+                append_conversion(
+                    layer_extra_conversions, "FC1 MPC share refresh",
+                    refresh_ms, refresh_comm);
                 if (verbose) {
                     const HostMatrix fc1_refresh_open =
                         open_shares(fc1.output_transposed);
@@ -2587,6 +2952,15 @@ int main(int argc, char** argv) {
                     gelu_config, gelu_context, gelu_key_bundle,
                     fc1.output_transposed);
             }();
+            require_slot_wire_parity(
+                layer, "GELU.MPC->slot-RLWE",
+                "GELU.slot-RLWE->MPC",
+                gelu_config.poly_modulus_degree, gelu.slot_ciphertexts,
+                gelu.slot_transfer_ciphertexts,
+                first_data_level_towers(
+                    gelu_config.coeff_modulus_bits, "GELU"),
+                1, gelu.mpc_to_slot_rlwe.online_comm_bytes,
+                gelu.slot_rlwe_to_mpc.online_comm_bytes);
             layer_stages.push_back({"GELU", gelu.total_ms, gelu_comm(gelu)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -2629,6 +3003,21 @@ int main(int argc, char** argv) {
                     fc2_config, fc2_context, fc2_modpack_keys,
                     gelu.gelu_mpc, fc2_weight_transposed);
             }();
+            {
+                const std::size_t rows_per_ct =
+                    fc2_config.poly_modulus_degree /
+                    fc2_config.sequence_length;
+                require_linear_wire_parity(
+                    layer, "FC2.MPC->coeff-RLWE",
+                    "FC2.coeff-RLWE->MPC",
+                    fc2_config.poly_modulus_degree,
+                    ceil_div(fc2_config.intermediate_size, rows_per_ct),
+                    ceil_div(fc2_config.hidden_size, rows_per_ct),
+                    first_data_level_towers(
+                        fc2_config.coeff_modulus_bits, "FC2"),
+                    fc2.input_mpc_to_coeff_rlwe.online_comm_bytes,
+                    fc2.projection.output_rlwe_to_mpc.online_comm_bytes);
+            }
             if (bert_layer) {
                 add_public_bias_to_shares(
                     fc2.output_transposed, bert_layer->output_bias,
@@ -2675,8 +3064,11 @@ int main(int argc, char** argv) {
                     0x4643325245465200ULL + layer,
                     share_mask_amplitude, std::ldexp(1.0, 20), 1024.0,
                     refresh_ms, refresh_comm);
-                layer_stages.push_back({"FC2 two-party share refresh",
-                                        refresh_ms, refresh_comm});
+                layer_stages.back().ms += refresh_ms;
+                layer_stages.back().comm_bytes += refresh_comm;
+                append_conversion(
+                    layer_extra_conversions, "FC2 MPC share refresh",
+                    refresh_ms, refresh_comm);
                 if (verbose) {
                     std::cerr << "[encoder24] layer " << layer
                               << " FC2 share refresh ms=" << refresh_ms
@@ -2697,8 +3089,7 @@ int main(int argc, char** argv) {
                 return add_shares(layernorm1.normalized_mpc,
                                   fc2.output_transposed);
             }();
-            layer_stages.push_back({"Residual add after FFN",
-                                    elapsed_ms(ffn_residual_start), 0});
+            layer_stages.back().ms += elapsed_ms(ffn_residual_start);
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " FFN residual max_abs p0="
@@ -2725,7 +3116,17 @@ int main(int argc, char** argv) {
                     layernorm2_config, layernorm_context,
                     layernorm_key_bundle, ffn_residual);
             }();
-            layer_stages.push_back({"LayerNorm 2", layernorm2.total_ms,
+            require_slot_wire_parity(
+                layer, "LayerNorm2.MPC->slot-RLWE",
+                "LayerNorm2.slot-RLWE->MPC",
+                layernorm2_config.poly_modulus_degree,
+                layernorm2.slot_ciphertexts,
+                layernorm2.slot_transfer_ciphertexts,
+                first_data_level_towers(
+                    layernorm2_config.coeff_modulus_bits, "LayerNorm2"),
+                1, layernorm2.mpc_to_slot_rlwe.online_comm_bytes,
+                layernorm2.slot_rlwe_to_mpc.online_comm_bytes);
+            layer_stages.push_back({"LayerNorm2", layernorm2.total_ms,
                                     layernorm_comm(layernorm2)});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
@@ -2776,11 +3177,30 @@ int main(int argc, char** argv) {
                 }
             }
 
+            const double layer_ms = elapsed_ms(layer_start);
+            std::vector<ConversionSummary> layer_conversions =
+                collect_encoder_conversions(
+                    qkv, score, softmax, attention, mha, layernorm1, fc1,
+                    gelu, fc2, layernorm2);
+            layer_conversions.insert(
+                layer_conversions.end(), layer_extra_conversions.begin(),
+                layer_extra_conversions.end());
+            print_encoder_stage_breakdown(layer, layer_stages);
+            const std::string layer_scope =
+                "layer=" + std::to_string(layer);
+            print_conversion_breakdown(layer_scope, layer_conversions);
+            print_phase_breakdown(
+                layer_scope,
+                make_phase_summary(layer_stages, layer_conversions));
+
             for (const auto& stage : layer_stages) {
                 add_aggregate_stage(aggregate_stages, stage.name,
                                     stage.ms, stage.comm_bytes);
             }
-            const double layer_ms = elapsed_ms(layer_start);
+            for (const auto& conversion : layer_conversions) {
+                add_aggregate_conversion(
+                    aggregate_conversions, conversion);
+            }
             measured_total_ms += layer_ms;
             const std::uint64_t layer_comm = sum_stage_comm(layer_stages);
             std::cout << "encoder_layer[" << layer << "]"
@@ -2809,7 +3229,7 @@ int main(int argc, char** argv) {
 
         linear::MpcMatrixShares final_check = state_shares;
         if (two_party) {
-            final_check = two_party->reconstruct_matrix_shares_for_compat(
+            final_check = two_party->reconstruct_matrix_shares_for_validation(
                 state_shares, "encoder 24-layer final validation");
         }
         const HostMatrix final_open = open_shares(final_check);
@@ -2859,6 +3279,13 @@ int main(int argc, char** argv) {
         for (const auto& stage : aggregate_stages) {
             print_stage(stage);
         }
+        const std::string aggregate_scope =
+            "aggregate_layers=" + std::to_string(layers);
+        print_conversion_breakdown(
+            aggregate_scope, aggregate_conversions);
+        print_phase_breakdown(
+            aggregate_scope,
+            make_phase_summary(aggregate_stages, aggregate_conversions));
         std::cout << std::left << std::setw(34) << "total(stage sum)"
                   << " time_ms=" << std::right << std::setw(12)
                   << std::fixed << std::setprecision(3) << aggregate_stage_ms

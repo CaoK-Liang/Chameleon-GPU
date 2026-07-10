@@ -1,90 +1,74 @@
-# Hippo-GPU Final
+# Chameleon-GPU
 
-Hippo-GPU is the GPU version of Hippo private Transformer inference. It keeps
-the CPU Hippo encoder flow, but replaces the CPU SEAL/OpenBLAS backend with a
-no-SEAL GPU runtime:
+GPU repository: [CaoK-Liang/Chameleon-GPU](https://github.com/CaoK-Liang/Chameleon-GPU)
 
-- PhantomFHE supplies CKKS context, keys, ciphertext ownership, evaluator
-  operations, NTT/RNS/key-switch/rotation/relinearization/rescale support.
-- Hippo CUDA kernels implement the project-specific coefficient-RLWE,
-  slot-RLWE, ModPack, share-refresh, SinC, and PP-MM bridge paths.
-- CUDA/cuBLAS/cuBLASLt accelerate matrix-heavy GPU paths. CPU OpenBLAS, generic
-  BLAS, LAPACK, SEAL, and HEXL are not part of the final default build.
+Chameleon-GPU is the no-SEAL/no-OpenBLAS GPU implementation of Chameleon private
+Transformer encoder inference. It preserves the CPU encoder data flow and
+operator logic while replacing the HE and matrix backends with:
 
-The final executable is `demo_encoder_24layer`. The default configuration uses
-compact raw-RLWE batch serialization and GPU half-pack communication. The old
-experimental variants and generated build directories have been removed; the
-validated local build directory is `Transformer-CKKS/build-final`.
+- PhantomFHE for GPU CKKS context, keys, ciphertexts and evaluator operations.
+- Chameleon CUDA kernels for coefficient/slot RLWE, ModPack, SinC and protocol
+  bridges.
+- CUDA, cuBLAS and cuBLASLt for GPU matrix work.
 
-## Supported Models
+Only one runtime and one executable are retained:
+`Transformer-CKKS/build-final/demo_encoder_24layer`.
 
-The final validation scope is:
+## Models
 
 ```text
-bert-base   seq=64    12 encoder layers
-bert-base   seq=128   12 encoder layers
-bert-large  seq=128   24 encoder layers
+gpt2        seq=64    default 12 layers
+bert-base   seq=128   default 12 layers
+bert-large  seq=128   default 24 layers
 ```
 
-Each encoder layer follows the same stage order as the CPU Hippo version:
+`gpt2-64` uses hidden size 768 and 12 attention heads.
+
+## Retained Layout
 
 ```text
-QKV
-Attention score
-Softmax
-Attention head
-Multi-head attention
-LayerNorm 1
-FC1
-GELU
-FC2
-LayerNorm 2
+CKKS-Matrix/          GPU CKKS/RLWE/MLWE and Chameleon CUDA implementation.
+Transformer-CKKS/     Final encoder runtime and executable.
+scripts/              Final three-model runner, two-party runner and optional
+                      plaintext-weight exporter.
+cmake/                Environment helper.
+third_party/          Dependency policy note; no SEAL/OpenBLAS source.
 ```
 
-The demo uses deterministic synthetic activations and weights for migration and
-performance validation. The encrypted operator path is real GPU/Phantom code;
-the plaintext path is used only for parity and MSE reporting.
+Historical ablations, compatibility demos, matrix benchmark targets, downloaded
+model caches and old build trees have been removed.
 
 ## Dependencies
 
-Expected local layout:
-
 ```text
-/root/Hippo-GPU-main      this repository
-/root/phantom-fhe-main    PhantomFHE source tree
-/usr/local/cuda           CUDA toolkit
+/root/Chameleon-GPU
+/root/phantom-fhe-main
+/usr/local/cuda
 ```
 
-Install system packages:
+Install baseline packages:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
   build-essential gcc-11 g++-11 cmake git pkg-config \
-  libssl-dev libgmp-dev libmpfr-dev \
-  autoconf automake libtool texinfo yasm nasm
+  libssl-dev libgmp-dev libmpfr-dev
 ```
 
 Set the environment:
 
 ```bash
-cd /root/Hippo-GPU-main
-source cmake/project-r-env.sh
+cd /root/Chameleon-GPU
+source cmake/chameleon-env.sh
 ```
 
-The current machine used for this final validation has RTX 4080 SUPER GPUs, so
-the default CUDA architecture is `89`. Use `90` for H800/H100:
-
-```bash
-export HIPPO_CUDA_ARCHITECTURES=90
-```
+The default architecture is `89` for the current Ada GPU. Set
+`CHAMELEON_CUDA_ARCHITECTURES=90` for H800/H100.
 
 ## Build
 
-Configure and build the final no-SEAL target:
-
 ```bash
-cd /root/Hippo-GPU-main
+cd /root/Chameleon-GPU
 
 cmake -S Transformer-CKKS -B Transformer-CKKS/build-final \
   -DCMAKE_BUILD_TYPE=Release \
@@ -92,19 +76,18 @@ cmake -S Transformer-CKKS -B Transformer-CKKS/build-final \
   -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
   -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-11 \
-  -DPROJECT_R_ROOT=/root/Hippo-GPU-main \
-  -DHIPPO_ENABLE_CUDA=ON \
-  -DHIPPO_USE_OPENBLAS=OFF \
-  -DHIPPO_ENABLE_PHANTOM=ON \
-  -DHIPPO_PHANTOM_FHE_ROOT=/root/phantom-fhe-main \
-  -DHIPPO_CUDA_ARCHITECTURES="${HIPPO_CUDA_ARCHITECTURES:-89}" \
-  -DCMAKE_CUDA_ARCHITECTURES="${HIPPO_CUDA_ARCHITECTURES:-89}" \
+  -DCHAMELEON_ENABLE_CUDA=ON \
+  -DCHAMELEON_ENABLE_PHANTOM=ON \
+  -DCHAMELEON_PHANTOM_FHE_ROOT=/root/phantom-fhe-main \
+  -DCHAMELEON_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES:-89}" \
+  -DCMAKE_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES:-89}" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
-cmake --build Transformer-CKKS/build-final --target demo_encoder_24layer -j 16
+cmake --build Transformer-CKKS/build-final \
+  --target demo_encoder_24layer -j 16
 ```
 
-The final build must report:
+Configuration must report:
 
 ```text
 PhantomFHE source runtime enabled
@@ -114,107 +97,69 @@ BLAS backend: disabled; CUDA/cuBLAS is required
 
 ## Run
 
-Use 64 HE threads and 32 MPC threads for the final local measurements:
+One-layer smoke tests:
 
 ```bash
 ./Transformer-CKKS/build-final/demo_encoder_24layer \
-  --model=bert-base --seq=64 --layers=12 \
+  --model=gpt2 --seq=64 --layers=1 \
   --he-threads=64 --mpc-threads=32
 
 ./Transformer-CKKS/build-final/demo_encoder_24layer \
-  --model=bert-base --seq=128 --layers=12 \
+  --model=bert-base --seq=128 --layers=1 \
   --he-threads=64 --mpc-threads=32
 
 ./Transformer-CKKS/build-final/demo_encoder_24layer \
-  --model=bert-large --seq=128 --layers=24 \
+  --model=bert-large --seq=128 --layers=1 \
   --he-threads=64 --mpc-threads=32
 ```
 
-Or run all three:
+Run all full-depth models with `scripts/run_final_models.sh`.
 
-```bash
-scripts/run_final_models.sh
+## Reference Results
+
+Fresh full-depth runs after the Chameleon rename and clean rebuild:
+
+```text
+model                  layers    time         communication    MSE vs plain reference
+gpt2 seq=64            12        13.982 s     1485.014 MB      1.719234e-09
+bert-base seq=128      12        22.311 s     2900.675 MB      1.709936e-08
+bert-large seq=128     24        58.601 s     7399.490 MB      2.168060e-09
 ```
 
-Logs are written to `Transformer-CKKS/build-final/final_runs/`.
+The 12-layer runs each produced 120 stage, 240 conversion and 240 wire-parity
+records. The 24-layer run produced 240 stage, 480 conversion and 480
+wire-parity records. Every layer and aggregate phase-accounting gate passed.
+
+## Profiling
+
+Every layer reports:
+
+- `[conversion-profile]`: every MPC/RLWE/SinC conversion time and
+  communication.
+- `[phase-profile]`: HE compute versus HE/MPC conversion time.
+- `[stage-profile]`: Attention layer, Attention score, Softmax, Attention
+  head, Multi-head attention, LayerNorm1, FC1, GELU, FC2 and LayerNorm2.
+
+`[phase-profile-total] ... accounting_status=PASS` is the accounting gate.
+Setup and plaintext reference work are reported separately.
 
 ## Two-Party Loopback
 
-`scripts/run_final_models.sh` is the standalone local measurement path. To run
-the privacy inference as a real two-party loopback, use the SCI-enabled script
-below. It builds `Transformer-CKKS/build-final-2pc` with
-`TRANSFORMER_CKKS_USE_EZPC_SCI=ON`, then starts two OS processes: Alice listens
-on localhost and Bob connects to the same port.
+Two-party mode is an optional build configuration of this same source:
 
 ```bash
-scripts/run_two_party_loopback.sh
-```
-
-Useful overrides:
-
-```bash
-MODEL=bert-base SEQ=64 LAYERS=1 PORT=18123 \
+MODEL=gpt2 SEQ=64 LAYERS=1 PORT=18123 \
   scripts/run_two_party_loopback.sh
 ```
 
-By default the script uses `/root/EzPC/SCI/build-ninja/install` when present,
-otherwise `/root/EzPC/SCI/build/install`. Override with
-`SCI_INSTALL_PREFIX=/path/to/sci/install` if needed. Logs are written to
-`Transformer-CKKS/build-final-2pc/two_party_loopback/` and contain separate
-`two_party=ALICE` and `two_party=BOB` runs plus socket communication counters.
-
-## Final Validation Results
-
-Measured on this machine with two RTX 4080 SUPER GPUs. The executable uses one
-GPU for the current standalone run.
-
-```text
-model                 layers  total time   avg/layer   communication   MSE vs plain approximate
-bert-base seq=64        12      26.318 s    2.193 s     1871.892 MB     2.694695e-09
-bert-base seq=128       12      35.888 s    2.991 s     3391.315 MB     1.651918e-09
-bert-large seq=128      24     100.401 s    4.183 s     8506.538 MB     2.384219e-09
-```
-
-Per-layer communication in the final default version:
-
-```text
-bert-base seq=64      155.991 MB/layer
-bert-base seq=128     282.610 MB/layer
-bert-large seq=128    354.439 MB/layer
-```
-
-The communication-heavy conversion points are still Softmax MPC-to-slot-RLWE,
-GELU MPC-to-slot-RLWE, and Attention score/head MPC-to-SinC.
+The script creates `Transformer-CKKS/build-final-2pc` only when requested and
+starts separate Alice and Bob OS processes.
 
 ## Dependency Gate
-
-After building, verify that no forbidden libraries are linked:
 
 ```bash
 ldd Transformer-CKKS/build-final/demo_encoder_24layer \
   | egrep -i 'libseal|libhexl|libopenblas|libblas\.so|liblapack' || true
 ```
 
-The expected output is empty. The expected allowed GPU libraries include
-`libPhantom.so`, `libcudart.so`, `libcublas.so`, and `libcublasLt.so`.
-
-## Project Layout
-
-```text
-CKKS-Matrix/          GPU CKKS/RLWE/MLWE primitives, PP-MM, ModPack, Phantom bridge.
-Transformer-CKKS/     final Transformer encoder runtime and demo.
-cmake/                environment helper.
-scripts/              final run script and optional plaintext weight export helper.
-models/               optional local model/plaintext assets.
-third_party/          local third-party notes.
-```
-
-## Notes
-
-- The default path does not require SEAL, HEXL, OpenBLAS, BLAS, or LAPACK.
-- PhantomFHE is required and is built as part of `Transformer-CKKS/build-final`.
-- Accuracy numbers above compare encrypted approximate inference against the
-  same plaintext approximate pipeline. Exact nonlinear approximation error is
-  reported separately by the executable.
-- Build artifacts are intentionally kept under `Transformer-CKKS/build-final`;
-  remove and rebuild that directory when changing CUDA architecture or Phantom.
+Expected output is empty. Phantom, CUDA, cuBLAS and cuBLASLt are allowed.

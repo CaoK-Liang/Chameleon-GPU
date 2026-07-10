@@ -2319,7 +2319,7 @@ std::vector<std::uint64_t> make_keyswitch_output_moduli(
 std::size_t keyswitch_stage1_switch_batch_size(std::size_t switch_component_count) {
     constexpr std::size_t default_batch_size = 32;
     std::size_t requested = default_batch_size;
-    if (const char* env = std::getenv("HIPPO_CUDA_KEYSWITCH_STAGE1_BATCH")) {
+    if (const char* env = std::getenv("CHAMELEON_CUDA_KEYSWITCH_STAGE1_BATCH")) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(env, &end, 10);
         if (end != env) {
@@ -2335,7 +2335,7 @@ std::size_t keyswitch_stage1_switch_batch_size(std::size_t switch_component_coun
 std::size_t keyswitch_group_batch_size(std::size_t group_count) {
     constexpr std::size_t default_batch_size = 2;
     std::size_t requested = default_batch_size;
-    if (const char* env = std::getenv("HIPPO_CUDA_KEYSWITCH_GROUP_BATCH")) {
+    if (const char* env = std::getenv("CHAMELEON_CUDA_KEYSWITCH_GROUP_BATCH")) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(env, &end, 10);
         if (end != env) {
@@ -2351,7 +2351,7 @@ std::size_t keyswitch_group_batch_size(std::size_t group_count) {
 std::size_t keyswitch_independent_group_batch_size(std::size_t group_count) {
     std::size_t requested = group_count;
     if (const char* env =
-            std::getenv("HIPPO_CUDA_KEYSWITCH_INDEPENDENT_GROUP_BATCH")) {
+            std::getenv("CHAMELEON_CUDA_KEYSWITCH_INDEPENDENT_GROUP_BATCH")) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(env, &end, 10);
         if (end != env) {
@@ -3544,7 +3544,7 @@ namespace {
 
 bool gpu_device_memory_pool_enabled() {
     static const bool enabled = [] {
-        const char* env = std::getenv("HIPPO_GPU_DEVICE_MEMORY_POOL");
+        const char* env = std::getenv("CHAMELEON_GPU_DEVICE_MEMORY_POOL");
         if (env == nullptr)
             return true;
         const std::string value(env);

@@ -90,7 +90,7 @@ struct EustonSoftmaxResult {
 };
 
 EustonSoftmaxConfig bert_large_128_euston_softmax_config();
-EustonSoftmaxConfig bert_base_64_euston_softmax_config();
+EustonSoftmaxConfig gpt2_64_euston_softmax_config();
 EustonSoftmaxConfig bert_base_128_euston_softmax_config();
 
 using EustonSoftmaxRuntimeContext = ckks_matrix::GpuCkksBackend;

@@ -104,7 +104,7 @@ struct EustonLayerNormResult {
 
 EustonLayerNormConfig bert_large_128_euston_layernorm_config();
 EustonLayerNormConfig bert_large_256_euston_layernorm_config();
-EustonLayerNormConfig bert_base_64_euston_layernorm_config();
+EustonLayerNormConfig gpt2_64_euston_layernorm_config();
 EustonLayerNormConfig bert_base_128_euston_layernorm_config();
 
 using EustonLayerNormRuntimeContext = ckks_matrix::GpuCkksBackend;

@@ -222,7 +222,7 @@ inline ckks_matrix::gpu::GpuCkksContext make_no_seal_keyswitch_context(
     return key_context;
 }
 
-inline ckks_matrix::HippoGpuModPackSwitchingKey
+inline ckks_matrix::ChameleonGpuModPackSwitchingKey
 make_no_seal_development_switch_key(
     const ckks_matrix::gpu::GpuCkksContext& current_context,
     const ckks_matrix::gpu::GpuCkksContext& key_context,
@@ -243,7 +243,7 @@ make_no_seal_development_switch_key(
         throw std::invalid_argument("invalid no-SEAL switch key polynomial");
     }
 
-    ckks_matrix::HippoGpuModPackSwitchingKey key;
+    ckks_matrix::ChameleonGpuModPackSwitchingKey key;
     key.key_context = key_context;
     key.switch_context = key_context;
     key.switch_component_count = 1;
@@ -302,7 +302,7 @@ make_no_seal_development_switch_key(
     return key;
 }
 
-inline std::vector<ckks_matrix::HippoGpuModPackSwitchingKey>
+inline std::vector<ckks_matrix::ChameleonGpuModPackSwitchingKey>
 make_no_seal_modpack_switching_keys(
     const ckks_matrix::GpuCkksBackend& backend,
     std::size_t rows_per_ciphertext,
@@ -330,7 +330,7 @@ make_no_seal_modpack_switching_keys(
 
     const std::size_t small_dim =
         current_context.poly_modulus_degree / rows_per_ciphertext;
-    std::vector<ckks_matrix::HippoGpuModPackSwitchingKey> keys;
+    std::vector<ckks_matrix::ChameleonGpuModPackSwitchingKey> keys;
     keys.reserve(rows_per_ciphertext);
     for (std::size_t component = 0; component < rows_per_ciphertext;
          ++component) {
@@ -358,7 +358,7 @@ make_no_seal_modpack_switching_keys(
     return keys;
 }
 
-inline std::vector<ckks_matrix::HippoGpuModPackSwitchingKey>
+inline std::vector<ckks_matrix::ChameleonGpuModPackSwitchingKey>
 make_no_seal_development_modpack_switching_keys(
     const ckks_matrix::GpuCkksBackend& backend,
     std::size_t rows_per_ciphertext,

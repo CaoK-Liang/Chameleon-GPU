@@ -2,7 +2,7 @@
 
 #include "gpu_ckks_core.hpp"
 #include "gpu_rlwe_pipeline.hpp"
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
 #include "phantom_gpu_ckks_backend.hpp"
 #endif
 #include "runtime/gpu_coefficient_bridge.hpp"
@@ -66,20 +66,20 @@ inline bool env_enabled_or_default(const char* name, bool default_value) {
 }
 
 inline bool standalone_slot_fastpath_enabled() {
-    return env_enabled_or_default("HIPPO_SLOT_BRIDGE_STANDALONE_FASTPATH",
+    return env_enabled_or_default("CHAMELEON_SLOT_BRIDGE_STANDALONE_FASTPATH",
                                   true);
 }
 
 inline bool phantom_slot_bridge_batch_enabled() {
-    return env_enabled_or_default("HIPPO_PHANTOM_SLOT_BRIDGE_BATCH", true);
+    return env_enabled_or_default("CHAMELEON_PHANTOM_SLOT_BRIDGE_BATCH", true);
 }
 
 inline bool raw_rlwe_batch_wire_enabled() {
-    return env_enabled_or_default("HIPPO_RAW_RLWE_BATCH_WIRE", true);
+    return env_enabled_or_default("CHAMELEON_RAW_RLWE_BATCH_WIRE", true);
 }
 
 inline bool slot_bridge_half_pack_enabled() {
-    return env_enabled_or_default("HIPPO_GPU_SLOT_BRIDGE_HALF_PACK", true);
+    return env_enabled_or_default("CHAMELEON_GPU_SLOT_BRIDGE_HALF_PACK", true);
 }
 
 inline std::uint64_t raw_rlwe_wire_bytes_for_shape(
@@ -140,7 +140,7 @@ inline std::vector<std::complex<double>> half_pack_slot_pair(
     return packed;
 }
 
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
 inline const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*
 phantom_backend_or_null(const ckks_matrix::GpuCkksBackend& backend) {
     if (!phantom_slot_bridge_batch_enabled()) {
@@ -161,7 +161,7 @@ inline bool slot_half_pack_split_available(
     if (!slot_bridge_half_pack_enabled()) {
         return false;
     }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     const auto* phantom_backend = phantom_backend_or_null(backend);
     return phantom_backend != nullptr &&
            phantom_backend->has_phantom_evaluation_keys();
@@ -181,7 +181,7 @@ split_half_packed_slot_ciphertexts(
         throw std::invalid_argument(
             "GPU slot half-pack transfer count mismatch");
     }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     const auto* phantom_backend = phantom_backend_or_null(backend);
     if (phantom_backend == nullptr ||
         !phantom_backend->has_phantom_evaluation_keys()) {
@@ -343,7 +343,7 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return result;
         }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
         if (const auto* phantom_backend =
                 gpu_slot_bridge_detail::phantom_backend_or_null(backend)) {
             result.ciphertexts =
@@ -621,7 +621,7 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
             throw std::invalid_argument(
                 "GPU slot-RLWE-to-MPC ring degree mismatch");
         }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
         if (const auto* phantom_backend =
                 gpu_slot_bridge_detail::phantom_backend_or_null(backend)) {
             const auto decoded_batches =

@@ -1,112 +1,112 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(hippo_transformer_ckks LANGUAGES C CXX)
+project(chameleon_transformer_ckks LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(HIPPO_ENABLE_CUDA "Enable Hippo CUDA acceleration" ON)
-option(HIPPO_ENABLE_NVTX "Enable NVTX ranges for Nsight Systems profiling" ON)
-set(HIPPO_USE_OPENBLAS OFF CACHE BOOL
-    "Removed: Hippo-GPU Transformer builds use CUDA/cuBLAS, not CPU OpenBLAS" FORCE)
-set(HIPPO_CUDA_ARCHITECTURES "89" CACHE STRING
-    "CUDA architectures for Hippo GPU kernels; 89 matches RTX 4080/4090 Ada GPUs, use 90 for H800/H100")
-if(HIPPO_ENABLE_CUDA)
+option(CHAMELEON_ENABLE_CUDA "Enable Chameleon CUDA acceleration" ON)
+option(CHAMELEON_ENABLE_NVTX "Enable NVTX ranges for Nsight Systems profiling" ON)
+set(CHAMELEON_USE_OPENBLAS OFF CACHE BOOL
+    "Removed: Chameleon-GPU Transformer builds use CUDA/cuBLAS, not CPU OpenBLAS" FORCE)
+set(CHAMELEON_CUDA_ARCHITECTURES "89" CACHE STRING
+    "CUDA architectures for Chameleon GPU kernels; 89 matches RTX 4080/4090 Ada GPUs, use 90 for H800/H100")
+if(CHAMELEON_ENABLE_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    message(STATUS "Hippo CUDA PP-MM enabled, architectures=${HIPPO_CUDA_ARCHITECTURES}")
+    message(STATUS "Chameleon CUDA PP-MM enabled, architectures=${CHAMELEON_CUDA_ARCHITECTURES}")
 endif()
-set(HIPPO_HAS_NVTX OFF)
-set(HIPPO_NVTX_USE_LEGACY OFF)
-if(HIPPO_ENABLE_CUDA AND HIPPO_ENABLE_NVTX)
+set(CHAMELEON_HAS_NVTX OFF)
+set(CHAMELEON_NVTX_USE_LEGACY OFF)
+if(CHAMELEON_ENABLE_CUDA AND CHAMELEON_ENABLE_NVTX)
     include(CheckIncludeFileCXX)
-    set(_HIPPO_SAVED_CMAKE_REQUIRED_INCLUDES "${CMAKE_REQUIRED_INCLUDES}")
+    set(_CHAMELEON_SAVED_CMAKE_REQUIRED_INCLUDES "${CMAKE_REQUIRED_INCLUDES}")
     set(CMAKE_REQUIRED_INCLUDES "${CUDAToolkit_INCLUDE_DIRS}")
-    check_include_file_cxx("nvtx3/nvToolsExt.h" HIPPO_HAS_NVTX3_HEADER)
-    set(CMAKE_REQUIRED_INCLUDES "${_HIPPO_SAVED_CMAKE_REQUIRED_INCLUDES}")
-    unset(_HIPPO_SAVED_CMAKE_REQUIRED_INCLUDES)
+    check_include_file_cxx("nvtx3/nvToolsExt.h" CHAMELEON_HAS_NVTX3_HEADER)
+    set(CMAKE_REQUIRED_INCLUDES "${_CHAMELEON_SAVED_CMAKE_REQUIRED_INCLUDES}")
+    unset(_CHAMELEON_SAVED_CMAKE_REQUIRED_INCLUDES)
 
-    if(HIPPO_HAS_NVTX3_HEADER)
-        set(HIPPO_HAS_NVTX ON)
+    if(CHAMELEON_HAS_NVTX3_HEADER)
+        set(CHAMELEON_HAS_NVTX ON)
         message(STATUS "NVTX profiling ranges enabled: header-only NVTX3")
     else()
-        find_library(HIPPO_NVTOOLSEXT_LIBRARY
+        find_library(CHAMELEON_NVTOOLSEXT_LIBRARY
             NAMES nvToolsExt
             PATHS
                 "${CUDAToolkit_LIBRARY_DIR}"
                 "${CUDAToolkit_TARGET_DIR}/lib"
                 "${CUDAToolkit_TARGET_DIR}/lib64"
             NO_DEFAULT_PATH)
-        if(HIPPO_NVTOOLSEXT_LIBRARY)
-            set(HIPPO_HAS_NVTX ON)
-            set(HIPPO_NVTX_USE_LEGACY ON)
-            message(STATUS "NVTX profiling ranges enabled: ${HIPPO_NVTOOLSEXT_LIBRARY}")
+        if(CHAMELEON_NVTOOLSEXT_LIBRARY)
+            set(CHAMELEON_HAS_NVTX ON)
+            set(CHAMELEON_NVTX_USE_LEGACY ON)
+            message(STATUS "NVTX profiling ranges enabled: ${CHAMELEON_NVTOOLSEXT_LIBRARY}")
         else()
-            message(WARNING "HIPPO_ENABLE_NVTX=ON but NVTX3 headers/libnvToolsExt were not found; NVTX ranges disabled")
+            message(WARNING "CHAMELEON_ENABLE_NVTX=ON but NVTX3 headers/libnvToolsExt were not found; NVTX ranges disabled")
         endif()
     endif()
 endif()
-set(HIPPO_PHANTOM_FHE_ROOT "/root/phantom-fhe-main" CACHE PATH
+set(CHAMELEON_PHANTOM_FHE_ROOT "/root/phantom-fhe-main" CACHE PATH
     "PhantomFHE source or install root for later CKKS evaluator GPU prototyping")
-option(HIPPO_ENABLE_PHANTOM "Enable PhantomFHE as the no-SEAL CKKS runtime/key source" ON)
-if(HIPPO_ENABLE_PHANTOM)
-    if(NOT HIPPO_ENABLE_CUDA)
-        message(FATAL_ERROR "HIPPO_ENABLE_PHANTOM requires HIPPO_ENABLE_CUDA=ON")
+option(CHAMELEON_ENABLE_PHANTOM "Enable PhantomFHE as the no-SEAL CKKS runtime/key source" ON)
+if(CHAMELEON_ENABLE_PHANTOM)
+    if(NOT CHAMELEON_ENABLE_CUDA)
+        message(FATAL_ERROR "CHAMELEON_ENABLE_PHANTOM requires CHAMELEON_ENABLE_CUDA=ON")
     endif()
-    if(EXISTS "${HIPPO_PHANTOM_FHE_ROOT}/CMakeLists.txt")
+    if(EXISTS "${CHAMELEON_PHANTOM_FHE_ROOT}/CMakeLists.txt")
         set(PHANTOM_ENABLE_EXAMPLE OFF CACHE BOOL "Build PhantomFHE examples" FORCE)
         set(PHANTOM_ENABLE_BENCH OFF CACHE BOOL "Build PhantomFHE benchmarks" FORCE)
         set(PHANTOM_ENABLE_TEST OFF CACHE BOOL "Build PhantomFHE tests" FORCE)
         set(PHANTOM_ENABLE_PYTHON_BINDING OFF CACHE BOOL "Build PhantomFHE python binding" FORCE)
         set(PHANTOM_USE_CUDA_PTX ON CACHE BOOL "Enable Phantom CUDA PTX" FORCE)
-        include_directories(BEFORE "${HIPPO_PHANTOM_FHE_ROOT}/include")
+        include_directories(BEFORE "${CHAMELEON_PHANTOM_FHE_ROOT}/include")
         add_subdirectory(
-            "${HIPPO_PHANTOM_FHE_ROOT}"
+            "${CHAMELEON_PHANTOM_FHE_ROOT}"
             "${CMAKE_CURRENT_BINARY_DIR}/phantom-fhe")
-        target_include_directories(Phantom PUBLIC "${HIPPO_PHANTOM_FHE_ROOT}/include")
+        target_include_directories(Phantom PUBLIC "${CHAMELEON_PHANTOM_FHE_ROOT}/include")
         set_target_properties(Phantom PROPERTIES
-            CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
-        set(HIPPO_PHANTOM_TARGET Phantom)
-        set(HIPPO_PHANTOM_INCLUDE_DIR "${HIPPO_PHANTOM_FHE_ROOT}/include")
-        message(STATUS "PhantomFHE source runtime enabled: ${HIPPO_PHANTOM_FHE_ROOT}")
+            CUDA_ARCHITECTURES "${CHAMELEON_CUDA_ARCHITECTURES}")
+        set(CHAMELEON_PHANTOM_TARGET Phantom)
+        set(CHAMELEON_PHANTOM_INCLUDE_DIR "${CHAMELEON_PHANTOM_FHE_ROOT}/include")
+        message(STATUS "PhantomFHE source runtime enabled: ${CHAMELEON_PHANTOM_FHE_ROOT}")
     else()
         find_path(PHANTOM_FHE_INCLUDE_DIR
             NAMES phantom.h
-            PATHS "${HIPPO_PHANTOM_FHE_ROOT}/include"
+            PATHS "${CHAMELEON_PHANTOM_FHE_ROOT}/include"
             NO_DEFAULT_PATH)
         find_library(PHANTOM_FHE_LIBRARY
             NAMES Phantom
             PATHS
-                "${HIPPO_PHANTOM_FHE_ROOT}/build/lib"
-                "${HIPPO_PHANTOM_FHE_ROOT}/build/release/lib"
-                "${HIPPO_PHANTOM_FHE_ROOT}/lib"
+                "${CHAMELEON_PHANTOM_FHE_ROOT}/build/lib"
+                "${CHAMELEON_PHANTOM_FHE_ROOT}/build/release/lib"
+                "${CHAMELEON_PHANTOM_FHE_ROOT}/lib"
             NO_DEFAULT_PATH)
         if(NOT PHANTOM_FHE_INCLUDE_DIR)
-            message(FATAL_ERROR "PhantomFHE headers not found below ${HIPPO_PHANTOM_FHE_ROOT}/include")
+            message(FATAL_ERROR "PhantomFHE headers not found below ${CHAMELEON_PHANTOM_FHE_ROOT}/include")
         endif()
         if(NOT PHANTOM_FHE_LIBRARY)
             message(FATAL_ERROR
-                "PhantomFHE library not found. Build it first under ${HIPPO_PHANTOM_FHE_ROOT}/build, "
-                "then reconfigure with HIPPO_ENABLE_PHANTOM=ON.")
+                "PhantomFHE library not found. Build it first under ${CHAMELEON_PHANTOM_FHE_ROOT}/build, "
+                "then reconfigure with CHAMELEON_ENABLE_PHANTOM=ON.")
         endif()
         add_library(PhantomFHE::Phantom SHARED IMPORTED)
         set_target_properties(PhantomFHE::Phantom PROPERTIES
             IMPORTED_LOCATION "${PHANTOM_FHE_LIBRARY}"
             INTERFACE_INCLUDE_DIRECTORIES "${PHANTOM_FHE_INCLUDE_DIR}")
-        set(HIPPO_PHANTOM_TARGET PhantomFHE::Phantom)
-        set(HIPPO_PHANTOM_INCLUDE_DIR "${PHANTOM_FHE_INCLUDE_DIR}")
+        set(CHAMELEON_PHANTOM_TARGET PhantomFHE::Phantom)
+        set(CHAMELEON_PHANTOM_INCLUDE_DIR "${PHANTOM_FHE_INCLUDE_DIR}")
         message(STATUS "PhantomFHE detected: ${PHANTOM_FHE_LIBRARY}")
     endif()
 endif()
 
-get_filename_component(HIPPO_DEFAULT_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
-set(PROJECT_R_ROOT "${HIPPO_DEFAULT_ROOT}" CACHE PATH "Hippo root")
+get_filename_component(CHAMELEON_DEFAULT_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(CHAMELEON_ROOT "${CHAMELEON_DEFAULT_ROOT}" CACHE PATH "Chameleon root")
 
-if(NOT HIPPO_ENABLE_CUDA)
-    message(FATAL_ERROR "Hippo-GPU no-SEAL Transformer build requires HIPPO_ENABLE_CUDA=ON")
+if(NOT CHAMELEON_ENABLE_CUDA)
+    message(FATAL_ERROR "Chameleon-GPU no-SEAL Transformer build requires CHAMELEON_ENABLE_CUDA=ON")
 endif()
 message(STATUS "SEAL/HEXL compatibility removed; configuring Transformer no-SEAL targets only")
 
@@ -117,8 +117,8 @@ find_package(Threads REQUIRED)
 set(TRANSFORMER_CKKS_BLAS_BACKEND "NONE")
 message(STATUS "BLAS backend: disabled; CUDA/cuBLAS is required")
 
-set(CKKS_MATRIX_SRC_DIR "${PROJECT_R_ROOT}/CKKS-Matrix/src")
-if(HIPPO_ENABLE_CUDA)
+set(CKKS_MATRIX_SRC_DIR "${CHAMELEON_ROOT}/CKKS-Matrix/src")
+if(CHAMELEON_ENABLE_CUDA)
     set(CKKS_MATRIX_CUDA_SOURCES
         "${CKKS_MATRIX_SRC_DIR}/cuda_ppmm.cu"
         "${CKKS_MATRIX_SRC_DIR}/gpu_ckks_core.cu")
@@ -132,16 +132,16 @@ set(CKKS_MATRIX_LIGHT_SOURCES
     "${CKKS_MATRIX_SRC_DIR}/matrix.cpp"
     "${CKKS_MATRIX_SRC_DIR}/timing.cpp")
 set(CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES)
-if(HIPPO_ENABLE_PHANTOM)
+if(CHAMELEON_ENABLE_PHANTOM)
     list(APPEND CKKS_MATRIX_NO_SEAL_PHANTOM_SOURCES
         "${CKKS_MATRIX_SRC_DIR}/phantom_ckks_runtime.cu"
         "${CKKS_MATRIX_SRC_DIR}/phantom_gpu_ckks_backend.cu")
 endif()
 
-option(TRANSFORMER_CKKS_USE_EZPC_SCI "Enable EzPC/SCI two-party support" ON)
+option(TRANSFORMER_CKKS_USE_EZPC_SCI "Enable EzPC/SCI two-party support" OFF)
 set(TRANSFORMER_CKKS_SOFTMAX_COMPILE_ARCH "" CACHE STRING
     "Optional -march override for the softmax_euston target")
-set(EZPC_ROOT "${PROJECT_R_ROOT}/EzPC" CACHE PATH "EzPC root")
+set(EZPC_ROOT "${CHAMELEON_ROOT}/EzPC" CACHE PATH "EzPC root")
 option(TRANSFORMER_CKKS_USE_VOLE_OT "Use Ferret/SilentOT-backed EzPC SCI" OFF)
 if(TRANSFORMER_CKKS_USE_EZPC_SCI)
     if(TRANSFORMER_CKKS_USE_VOLE_OT)
@@ -179,15 +179,15 @@ function(configure_transformer_demo target_name)
         "${CKKS_MATRIX_SRC_DIR}")
 
     target_compile_definitions(${target_name} PRIVATE
-        HIPPO_ENABLE_PHANTOM=$<BOOL:${HIPPO_ENABLE_PHANTOM}>
-        HIPPO_ENABLE_NVTX=$<BOOL:${HIPPO_HAS_NVTX}>
-        HIPPO_NVTX_USE_LEGACY=$<BOOL:${HIPPO_NVTX_USE_LEGACY}>)
+        CHAMELEON_ENABLE_PHANTOM=$<BOOL:${CHAMELEON_ENABLE_PHANTOM}>
+        CHAMELEON_ENABLE_NVTX=$<BOOL:${CHAMELEON_HAS_NVTX}>
+        CHAMELEON_NVTX_USE_LEGACY=$<BOOL:${CHAMELEON_NVTX_USE_LEGACY}>)
 
-    if(HIPPO_ENABLE_CUDA)
+    if(CHAMELEON_ENABLE_CUDA)
         target_compile_definitions(${target_name} PRIVATE
             CKKS_MATRIX_HAS_PPMM_BACKEND=1)
     endif()
-    if(HIPPO_ENABLE_CUDA)
+    if(CHAMELEON_ENABLE_CUDA)
         target_compile_definitions(${target_name} PRIVATE
             CKKS_MATRIX_USE_CUDA_PPMM=1)
     endif()
@@ -218,23 +218,23 @@ function(configure_transformer_demo target_name)
         target_link_libraries(${target_name} PRIVATE supc++)
     endif()
 
-    if(HIPPO_ENABLE_CUDA)
+    if(CHAMELEON_ENABLE_CUDA)
         target_link_libraries(${target_name} PRIVATE
             CUDA::cudart
             CUDA::cublas)
-        if(HIPPO_NVTX_USE_LEGACY AND HIPPO_NVTOOLSEXT_LIBRARY)
+        if(CHAMELEON_NVTX_USE_LEGACY AND CHAMELEON_NVTOOLSEXT_LIBRARY)
             target_link_libraries(${target_name} PRIVATE
-                "${HIPPO_NVTOOLSEXT_LIBRARY}")
+                "${CHAMELEON_NVTOOLSEXT_LIBRARY}")
         endif()
         set_target_properties(${target_name} PROPERTIES
-            CUDA_ARCHITECTURES "${HIPPO_CUDA_ARCHITECTURES}")
+            CUDA_ARCHITECTURES "${CHAMELEON_CUDA_ARCHITECTURES}")
     endif()
 
-    if(HIPPO_ENABLE_PHANTOM)
+    if(CHAMELEON_ENABLE_PHANTOM)
         target_include_directories(${target_name} PRIVATE
-            "${HIPPO_PHANTOM_INCLUDE_DIR}")
+            "${CHAMELEON_PHANTOM_INCLUDE_DIR}")
         target_link_libraries(${target_name} PRIVATE
-            ${HIPPO_PHANTOM_TARGET})
+            ${CHAMELEON_PHANTOM_TARGET})
     endif()
 
     if(TRANSFORMER_CKKS_USE_EZPC_SCI)

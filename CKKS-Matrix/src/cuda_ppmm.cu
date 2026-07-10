@@ -102,7 +102,7 @@ size_t left_digit_gemm_batch_size(size_t left_digits) {
     if (left_digits == 0)
         return 0;
     size_t requested = std::min<size_t>(2, left_digits);
-    if (const char* env = std::getenv("HIPPO_CUDA_PPMM_LEFT_DIGIT_BATCH")) {
+    if (const char* env = std::getenv("CHAMELEON_CUDA_PPMM_LEFT_DIGIT_BATCH")) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(env, &end, 10);
         if (end != env) {
@@ -120,7 +120,7 @@ size_t left_digit_gemm_batch_size_float32(size_t left_digits) {
         return 0;
     size_t requested = std::min<size_t>(4, left_digits);
     if (const char* env =
-            std::getenv("HIPPO_CUDA_PPMM_UA_FLOAT32_LEFT_DIGIT_BATCH")) {
+            std::getenv("CHAMELEON_CUDA_PPMM_UA_FLOAT32_LEFT_DIGIT_BATCH")) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(env, &end, 10);
         if (end != env) {
@@ -151,19 +151,19 @@ bool env_enabled_or_default(const char* name, bool default_value) {
 }
 
 bool fused_ua_enabled() {
-    return env_enabled("HIPPO_CUDA_PPMM_UA_FUSED");
+    return env_enabled("CHAMELEON_CUDA_PPMM_UA_FUSED");
 }
 
 bool float32_ua_enabled() {
-    return env_enabled_or_default("HIPPO_CUDA_PPMM_UA_FLOAT32", true);
+    return env_enabled_or_default("CHAMELEON_CUDA_PPMM_UA_FLOAT32", true);
 }
 
 bool grouped_ua_gemm_enabled() {
-    return env_enabled_or_default("HIPPO_CUDA_PPMM_UA_GROUPED_GEMM", false);
+    return env_enabled_or_default("CHAMELEON_CUDA_PPMM_UA_GROUPED_GEMM", false);
 }
 
 int fused_ua_version() {
-    const char* env = std::getenv("HIPPO_CUDA_PPMM_UA_FUSED_VERSION");
+    const char* env = std::getenv("CHAMELEON_CUDA_PPMM_UA_FUSED_VERSION");
     if (env == nullptr)
         return 1;
     char* end = nullptr;
@@ -224,17 +224,17 @@ bool fp32_digit_bits_exact(uint32_t digit_bits, size_t shared_dim) {
 }
 
 uint32_t choose_float32_digit_bits(size_t shared_dim) {
-    if (const char* env = std::getenv("HIPPO_CUDA_PPMM_UA_DIGIT_BITS")) {
+    if (const char* env = std::getenv("CHAMELEON_CUDA_PPMM_UA_DIGIT_BITS")) {
         char* end = nullptr;
         const unsigned long parsed = std::strtoul(env, &end, 10);
         if (end != env) {
             if (parsed < 6 || parsed > 8)
                 throw std::invalid_argument(
-                    "HIPPO_CUDA_PPMM_UA_DIGIT_BITS must be 6, 7, or 8");
+                    "CHAMELEON_CUDA_PPMM_UA_DIGIT_BITS must be 6, 7, or 8");
             const uint32_t digit_bits = static_cast<uint32_t>(parsed);
             if (!fp32_digit_bits_exact(digit_bits, shared_dim)) {
                 throw std::invalid_argument(
-                    "HIPPO_CUDA_PPMM_UA_DIGIT_BITS is too large for exact "
+                    "CHAMELEON_CUDA_PPMM_UA_DIGIT_BITS is too large for exact "
                     "FP32 accumulation at this shared dimension");
             }
             return digit_bits;
@@ -2260,7 +2260,7 @@ void compute_signed_times_unsigned_all_towers_device(
 }  // namespace
 
 bool is_enabled() {
-    const char* env = std::getenv("HIPPO_CUDA_PPMM");
+    const char* env = std::getenv("CHAMELEON_CUDA_PPMM");
     if (env != nullptr && std::string(env) == "0")
         return false;
 
@@ -2274,7 +2274,7 @@ bool is_enabled() {
 }
 
 bool force_all() {
-    const char* env = std::getenv("HIPPO_CUDA_PPMM");
+    const char* env = std::getenv("CHAMELEON_CUDA_PPMM");
     return env != nullptr && (std::string(env) == "1" || std::string(env) == "force" ||
                               std::string(env) == "all");
 }
@@ -2301,12 +2301,12 @@ uint32_t last_ua_digit_bits() {
 
 const char* last_ua_path_label() {
     if (g_last_ua_used_fused)
-        return "Hippo GPU MLWE UA = U * A [fused integer/RNS]";
+        return "Chameleon GPU MLWE UA = U * A [fused integer/RNS]";
     if (g_last_ua_used_float32 && g_last_ua_used_grouped_gemm)
-        return "Hippo GPU MLWE UA = U * A [digit-panel cuBLAS batched SGEMM FP32]";
+        return "Chameleon GPU MLWE UA = U * A [digit-panel cuBLAS batched SGEMM FP32]";
     if (g_last_ua_used_float32)
-        return "Hippo GPU MLWE UA = U * A [digit-panel cuBLAS SGEMM FP32]";
-    return "Hippo GPU MLWE UA = U * A [digit-panel cuBLAS DGEMM]";
+        return "Chameleon GPU MLWE UA = U * A [digit-panel cuBLAS SGEMM FP32]";
+    return "Chameleon GPU MLWE UA = U * A [digit-panel cuBLAS DGEMM]";
 }
 
 void compute_ub_tower(

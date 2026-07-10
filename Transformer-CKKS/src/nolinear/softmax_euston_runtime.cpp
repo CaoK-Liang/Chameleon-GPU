@@ -58,7 +58,7 @@ double ckks_scale(const EustonSoftmaxConfig& config) {
 }
 
 bool softmax_debug_scales_enabled() {
-    const char* env = std::getenv("HIPPO_SOFTMAX_DEBUG_SCALES");
+    const char* env = std::getenv("CHAMELEON_SOFTMAX_DEBUG_SCALES");
     return env != nullptr && std::string(env) != "0" &&
            std::string(env) != "false" && std::string(env) != "FALSE";
 }
@@ -225,7 +225,8 @@ void validate_runtime_context_matches_config(
         throw std::invalid_argument(
             "Euston Softmax GPU runtime poly_modulus_degree mismatch");
     }
-    if (level.coeff_moduli.size() != config.coeff_modulus_bits.size()) {
+    if (config.coeff_modulus_bits.size() < 2 ||
+        level.coeff_moduli.size() + 1 != config.coeff_modulus_bits.size()) {
         throw std::invalid_argument(
             "Euston Softmax GPU runtime modulus count mismatch");
     }
@@ -238,7 +239,7 @@ void validate_runtime_context_matches_config(
     }
     if (!runtime_context.has_secret_key()) {
         throw std::invalid_argument(
-            "Euston Softmax no-SEAL runtime needs a Hippo-owned secret key");
+            "Euston Softmax no-SEAL runtime needs a Chameleon-owned secret key");
     }
 }
 
@@ -1042,17 +1043,8 @@ ckks_matrix::GpuPackedRlweCiphertexts eval_exp_gpu(
     transformer_ckks::runtime::ScopedNvtxRange range(
         "softmax_euston.HE exp approximation");
     const auto start = Clock::now();
-    auto input = ciphertexts;
-    const ckks_matrix::GpuCkksLevelInfo level =
-        runtime_context.level_info(input.parms_id);
-    if (static_cast<double>(level.coeff_moduli.back()) >
-        4.0 * ckks_scale(config)) {
-        input = no_seal_eval::mod_switch_to(
-            runtime_context, input,
-            runtime_context.next_parms_id(input.parms_id));
-    }
     auto output = cipher_exp_5_euston_gpu(
-        runtime_context, evaluation_keys, config, input,
+        runtime_context, evaluation_keys, config, ciphertexts,
         ckks_scale(config));
     stage.online_ms = elapsed_ms(start);
     return output;
@@ -1378,7 +1370,7 @@ EustonSoftmaxConfig bert_large_128_euston_softmax_config() {
     return config;
 }
 
-EustonSoftmaxConfig bert_base_64_euston_softmax_config() {
+EustonSoftmaxConfig gpt2_64_euston_softmax_config() {
     EustonSoftmaxConfig config;
     config.sequence_length = 64;
     config.num_heads = 12;

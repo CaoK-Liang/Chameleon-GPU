@@ -53,7 +53,7 @@ struct LinearScoreResult {
 
 LinearScoreConfig bert_large_128_score_config();
 LinearScoreConfig bert_large_256_score_config();
-LinearScoreConfig bert_base_64_score_config();
+LinearScoreConfig gpt2_64_score_config();
 LinearScoreConfig bert_base_128_score_config();
 
 std::vector<std::uint32_t> linear_score_galois_elts(

@@ -402,7 +402,7 @@ gpu::GpuDeviceRlweCiphertext import_phantom_ciphertext_to_gpu(
             ciphertext.data(),
             imported.word_count() * sizeof(std::uint64_t),
             cudaMemcpyDeviceToDevice),
-        "copy Phantom ciphertext to Hippo GPU ciphertext");
+        "copy Phantom ciphertext to Chameleon GPU ciphertext");
     return imported;
 }
 
@@ -425,7 +425,7 @@ void export_gpu_ciphertext_to_phantom(
             ciphertext.word_count() * sizeof(std::uint64_t),
             cudaMemcpyDeviceToDevice,
             cudaStreamPerThread),
-        "copy Hippo GPU ciphertext to Phantom ciphertext");
+        "copy Chameleon GPU ciphertext to Phantom ciphertext");
     check_cuda_runtime(
         cudaStreamSynchronize(cudaStreamPerThread),
         "synchronize Phantom ciphertext export");

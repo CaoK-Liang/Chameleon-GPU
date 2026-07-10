@@ -171,7 +171,8 @@ void validate_runtime_context_matches_config(
         throw std::invalid_argument(
             "attention_head GPU runtime poly_modulus_degree mismatch");
     }
-    if (level.coeff_moduli.size() != config.coeff_modulus_bits.size()) {
+    if (config.coeff_modulus_bits.size() < 2 ||
+        level.coeff_moduli.size() + 1 != config.coeff_modulus_bits.size()) {
         throw std::invalid_argument(
             "attention_head GPU runtime modulus count mismatch");
     }
@@ -184,7 +185,7 @@ void validate_runtime_context_matches_config(
     }
     if (!runtime_context.has_secret_key()) {
         throw std::invalid_argument(
-            "attention_head no-SEAL runtime needs a Hippo-owned secret key");
+            "attention_head no-SEAL runtime needs a Chameleon-owned secret key");
     }
 }
 
@@ -432,7 +433,7 @@ AttentionHeadResult run_attention_head(
     if (key_bundle.evaluation_keys.relin_keys.find(parms_id) ==
         key_bundle.evaluation_keys.relin_keys.end()) {
         throw std::invalid_argument(
-            "attention_head missing Hippo-owned relin key");
+            "attention_head missing Chameleon-owned relin key");
     }
     for (const std::uint32_t galois_elt :
          attention_head_galois_elts(config)) {
@@ -440,7 +441,7 @@ AttentionHeadResult run_attention_head(
                 std::make_pair(parms_id, galois_elt)) ==
             key_bundle.evaluation_keys.galois_keys.end()) {
             throw std::invalid_argument(
-                "attention_head missing Hippo-owned Galois key");
+                "attention_head missing Chameleon-owned Galois key");
         }
     }
 
@@ -617,7 +618,7 @@ AttentionHeadConfig bert_large_256_attention_head_config() {
     return config;
 }
 
-AttentionHeadConfig bert_base_64_attention_head_config() {
+AttentionHeadConfig gpt2_64_attention_head_config() {
     AttentionHeadConfig config;
     config.sequence_length = 64;
     config.hidden_size = kBertBaseHiddenSize;
@@ -630,7 +631,7 @@ AttentionHeadConfig bert_base_64_attention_head_config() {
 }
 
 AttentionHeadConfig bert_base_128_attention_head_config() {
-    AttentionHeadConfig config = bert_base_64_attention_head_config();
+    AttentionHeadConfig config = gpt2_64_attention_head_config();
     config.sequence_length = 128;
     return config;
 }

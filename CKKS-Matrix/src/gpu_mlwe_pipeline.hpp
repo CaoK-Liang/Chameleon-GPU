@@ -16,7 +16,7 @@ class GpuDeviceMlweMatrixCiphertext;
 
 namespace ckks_matrix {
 
-using HippoGpuModPackSwitchingKey = gpu::GpuRlweSwitchKey;
+using ChameleonGpuModPackSwitchingKey = gpu::GpuRlweSwitchKey;
 
 struct GpuMlweMatrixCiphertext {
     GpuBackendParmsId parms_id{};
@@ -58,7 +58,7 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
 GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
     const GpuCkksBackend& backend,
     const GpuMlweMatrixCiphertext& state,
-    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    const std::vector<ChameleonGpuModPackSwitchingKey>& switching_keys,
     std::size_t rows_per_ciphertext,
     bool open_mp,
     PtCtTimingStats* timings);
@@ -68,7 +68,7 @@ bool gpu_modpack_device_key_cache_enabled();
 bool gpu_modpack_device_key_preupload_enabled();
 
 bool preload_gpu_modpack_switching_keys(
-    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    const std::vector<ChameleonGpuModPackSwitchingKey>& switching_keys,
     std::size_t rows_per_ciphertext);
 
 }  // namespace ckks_matrix

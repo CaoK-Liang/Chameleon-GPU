@@ -129,7 +129,7 @@ bool same_gpu_context_moduli(
 }
 
 const gpu::GpuCkksContext& effective_switch_context(
-    const HippoGpuModPackSwitchingKey& key) {
+    const ChameleonGpuModPackSwitchingKey& key) {
     return key.switch_context.coeff_moduli.empty()
                ? key.key_context
                : key.switch_context;
@@ -150,7 +150,7 @@ std::size_t mlwe_rescale_strip_batch_size(std::size_t strip_count) {
         return 0;
     }
     std::size_t requested = std::min<std::size_t>(2, strip_count);
-    if (const char* env = std::getenv("HIPPO_GPU_MLWE_RESCALE_STRIP_BATCH")) {
+    if (const char* env = std::getenv("CHAMELEON_GPU_MLWE_RESCALE_STRIP_BATCH")) {
         char* end = nullptr;
         const unsigned long long parsed = std::strtoull(env, &end, 10);
         if (end != env) {
@@ -164,7 +164,7 @@ std::size_t mlwe_rescale_strip_batch_size(std::size_t strip_count) {
 }
 
 const gpu::GpuDeviceUint64Buffer& upload_batched_modpack_switching_keys(
-    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    const std::vector<ChameleonGpuModPackSwitchingKey>& switching_keys,
     std::size_t rows_per_ciphertext,
     std::size_t key_component_count,
     const gpu::GpuCkksContext& key_context,
@@ -227,16 +227,16 @@ const gpu::GpuDeviceUint64Buffer& upload_batched_modpack_switching_keys(
 }  // namespace
 
 bool gpu_modpack_device_key_cache_enabled() {
-    return env_enabled_or_default("HIPPO_MODPACK_DEVICE_KEY_CACHE", true);
+    return env_enabled_or_default("CHAMELEON_MODPACK_DEVICE_KEY_CACHE", true);
 }
 
 bool gpu_modpack_device_key_preupload_enabled() {
     return gpu_modpack_device_key_cache_enabled() &&
-           env_enabled_or_default("HIPPO_MODPACK_PREUPLOAD", true);
+           env_enabled_or_default("CHAMELEON_MODPACK_PREUPLOAD", true);
 }
 
 bool preload_gpu_modpack_switching_keys(
-    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    const std::vector<ChameleonGpuModPackSwitchingKey>& switching_keys,
     std::size_t rows_per_ciphertext) {
     if (!gpu_modpack_device_key_preupload_enabled()) {
         return false;
@@ -246,7 +246,7 @@ bool preload_gpu_modpack_switching_keys(
     }
     if (switching_keys.size() < rows_per_ciphertext) {
         throw std::invalid_argument(
-            "GPU MLWE ModPack preupload requires Hippo-owned switching keys");
+            "GPU MLWE ModPack preupload requires Chameleon-owned switching keys");
     }
     const auto& first_key = switching_keys.front();
     if (first_key.switch_component_count != 1) {
@@ -303,7 +303,7 @@ GpuMlweMatrixCiphertext decompose_gpu_rlwe_to_mlwe_timed(
     if (timings != nullptr) {
         timings->rlwe_to_mlwe_micros = micros;
     }
-    print_accumulated_micros("Hippo GPU MLWE RLWE->MLWE decompose", micros);
+    print_accumulated_micros("Chameleon GPU MLWE RLWE->MLWE decompose", micros);
     return state;
 }
 
@@ -365,7 +365,7 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
         timings->plain_encode_cache_hit = plain_cache_hit;
     }
     print_accumulated_micros(
-        "Hippo GPU MLWE encode plaintext U", encode_micros);
+        "Chameleon GPU MLWE encode plaintext U", encode_micros);
 
     const auto setup_start = std::chrono::steady_clock::now();
     const auto reducers = build_reducers(current_level.coeff_moduli);
@@ -374,7 +374,7 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
     if (timings != nullptr) {
         timings->ppmm_setup_micros = setup_micros;
     }
-    print_accumulated_micros("Hippo GPU MLWE PP-MM setup", setup_micros);
+    print_accumulated_micros("Chameleon GPU MLWE PP-MM setup", setup_micros);
 
     gpu::GpuDeviceMlweMatrixCiphertext device_products(
         shape.plaintext_rows, shape.ciphertext_cols,
@@ -397,7 +397,7 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
         if (timings != nullptr) {
             timings->ub_micros = micros;
         }
-        print_accumulated_micros("Hippo GPU MLWE UB = U * B", micros);
+        print_accumulated_micros("Chameleon GPU MLWE UB = U * B", micros);
     }
 
     {
@@ -462,14 +462,14 @@ GpuMlweMatrixCiphertext multiply_plain_mlwe_matrix_timed(
     if (timings != nullptr) {
         timings->mlwe_rescale_micros = rescale_micros;
     }
-    print_accumulated_micros("Hippo GPU MLWE rescale", rescale_micros);
+    print_accumulated_micros("Chameleon GPU MLWE rescale", rescale_micros);
     return result;
 }
 
 GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
     const GpuCkksBackend& backend,
     const GpuMlweMatrixCiphertext& state,
-    const std::vector<HippoGpuModPackSwitchingKey>& switching_keys,
+    const std::vector<ChameleonGpuModPackSwitchingKey>& switching_keys,
     std::size_t rows_per_ciphertext,
     bool open_mp,
     PtCtTimingStats* timings) {
@@ -479,7 +479,7 @@ GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
     }
     if (switching_keys.size() < rows_per_ciphertext) {
         throw std::invalid_argument(
-            "GPU MLWE ModPack requires Hippo-owned switching keys");
+            "GPU MLWE ModPack requires Chameleon-owned switching keys");
     }
     const auto level = backend.level_info(state.parms_id);
     if (state.rows % rows_per_ciphertext != 0) {
@@ -508,7 +508,7 @@ GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
         timings->modpack_key_cache_hit = modpack_key_cache_hit;
     }
     print_accumulated_micros(
-        "Hippo GPU MLWE ModPack key upload", key_upload_micros);
+        "Chameleon GPU MLWE ModPack key upload", key_upload_micros);
 
     GpuPackedRlweCiphertexts packed;
     packed.parms_id = state.parms_id;
@@ -540,7 +540,7 @@ GpuPackedRlweCiphertexts pack_mlwe_to_gpu_rlwe_timed(
     if (timings != nullptr) {
         timings->mlwe_to_rlwe_micros = micros;
     }
-    print_accumulated_micros("Hippo GPU MLWE ModPack", micros);
+    print_accumulated_micros("Chameleon GPU MLWE ModPack", micros);
     (void)level;
     return packed;
 }

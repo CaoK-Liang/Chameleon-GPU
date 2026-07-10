@@ -2,7 +2,7 @@
 
 #include "gpu_rlwe_pipeline.hpp"
 #include "modular_arith.hpp"
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
 #include "phantom_gpu_ckks_backend.hpp"
 #endif
 
@@ -36,25 +36,25 @@ inline bool env_enabled_or_default(const char* name, bool default_value) {
 }
 
 inline bool scalar_const_fast_path_enabled() {
-    return env_enabled_or_default("HIPPO_SCALAR_CONST_FASTPATH", true);
+    return env_enabled_or_default("CHAMELEON_SCALAR_CONST_FASTPATH", true);
 }
 
 inline bool phantom_fused_mul_rescale_enabled() {
-    return env_enabled_or_default("HIPPO_PHANTOM_FUSED_MUL_RESCALE", true);
+    return env_enabled_or_default("CHAMELEON_PHANTOM_FUSED_MUL_RESCALE", true);
 }
 
 inline bool phantom_rotate_sum_fusion_enabled() {
-    return env_enabled_or_default("HIPPO_PHANTOM_ROTATE_SUM_FUSION", true);
+    return env_enabled_or_default("CHAMELEON_PHANTOM_ROTATE_SUM_FUSION", true);
 }
 
 inline bool inplace_add_enabled() {
-    return env_enabled_or_default("HIPPO_EVALUATOR_INPLACE_ADD", true);
+    return env_enabled_or_default("CHAMELEON_EVALUATOR_INPLACE_ADD", true);
 }
 
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
 inline const ckks_matrix::phantom_runtime::PhantomGpuCkksBackend*
 phantom_backend_or_null(const ckks_matrix::GpuCkksBackend& backend) {
-    if (!env_enabled_or_default("HIPPO_PHANTOM_EVALUATOR", true)) {
+    if (!env_enabled_or_default("CHAMELEON_PHANTOM_EVALUATOR", true)) {
         return nullptr;
     }
     return dynamic_cast<
@@ -245,7 +245,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts add(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
         return phantom_backend->add_ciphertexts(lhs, rhs);
     }
@@ -284,7 +284,7 @@ inline void add_inplace(
         lhs = add(backend, lhs, rhs);
         return;
     }
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
         phantom_backend->add_ciphertexts_inplace(lhs, rhs);
         return;
@@ -388,7 +388,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts mod_switch_to(
     ckks_matrix::GpuBackendParmsId target_parms_id) {
     ckks_matrix::GpuPackedRlweCiphertexts output = clone(ciphertexts);
     while (output.parms_id != target_parms_id) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
         if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
             output = phantom_backend->mod_switch_ciphertexts_to_next(output);
             continue;
@@ -529,7 +529,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_ntt(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
         return phantom_backend->multiply_ciphertexts(lhs, rhs);
     }
@@ -562,7 +562,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts relinearize(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend);
         phantom_backend != nullptr &&
         phantom_backend->has_phantom_evaluation_keys()) {
@@ -596,7 +596,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_and_relinearize_ntt(
     const ckks_matrix::GpuPackedRlweCiphertexts& lhs,
     const ckks_matrix::GpuPackedRlweCiphertexts& rhs,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend);
         phantom_backend != nullptr &&
         phantom_backend->has_phantom_evaluation_keys()) {
@@ -610,7 +610,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_and_relinearize_ntt(
 inline ckks_matrix::GpuPackedRlweCiphertexts rescale_to_next(
     const ckks_matrix::GpuCkksBackend& backend,
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend)) {
         return phantom_backend->rescale_ciphertexts_to_next(ciphertexts);
     }
@@ -644,7 +644,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts square_rescale(
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
     double target_scale,
     bool force_target_scale) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (phantom_fused_mul_rescale_enabled()) {
         if (const auto* phantom_backend = phantom_backend_or_null(backend);
             phantom_backend != nullptr &&
@@ -670,7 +670,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts multiply_rescale(
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys,
     double target_scale,
     bool force_target_scale) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (phantom_fused_mul_rescale_enabled()) {
         if (const auto* phantom_backend = phantom_backend_or_null(backend);
             phantom_backend != nullptr &&
@@ -789,7 +789,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts rotate(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     int steps,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend);
         phantom_backend != nullptr &&
         phantom_backend->has_phantom_evaluation_keys()) {
@@ -809,7 +809,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts conjugate(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
     const auto level = backend.level_info(ciphertexts.parms_id);
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (const auto* phantom_backend = phantom_backend_or_null(backend);
         phantom_backend != nullptr &&
         phantom_backend->has_phantom_evaluation_keys()) {
@@ -860,7 +860,7 @@ inline ckks_matrix::GpuPackedRlweCiphertexts rotate_add_sums(
     const ckks_matrix::GpuPackedRlweCiphertexts& ciphertexts,
     const std::vector<int>& steps,
     const ckks_matrix::GpuRlweEvaluationKeys& evaluation_keys) {
-#if HIPPO_ENABLE_PHANTOM
+#if CHAMELEON_ENABLE_PHANTOM
     if (phantom_rotate_sum_fusion_enabled()) {
         if (const auto* phantom_backend = phantom_backend_or_null(backend);
             phantom_backend != nullptr &&

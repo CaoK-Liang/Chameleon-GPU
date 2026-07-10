@@ -186,7 +186,7 @@ std::vector<SlotMapEntry> make_slot_map(
         const auto found = to_index.find(elt);
         if (found == to_index.end()) {
             throw std::runtime_error(
-                "cannot map Hippo CKKS slot order to Phantom slot order");
+                "cannot map Chameleon CKKS slot order to Phantom slot order");
         }
         map[i] = found->second;
     }
@@ -215,7 +215,7 @@ const std::vector<SlotMapEntry>& cached_slot_map(
     return found->second;
 }
 
-std::vector<std::complex<double>> hippo_slots_to_phantom_slots(
+std::vector<std::complex<double>> chameleon_slots_to_phantom_slots(
     const GpuCkksLevelInfo& level,
     const std::vector<std::complex<double>>& values) {
     const std::size_t slots = level.poly_modulus_degree / 2;
@@ -234,7 +234,7 @@ std::vector<std::complex<double>> hippo_slots_to_phantom_slots(
     return phantom_values;
 }
 
-std::vector<std::complex<double>> phantom_slots_to_hippo_slots(
+std::vector<std::complex<double>> phantom_slots_to_chameleon_slots(
     const GpuCkksLevelInfo& level,
     const std::vector<std::complex<double>>& values) {
     const std::size_t slots = level.poly_modulus_degree / 2;
@@ -245,12 +245,12 @@ std::vector<std::complex<double>> phantom_slots_to_hippo_slots(
     const auto& map = cached_slot_map(
         level.poly_modulus_degree, level.slot_generator,
         kPhantomSlotGenerator);
-    std::vector<std::complex<double>> hippo_values(slots, {0.0, 0.0});
+    std::vector<std::complex<double>> chameleon_values(slots, {0.0, 0.0});
     for (std::size_t i = 0; i < slots; ++i) {
         const auto value = values[map[i].phantom_slot];
-        hippo_values[i] = map[i].conjugate ? std::conj(value) : value;
+        chameleon_values[i] = map[i].conjugate ? std::conj(value) : value;
     }
-    return hippo_values;
+    return chameleon_values;
 }
 
 std::vector<std::vector<std::complex<double>>>
@@ -290,7 +290,7 @@ pack_real_slot_shares_to_phantom_order(
     return phantom_batches;
 }
 
-std::vector<double> phantom_slots_to_hippo_real_slots(
+std::vector<double> phantom_slots_to_chameleon_real_slots(
     const GpuCkksLevelInfo& level,
     const std::vector<std::complex<double>>& values) {
     const std::size_t slots = level.poly_modulus_degree / 2;
@@ -301,13 +301,13 @@ std::vector<double> phantom_slots_to_hippo_real_slots(
     const auto& map = cached_slot_map(
         level.poly_modulus_degree, level.slot_generator,
         kPhantomSlotGenerator);
-    std::vector<double> hippo_values(slots, 0.0);
+    std::vector<double> chameleon_values(slots, 0.0);
     for (std::size_t i = 0; i < slots; ++i) {
         const auto value = values[map[i].phantom_slot];
-        hippo_values[i] = map[i].conjugate ? std::conj(value).real()
+        chameleon_values[i] = map[i].conjugate ? std::conj(value).real()
                                            : value.real();
     }
-    return hippo_values;
+    return chameleon_values;
 }
 
 GpuBackendParmsId make_phantom_backend_parms_id(
@@ -598,7 +598,7 @@ GpuCkksPlaintext PhantomGpuCkksBackend::encode_slots(
     double scale) const {
     const auto level = native_backend_.level_info(parms_id);
     const std::vector<std::complex<double>> phantom_values =
-        hippo_slots_to_phantom_slots(level, values);
+        chameleon_slots_to_phantom_slots(level, values);
     PhantomPlaintext plaintext = runtime_->encode_complex(
         phantom_values, scale, phantom_chain_index(parms_id));
 
@@ -635,7 +635,7 @@ PhantomGpuCkksBackend::decode_slots_from_ntt_poly(
         "upload Phantom plaintext");
     std::vector<std::complex<double>> decoded =
         runtime_->decode_complex(plaintext);
-    return phantom_slots_to_hippo_slots(level, decoded);
+    return phantom_slots_to_chameleon_slots(level, decoded);
 }
 
 std::vector<std::vector<std::uint64_t>>
@@ -702,7 +702,7 @@ GpuPackedRlweCiphertexts PhantomGpuCkksBackend::encrypt_symmetric_slot_batch(
                 "Phantom slot batch vector shape mismatch");
         }
         phantom_slot_batches.push_back(
-            hippo_slots_to_phantom_slots(level, values));
+            chameleon_slots_to_phantom_slots(level, values));
     }
     const std::vector<PhantomPlaintext> plaintexts =
         runtime_->encode_complex_batch(phantom_slot_batches, scale, chain_index);
@@ -753,7 +753,7 @@ PhantomGpuCkksBackend::decrypt_decode_slot_batch(
     std::vector<std::vector<std::complex<double>>> decoded_batches =
         runtime_->decode_complex_batch(plaintexts);
     for (auto& decoded : decoded_batches) {
-        decoded = phantom_slots_to_hippo_slots(level, decoded);
+        decoded = phantom_slots_to_chameleon_slots(level, decoded);
         if (decoded.size() != slots) {
             throw std::runtime_error(
                 "Phantom slot batch decode produced the wrong slot count");
@@ -781,7 +781,7 @@ PhantomGpuCkksBackend::decrypt_decode_real_slot_batch(
     real_batches.reserve(decoded_batches.size());
     for (const auto& decoded : decoded_batches) {
         std::vector<double> real_slots =
-            phantom_slots_to_hippo_real_slots(level, decoded);
+            phantom_slots_to_chameleon_real_slots(level, decoded);
         if (real_slots.size() != slots) {
             throw std::runtime_error(
                 "Phantom real slot batch decode produced the wrong slot count");
@@ -829,7 +829,7 @@ PhantomCiphertext PhantomGpuCkksBackend::export_ciphertext_async(
             phantom_ciphertext.data(), ciphertext.data(),
             ciphertext.word_count() * sizeof(std::uint64_t),
             cudaMemcpyDeviceToDevice, cudaStreamPerThread),
-        "async copy Hippo GPU ciphertext to Phantom ciphertext");
+        "async copy Chameleon GPU ciphertext to Phantom ciphertext");
     return phantom_ciphertext;
 }
 
@@ -849,7 +849,7 @@ PhantomGpuCkksBackend::import_ciphertext_async(
             imported->data(), ciphertext.data(),
             imported->word_count() * sizeof(std::uint64_t),
             cudaMemcpyDeviceToDevice, cudaStreamPerThread),
-        "async copy Phantom ciphertext to Hippo GPU ciphertext");
+        "async copy Phantom ciphertext to Chameleon GPU ciphertext");
     return imported;
 }
 
@@ -873,7 +873,7 @@ void PhantomGpuCkksBackend::copy_ciphertext_to_existing_async(
             destination.data(), source.data(),
             destination.word_count() * sizeof(std::uint64_t),
             cudaMemcpyDeviceToDevice, cudaStreamPerThread),
-        "async copy Phantom ciphertext into existing Hippo ciphertext");
+        "async copy Phantom ciphertext into existing Chameleon ciphertext");
 }
 
 std::vector<PhantomCiphertext>
@@ -1140,10 +1140,10 @@ GpuPackedRlweCiphertexts PhantomGpuCkksBackend::rotate_add_sums_ciphertexts(
     }
 
     bool used_hoisting = false;
-    if (env_enabled_or_default("HIPPO_PHANTOM_HOISTED_ROTATE_SUM", true)) {
+    if (env_enabled_or_default("CHAMELEON_PHANTOM_HOISTED_ROTATE_SUM", true)) {
         const auto level = native_backend_.level_info(ciphertexts.parms_id);
         const std::size_t max_expanded_steps = env_size_or_default(
-            "HIPPO_PHANTOM_HOISTED_ROTATE_SUM_MAX_STEPS", 512);
+            "CHAMELEON_PHANTOM_HOISTED_ROTATE_SUM_MAX_STEPS", 512);
         std::vector<int> expanded_steps = expand_iterative_rotate_add_steps(
             steps, level.poly_modulus_degree / 2, max_expanded_steps);
         if (!expanded_steps.empty()) {

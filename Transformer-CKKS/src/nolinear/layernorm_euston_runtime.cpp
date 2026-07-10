@@ -34,7 +34,7 @@ double elapsed_ms(const Clock::time_point& start) {
 }
 
 bool debug_no_seal_layernorm_enabled() {
-    const char* value = std::getenv("HIPPO_DEBUG_LAYER_NORM_NO_SEAL");
+    const char* value = std::getenv("CHAMELEON_DEBUG_LAYER_NORM_NO_SEAL");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -295,7 +295,8 @@ void validate_runtime_context_matches_config(
         throw std::invalid_argument(
             "Euston LayerNorm GPU runtime poly_modulus_degree mismatch");
     }
-    if (level.coeff_moduli.size() != config.coeff_modulus_bits.size()) {
+    if (config.coeff_modulus_bits.size() < 2 ||
+        level.coeff_moduli.size() + 1 != config.coeff_modulus_bits.size()) {
         throw std::invalid_argument(
             "Euston LayerNorm GPU runtime modulus count mismatch");
     }
@@ -308,7 +309,7 @@ void validate_runtime_context_matches_config(
     }
     if (!runtime_context.has_secret_key()) {
         throw std::invalid_argument(
-            "Euston LayerNorm no-SEAL runtime needs a Hippo-owned secret key");
+            "Euston LayerNorm no-SEAL runtime needs a Chameleon-owned secret key");
     }
 }
 
@@ -832,7 +833,7 @@ EustonLayerNormConfig bert_large_256_euston_layernorm_config() {
     return config;
 }
 
-EustonLayerNormConfig bert_base_64_euston_layernorm_config() {
+EustonLayerNormConfig gpt2_64_euston_layernorm_config() {
     EustonLayerNormConfig config;
     config.sequence_length = 64;
     config.hidden_size = 768;
