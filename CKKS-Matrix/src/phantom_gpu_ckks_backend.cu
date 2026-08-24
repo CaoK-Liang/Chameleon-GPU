@@ -41,6 +41,10 @@ void synchronize_per_thread_stream(const char* label) {
     check_cuda_runtime(cudaStreamSynchronize(cudaStreamPerThread), label);
 }
 
+void synchronize_legacy_stream(const char* label) {
+    check_cuda_runtime(cudaStreamSynchronize(cudaStreamLegacy), label);
+}
+
 void synchronize_phantom_stream(const char* label) {
     check_cuda_runtime(cudaStreamSynchronize(cudaStreamPerThread), label);
 }
@@ -488,11 +492,15 @@ std::vector<std::uint64_t> download_phantom_plain_prefix(
     std::size_t word_count) {
     std::vector<std::uint64_t> coeffs(word_count, 0);
     check_cuda_runtime(
-        cudaMemcpy(
+        cudaMemcpyAsync(
             coeffs.data(), plaintext.data(),
             word_count * sizeof(std::uint64_t),
-            cudaMemcpyDeviceToHost),
+            cudaMemcpyDeviceToHost,
+            cudaStreamPerThread),
         "download Phantom plaintext");
+    check_cuda_runtime(
+        cudaStreamSynchronize(cudaStreamPerThread),
+        "synchronize Phantom plaintext download");
     return coeffs;
 }
 
@@ -628,11 +636,13 @@ PhantomGpuCkksBackend::decode_slots_from_ntt_poly(
         std::vector<std::complex<double>>{{0.0, 0.0}},
         scale, phantom_chain_index(parms_id));
     check_cuda_runtime(
-        cudaMemcpy(
+        cudaMemcpyAsync(
             plaintext.data(), plain_ntt.data(),
             word_count * sizeof(std::uint64_t),
-            cudaMemcpyHostToDevice),
+            cudaMemcpyHostToDevice,
+            cudaStreamPerThread),
         "upload Phantom plaintext");
+    synchronize_per_thread_stream("synchronize Phantom plaintext upload");
     std::vector<std::complex<double>> decoded =
         runtime_->decode_complex(plaintext);
     return phantom_slots_to_chameleon_slots(level, decoded);
@@ -798,6 +808,7 @@ bool PhantomGpuCkksBackend::has_phantom_evaluation_keys() const noexcept {
 PhantomCiphertext PhantomGpuCkksBackend::export_ciphertext(
     GpuBackendParmsId parms_id,
     const gpu::GpuDeviceRlweCiphertext& ciphertext) const {
+    synchronize_legacy_stream("synchronize Chameleon ciphertext producer");
     PhantomCiphertext phantom_ciphertext =
         export_ciphertext_async(parms_id, ciphertext);
     synchronize_per_thread_stream("synchronize Phantom ciphertext export");
@@ -895,6 +906,9 @@ PhantomGpuCkksBackend::materialize_phantom_ciphertexts(
 
     std::vector<PhantomCiphertext> phantom_ciphertexts;
     phantom_ciphertexts.reserve(ciphertexts.ciphertexts.size());
+    synchronize_legacy_stream(
+        (std::string("synchronize ") + label +
+         " Chameleon ciphertext producers").c_str());
     for (const auto& ciphertext : ciphertexts.ciphertexts) {
         if (!ciphertext) {
             throw std::invalid_argument(

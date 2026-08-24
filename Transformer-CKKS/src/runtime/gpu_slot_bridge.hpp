@@ -21,6 +21,7 @@
 namespace transformer_ckks::runtime {
 
 struct GpuSlotBridgeProfile {
+    // Current party's sent ciphertext payload bytes; received bytes excluded.
     std::uint64_t online_comm_bytes = 0;
     double online_ms = 0.0;
 };
@@ -283,6 +284,16 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
     result.ciphertexts.parms_id = parms_id;
     result.ciphertexts.scale = scale;
     result.ciphertexts.ciphertexts.reserve(p0_slots.size());
+    if (runtime == nullptr) {
+        const std::size_t transfer_count =
+            use_half_pack
+                ? gpu_slot_bridge_detail::half_packed_transfer_count(
+                      p0_slots.size())
+                : p0_slots.size();
+        result.profile.online_comm_bytes =
+            gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+                transfer_count, ring_degree, level.coeff_moduli, 2);
+    }
 
     if (runtime == nullptr &&
         gpu_slot_bridge_detail::standalone_slot_fastpath_enabled()) {
@@ -336,9 +347,6 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
             result.ciphertexts =
                 gpu_slot_bridge_detail::split_half_packed_slot_ciphertexts(
                     backend, transfer_ciphertexts, p0_slots.size());
-            result.profile.online_comm_bytes =
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
-                    transfer_count, ring_degree, level.coeff_moduli, 2);
             result.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return result;
@@ -349,9 +357,6 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
             result.ciphertexts =
                 phantom_backend->encrypt_symmetric_real_slot_share_batch(
                     parms_id, p0_slots, p1_slots, scale);
-            result.profile.online_comm_bytes =
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
-                    p0_slots.size(), ring_degree, level.coeff_moduli, 2);
             result.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return result;
@@ -411,8 +416,6 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
                 throw std::runtime_error(
                     "P1 received the wrong GPU slot-RLWE batch size");
             }
-            result.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes(raw_batch);
             ckks_matrix::GpuPackedRlweCiphertexts transfer_ciphertexts;
             if (use_half_pack) {
                 transfer_ciphertexts.parms_id = parms_id;
@@ -505,8 +508,6 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
             gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
                 raw, level.coeff_moduli);
             raw.components = encrypted_components;
-            result.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
             gpu_bridge_detail::append_raw_rlwe_to_gpu_packed(
                 backend, result.ciphertexts, parms_id, scale,
                 encrypted_components);
@@ -555,9 +556,9 @@ inline GpuSlotRlweBridgeResult gpu_slot_rlwe_encrypt_shares(
             gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
                 raw, level.coeff_moduli);
             raw.components = encrypted_components;
-            result.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
             if (runtime && runtime->is_alice()) {
+                result.profile.online_comm_bytes +=
+                    gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
                 gpu_bridge_detail::send_raw_rlwe_ciphertext(*runtime, raw);
                 result.profile.online_ms +=
                     gpu_slot_bridge_detail::elapsed_ms(online_start);
@@ -610,6 +611,19 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
         expected_count, std::vector<double>(slots, 0.0));
     shares.p1_slots.assign(
         expected_count, std::vector<double>(slots, 0.0));
+    if (runtime == nullptr) {
+        const ckks_matrix::GpuCkksLevelInfo level =
+            backend.level_info(ciphertexts.parms_id);
+        const std::size_t transfer_count =
+            use_half_pack
+                ? gpu_slot_bridge_detail::half_packed_transfer_count(
+                      expected_count)
+                : expected_count;
+        shares.profile.online_comm_bytes =
+            gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+                transfer_count, level.poly_modulus_degree,
+                level.coeff_moduli, 2);
+    }
 
     if (runtime == nullptr && !use_half_pack &&
         gpu_slot_bridge_detail::standalone_slot_fastpath_enabled()) {
@@ -641,9 +655,6 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
                         decoded_batches[ct_index][i];
                 }
             }
-            shares.profile.online_comm_bytes =
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
-                    expected_count, ring_degree, level.coeff_moduli, 2);
             shares.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
             return shares;
@@ -701,8 +712,6 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
         if (runtime && runtime->is_alice()) {
             std::vector<gpu_bridge_detail::RawRlweCiphertext> masked_batch =
                 gpu_bridge_detail::recv_raw_rlwe_ciphertext_batch(*runtime);
-            shares.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes(masked_batch);
             decode_half_packed_batch(masked_batch);
             shares.profile.online_ms =
                 gpu_slot_bridge_detail::elapsed_ms(start);
@@ -775,9 +784,9 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
                 ckks_matrix::gpu::gpu_download_rlwe_ciphertext(packed);
             masked_batch.push_back(std::move(masked));
         }
-        shares.profile.online_comm_bytes +=
-            gpu_bridge_detail::raw_rlwe_batch_wire_bytes(masked_batch);
         if (runtime && !runtime->is_alice()) {
+            shares.profile.online_comm_bytes +=
+                gpu_bridge_detail::raw_rlwe_batch_wire_bytes(masked_batch);
             gpu_bridge_detail::send_raw_rlwe_ciphertext_batch(
                 *runtime, masked_batch);
         } else {
@@ -796,8 +805,6 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
                 throw std::runtime_error(
                     "P0 received the wrong GPU slot-RLWE-to-MPC batch size");
             }
-            shares.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_batch_wire_bytes(masked_batch);
             for (std::size_t ct_index = 0; ct_index < expected_count;
                  ++ct_index) {
                 const auto& masked = masked_batch[ct_index];
@@ -871,8 +878,6 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
         if (runtime && runtime->is_alice()) {
             gpu_bridge_detail::RawRlweCiphertext masked =
                 gpu_bridge_detail::recv_raw_rlwe_ciphertext(*runtime);
-            shares.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_wire_bytes(masked);
             const ckks_matrix::GpuCkksLevelInfo level =
                 backend.level_info(masked.parms_id);
             if (level.poly_modulus_degree / 2 != slots ||
@@ -918,8 +923,6 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
                 raw, level.coeff_moduli);
             raw.components = ckks_matrix::gpu::gpu_download_rlwe_ciphertext(
                 *ciphertexts.ciphertexts[ct_index]);
-            shares.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
             const std::vector<std::uint64_t> plain_ntt =
                 backend.decrypt_rlwe_to_ntt_poly(
                     parms_id, raw.components, raw.scale);
@@ -952,10 +955,9 @@ inline GpuSlotMpcShares gpu_slot_rlwe_to_mpc_slots(
             gpu_bridge_detail::
                 download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
                     backend, ciphertexts, ct_index, mask_plain.coeffs);
-        shares.profile.online_comm_bytes +=
-            gpu_bridge_detail::raw_rlwe_wire_bytes(masked);
-
         if (runtime && !runtime->is_alice()) {
+            shares.profile.online_comm_bytes +=
+                gpu_bridge_detail::raw_rlwe_wire_bytes(masked);
             gpu_bridge_detail::send_raw_rlwe_ciphertext(*runtime, masked);
             continue;
         }

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CHAMELEON_ROOT="${CHAMELEON_ROOT:-/root/Chameleon-GPU}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+CHAMELEON_ROOT="${CHAMELEON_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
 EZPC_ROOT="${EZPC_ROOT:-/root/EzPC}"
 if [[ -d "$EZPC_ROOT/SCI/build-ninja/install" ]]; then
   DEFAULT_SCI_INSTALL_PREFIX="$EZPC_ROOT/SCI/build-ninja/install"
@@ -107,5 +108,5 @@ fi
 echo "Two-party loopback completed with two OS processes."
 echo "Alice log: $ALICE_LOG"
 echo "Bob log:   $BOB_LOG"
-grep -hE 'two_party=|two_party_socket_comm_MB=|total\(measured\)|encoder_24layer_total_MSE_vs_plain_reference' \
+grep -hE 'two_party_socket_comm_MB=|total\(measured\)|phase-profile-total' \
   "$ALICE_LOG" "$BOB_LOG" || true

@@ -1,19 +1,13 @@
-# CKKS-Matrix GPU Runtime
+# GPU CKKS Matrix Runtime
 
-`CKKS-Matrix` contains the low-level Chameleon-GPU CKKS/RLWE/MLWE runtime used by
-the final Transformer encoder build.
+This directory provides the low-level CKKS/RLWE/MLWE implementation used by
+the Transformer runtime. It includes PhantomFHE adapters, GPU
+coefficient/slot-RLWE containers, CUDA protocol-conversion kernels, and CUDA
+matrix paths.
 
-The final project build is driven from the repository root and primarily builds
-`Transformer-CKKS/build-final/demo_encoder_24layer`. This directory is kept as
-the implementation library for:
+The supported build uses CUDA, cuBLAS, cuBLASLt, and PhantomFHE. The final
+executable is built from `Transformer-CKKS`; this directory is compiled as one
+of its implementation components.
 
-- Phantom-backed CKKS runtime adapters.
-- GPU coefficient-RLWE and slot-RLWE containers.
-- Chameleon CUDA PP-MM, ModPack, raw-RLWE, SinC, and share bridge kernels.
-- CUDA/cuBLAS/cuBLASLt matrix paths.
-
-The final default path does not require SEAL, HEXL, OpenBLAS, generic BLAS, or
-LAPACK.
-
-For dependencies, build commands, final model commands, and measured
-time/communication numbers, use the repository root [README.md](../README.md).
+See the repository root [README.md](../README.md) for environment setup,
+complete build options, and model run commands.

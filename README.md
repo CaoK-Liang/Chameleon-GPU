@@ -1,103 +1,117 @@
-# Chameleon-GPU
+# GPU Private Transformer Inference Runtime
 
-GPU repository: [CaoK-Liang/Chameleon-GPU](https://github.com/CaoK-Liang/Chameleon-GPU)
+This repository contains a CUDA implementation of a private Transformer
+encoder runtime. It uses PhantomFHE for CKKS operations, project CUDA kernels
+for protocol conversions, and cuBLAS/cuBLASLt for GPU matrix operations.
 
-Chameleon-GPU is the no-SEAL/no-OpenBLAS GPU implementation of Chameleon private
-Transformer encoder inference. It preserves the CPU encoder data flow and
-operator logic while replacing the HE and matrix backends with:
-
-- PhantomFHE for GPU CKKS context, keys, ciphertexts and evaluator operations.
-- Chameleon CUDA kernels for coefficient/slot RLWE, ModPack, SinC and protocol
-  bridges.
-- CUDA, cuBLAS and cuBLASLt for GPU matrix work.
-
-Only one runtime and one executable are retained:
-`Transformer-CKKS/build-final/demo_encoder_24layer`.
-
-## Models
+The build produces one executable:
 
 ```text
-gpt2        seq=64    default 12 layers
-bert-base   seq=128   default 12 layers
-bert-large  seq=128   default 24 layers
+Transformer-CKKS/build-final/demo_encoder_24layer
 ```
 
-`gpt2-64` uses hidden size 768 and 12 attention heads.
+The executable supports the following configurations:
 
-## Retained Layout
+| Model argument | Sequence length | Full-depth layers |
+| --- | ---: | ---: |
+| `gpt2` | 64 | 12 |
+| `bert-base` | 128 | 12 |
+| `bert-large` | 128 | 24 |
 
-```text
-CKKS-Matrix/          GPU CKKS/RLWE/MLWE and Chameleon CUDA implementation.
-Transformer-CKKS/     Final encoder runtime and executable.
-scripts/              Final three-model runner, two-party runner and optional
-                      plaintext-weight exporter.
-cmake/                Environment helper.
-third_party/          Dependency policy note; no SEAL/OpenBLAS source.
-```
+## 1. System requirements
 
-Historical ablations, compatibility demos, matrix benchmark targets, downloaded
-model caches and old build trees have been removed.
+- Linux on x86-64;
+- an NVIDIA GPU and a compatible driver;
+- CUDA Toolkit with `nvcc`, cuBLAS, and cuBLASLt;
+- CMake 3.16 or newer and Ninja;
+- GCC/G++ 11, or another host compiler supported by the installed CUDA
+  Toolkit;
+- OpenSSL, GMP, and MPFR development packages.
 
-## Dependencies
-
-```text
-/root/Chameleon-GPU
-/root/phantom-fhe-main
-/usr/local/cuda
-```
-
-Install baseline packages:
+Example dependency installation on Ubuntu:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential gcc-11 g++-11 cmake git pkg-config \
+  build-essential gcc-11 g++-11 cmake ninja-build git pkg-config \
   libssl-dev libgmp-dev libmpfr-dev
 ```
 
-Set the environment:
+Confirm that the GPU toolchain is visible before configuring the project:
 
 ```bash
-cd /root/Chameleon-GPU
+nvidia-smi
+/usr/local/cuda/bin/nvcc --version
+gcc-11 --version
+```
+
+## 2. Prepare source paths
+
+Run the following commands from the repository root. The packaged source may
+contain PhantomFHE at `third_party/phantom-fhe`. If that directory is absent,
+set `PHANTOM_ROOT` to an external PhantomFHE source or installation directory.
+
+```bash
+cd /path/to/project
+
+export PROJECT_ROOT="$(pwd -P)"
+export CHAMELEON_ROOT="${PROJECT_ROOT}"
+
+if [[ -f "${PROJECT_ROOT}/third_party/phantom-fhe/CMakeLists.txt" ]]; then
+  export PHANTOM_ROOT="${PROJECT_ROOT}/third_party/phantom-fhe"
+else
+  export PHANTOM_ROOT=/path/to/phantom-fhe
+fi
+
+export CUDA_BIN="${CUDA_BIN:-/usr/local/cuda/bin}"
+export CHAMELEON_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES:-89}"
 source cmake/chameleon-env.sh
 ```
 
-The default architecture is `89` for the current Ada GPU. Set
-`CHAMELEON_CUDA_ARCHITECTURES=90` for H800/H100.
+CUDA architecture `89` targets Ada GPUs. Use `90` for H100/H800-class GPUs,
+or set the value that matches the target GPU before running CMake.
 
-## Build
+## 3. Configure and compile
+
+The following configuration builds the GPU CKKS runtime without the optional
+EzPC/SCI two-party backend:
 
 ```bash
-cd /root/Chameleon-GPU
+export CC_BIN="$(command -v gcc-11)"
+export CXX_BIN="$(command -v g++-11)"
 
-cmake -S Transformer-CKKS -B Transformer-CKKS/build-final \
+cmake -S Transformer-CKKS -B Transformer-CKKS/build-final -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=/usr/bin/gcc-11 \
-  -DCMAKE_CXX_COMPILER=/usr/bin/g++-11 \
-  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
-  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-11 \
+  -DCMAKE_C_COMPILER="${CC_BIN}" \
+  -DCMAKE_CXX_COMPILER="${CXX_BIN}" \
+  -DCMAKE_CUDA_COMPILER="${CUDA_BIN}/nvcc" \
+  -DCMAKE_CUDA_HOST_COMPILER="${CXX_BIN}" \
+  -DCHAMELEON_ROOT="${CHAMELEON_ROOT}" \
   -DCHAMELEON_ENABLE_CUDA=ON \
+  -DCHAMELEON_USE_OPENBLAS=OFF \
   -DCHAMELEON_ENABLE_PHANTOM=ON \
-  -DCHAMELEON_PHANTOM_FHE_ROOT=/root/phantom-fhe-main \
-  -DCHAMELEON_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES:-89}" \
-  -DCMAKE_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES:-89}" \
+  -DCHAMELEON_PHANTOM_FHE_ROOT="${PHANTOM_ROOT}" \
+  -DCHAMELEON_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES}" \
+  -DCMAKE_CUDA_ARCHITECTURES="${CHAMELEON_CUDA_ARCHITECTURES}" \
   -DTRANSFORMER_CKKS_USE_EZPC_SCI=OFF
 
 cmake --build Transformer-CKKS/build-final \
-  --target demo_encoder_24layer -j 16
+  --target demo_encoder_24layer \
+  -j "$(nproc)"
 ```
 
-Configuration must report:
+Use a new build directory when changing the CUDA architecture, CUDA Toolkit,
+or host compiler.
 
-```text
-PhantomFHE source runtime enabled
-SEAL/HEXL compatibility removed
-BLAS backend: disabled; CUDA/cuBLAS is required
+## 4. Run smoke tests
+
+The smoke mode runs one encoder layer for each supported model configuration:
+
+```bash
+LAYERS_MODE=smoke bash scripts/run_final_models.sh
 ```
 
-## Run
-
-One-layer smoke tests:
+The same tests can be launched separately:
 
 ```bash
 ./Transformer-CKKS/build-final/demo_encoder_24layer \
@@ -113,53 +127,85 @@ One-layer smoke tests:
   --he-threads=64 --mpc-threads=32
 ```
 
-Run all full-depth models with `scripts/run_final_models.sh`.
+## 5. Run the full model configurations
 
-## Reference Results
-
-Fresh full-depth runs after the Chameleon rename and clean rebuild:
-
-```text
-model                  layers    time         communication    MSE vs plain reference
-gpt2 seq=64            12        13.982 s     1485.014 MB      1.719234e-09
-bert-base seq=128      12        22.311 s     2900.675 MB      1.709936e-08
-bert-large seq=128     24        58.601 s     7399.490 MB      2.168060e-09
-```
-
-The 12-layer runs each produced 120 stage, 240 conversion and 240 wire-parity
-records. The 24-layer run produced 240 stage, 480 conversion and 480
-wire-parity records. Every layer and aggregate phase-accounting gate passed.
-
-## Profiling
-
-Every layer reports:
-
-- `[conversion-profile]`: every MPC/RLWE/SinC conversion time and
-  communication.
-- `[phase-profile]`: HE compute versus HE/MPC conversion time.
-- `[stage-profile]`: Attention layer, Attention score, Softmax, Attention
-  head, Multi-head attention, LayerNorm1, FC1, GELU, FC2 and LayerNorm2.
-
-`[phase-profile-total] ... accounting_status=PASS` is the accounting gate.
-Setup and plaintext reference work are reported separately.
-
-## Two-Party Loopback
-
-Two-party mode is an optional build configuration of this same source:
+Run all three configurations sequentially:
 
 ```bash
-MODEL=gpt2 SEQ=64 LAYERS=1 PORT=18123 \
-  scripts/run_two_party_loopback.sh
+bash scripts/run_final_models.sh
 ```
 
-The script creates `Transformer-CKKS/build-final-2pc` only when requested and
-starts separate Alice and Bob OS processes.
+Logs are written under
+`Transformer-CKKS/build-final/final_runs/`. The thread counts and log
+directory can be overridden when needed:
 
-## Dependency Gate
+```bash
+HE_THREADS=64 MPC_THREADS=32 \
+LOG_DIR=/path/to/logs \
+bash scripts/run_final_models.sh
+```
+
+To run the models individually:
+
+```bash
+./Transformer-CKKS/build-final/demo_encoder_24layer \
+  --model=gpt2 --seq=64 --layers=12 \
+  --he-threads=64 --mpc-threads=32
+
+./Transformer-CKKS/build-final/demo_encoder_24layer \
+  --model=bert-base --seq=128 --layers=12 \
+  --he-threads=64 --mpc-threads=32
+
+./Transformer-CKKS/build-final/demo_encoder_24layer \
+  --model=bert-large --seq=128 --layers=24 \
+  --he-threads=64 --mpc-threads=32
+```
+
+Runtime output and generated logs contain timing and communication accounting,
+including per-stage time, conversion time and traffic, aggregate phase time,
+wire payload bytes, setup time, and optional two-party socket traffic.
+
+## 6. Optional two-party loopback
+
+EzPC/SCI is optional and is not required for the default build above. Prepare
+an EzPC/SCI installation, set its paths explicitly, and launch the loopback
+runner as follows:
+
+```bash
+export EZPC_ROOT=/path/to/EzPC
+export SCI_INSTALL_PREFIX="${EZPC_ROOT}/SCI/build/install"
+
+MODEL=gpt2 SEQ=64 LAYERS=1 PORT=18123 \
+  bash scripts/run_two_party_loopback.sh
+```
+
+The script creates a separate `Transformer-CKKS/build-final-2pc` directory and
+launches the two parties as separate operating-system processes.
+
+## 7. Dependency check
+
+After compilation, the following command checks that the executable is not
+linked to removed CPU HE or BLAS backends:
 
 ```bash
 ldd Transformer-CKKS/build-final/demo_encoder_24layer \
-  | egrep -i 'libseal|libhexl|libopenblas|libblas\.so|liblapack' || true
+  | grep -Ei 'libseal|libhexl|libopenblas|libblas\.so|liblapack' || true
 ```
 
-Expected output is empty. Phantom, CUDA, cuBLAS and cuBLASLt are allowed.
+No matching line should be printed. CUDA, cuBLAS, cuBLASLt, and PhantomFHE are
+expected dependencies.
+
+## 8. Common build issues
+
+- If CMake cannot find PhantomFHE, verify that
+  `${PHANTOM_ROOT}/CMakeLists.txt` or `${PHANTOM_ROOT}/include/phantom.h`
+  exists and pass `CHAMELEON_PHANTOM_FHE_ROOT` again.
+- If `nvcc` rejects the host compiler, choose a GCC/G++ version supported by
+  the installed CUDA Toolkit and reconfigure in a new build directory.
+- If CUDA code is built for the wrong GPU, set both CUDA architecture options
+  to the GPU's compute capability and reconfigure.
+- If the executable cannot load a library, source `cmake/chameleon-env.sh` in
+  the same shell before running it.
+
+Third-party license and attribution files must be retained when redistributing
+the source package.

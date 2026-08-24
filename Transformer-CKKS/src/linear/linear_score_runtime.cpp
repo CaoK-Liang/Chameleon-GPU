@@ -622,6 +622,11 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
     result.columns.scale = static_cast<double>(scale);
     result.columns.ciphertexts.reserve(matrix_dim);
     two_party::TwoPartyRuntime* runtime = two_party::active_runtime();
+    if (runtime == nullptr) {
+        result.profile.online_comm_bytes =
+            two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+                matrix_dim, ring_degree, level.coeff_moduli, 2);
+    }
 
     const std::vector<std::vector<std::uint64_t>> p0_plain_ntts =
         encode_complex_sinc_columns_ntt_batch(
@@ -664,10 +669,6 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
                     gpu_context, *result.columns.ciphertexts[col],
                     device_plain);
             }
-            result.profile.online_comm_bytes +=
-                two_party::gpu_bridge_detail::
-                    raw_rlwe_batch_wire_bytes_for_moduli(
-                        matrix_dim, ring_degree, level.coeff_moduli, 2);
             result.profile.online_ms = elapsed_ms(total_start);
             finish_profile(result.profile);
             return result;
@@ -717,9 +718,6 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
             throw std::runtime_error(
                 "P1 received invalid GPU SinC ciphertext batch count");
         }
-        result.profile.online_comm_bytes +=
-            two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes(
-                raw_columns);
         for (std::size_t col = 0; col < matrix_dim; ++col) {
             const auto online_start = Clock::now();
             two_party::gpu_bridge_detail::RawRlweCiphertext& raw =
@@ -779,11 +777,11 @@ GpuComplexSincEncryption encrypt_complex_sinc_matrix_columns_from_mpc_shares_gpu
             two_party::gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
                 raw, level.coeff_moduli);
             raw.components = encrypted_components;
-            result.profile.online_comm_bytes +=
-                two_party::gpu_bridge_detail::
-                    raw_rlwe_batch_wire_bytes_for_moduli(
-                        1, ring_degree, level.coeff_moduli, 2);
             if (runtime && runtime->is_alice()) {
+                result.profile.online_comm_bytes +=
+                    two_party::gpu_bridge_detail::
+                        raw_rlwe_batch_wire_bytes_for_moduli(
+                            1, ring_degree, level.coeff_moduli, 2);
                 two_party::gpu_bridge_detail::send_raw_rlwe_ciphertext(
                     *runtime, raw);
                 result.profile.online_ms += elapsed_ms(online_start);
@@ -895,9 +893,6 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
                 throw std::runtime_error(
                     "GPU SinC->MPC received invalid ciphertext batch count");
             }
-            shares.profile.online_comm_bytes +=
-                two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes(
-                    masked_columns);
             for (std::size_t col = 0; col < matrix_dim; ++col) {
                 two_party::gpu_bridge_detail::RawRlweCiphertext& masked =
                     masked_columns[col];
@@ -995,6 +990,10 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
         throw std::invalid_argument(
             "GPU SinC->MPC precompute ring mismatch");
     }
+    shares.profile.online_comm_bytes =
+        static_cast<std::uint64_t>(matrix_dim) *
+        two_party::gpu_bridge_detail::raw_rlwe_batch_wire_bytes_for_moduli(
+            1, ring_degree, moduli, 2);
 
     for (std::size_t batch = 0; batch < batch_count; ++batch) {
         for (std::size_t row = 0; row < matrix_dim; ++row) {
@@ -1028,11 +1027,6 @@ MpcComplexSincShares secure_complex_sinc_columns_to_mpc_shares_gpu(
             two_party::gpu_bridge_detail::
                 download_gpu_rlwe_ciphertext_with_c0_ntt_mask(
                     runtime_context, columns, col, neg_p1_plain_ntt);
-        shares.profile.online_comm_bytes +=
-            two_party::gpu_bridge_detail::
-                raw_rlwe_batch_wire_bytes_for_moduli(
-                    1, ring_degree, moduli, 2);
-
         const std::vector<std::uint64_t> coeffs =
             runtime_context.decrypt_rlwe_to_coeffs(
                 parms_id, masked.components, active_scale);

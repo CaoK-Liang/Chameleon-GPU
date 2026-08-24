@@ -100,8 +100,10 @@ void validate_moai_gelu_config(const MoaiGeluConfig& config) {
         throw std::invalid_argument(
             "MOAI GELU currently targets intermediate_size=3072 or 4096");
     }
-    if (config.poly_modulus_degree != 32768) {
-        throw std::invalid_argument("MOAI GELU requires CKKS N=32768");
+    if (config.poly_modulus_degree != 16384 &&
+        config.poly_modulus_degree != 32768) {
+        throw std::invalid_argument(
+            "MOAI GELU requires CKKS N=16384 or N=32768");
     }
     if (groups_per_ciphertext(config) == 0 ||
         config.intermediate_size > config.poly_modulus_degree / 2) {

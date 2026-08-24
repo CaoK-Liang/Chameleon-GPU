@@ -397,12 +397,16 @@ gpu::GpuDeviceRlweCiphertext import_phantom_ciphertext_to_gpu(
     imported.is_ntt_form = ciphertext.is_ntt_form();
     imported.scale = ciphertext.scale();
     check_cuda_runtime(
-        cudaMemcpy(
+        cudaMemcpyAsync(
             imported.data(),
             ciphertext.data(),
             imported.word_count() * sizeof(std::uint64_t),
-            cudaMemcpyDeviceToDevice),
+            cudaMemcpyDeviceToDevice,
+            cudaStreamPerThread),
         "copy Phantom ciphertext to Chameleon GPU ciphertext");
+    check_cuda_runtime(
+        cudaStreamSynchronize(cudaStreamPerThread),
+        "synchronize Phantom ciphertext import");
     return imported;
 }
 
@@ -414,6 +418,9 @@ void export_gpu_ciphertext_to_phantom(
     if (ciphertext.empty() || ciphertext.component_count() == 0) {
         throw std::invalid_argument("cannot export an empty GPU ciphertext");
     }
+    check_cuda_runtime(
+        cudaStreamSynchronize(cudaStreamLegacy),
+        "synchronize Chameleon ciphertext producer");
     destination.resize(
         context, chain_index, ciphertext.component_count(), cudaStreamPerThread);
     destination.set_scale(ciphertext.scale);

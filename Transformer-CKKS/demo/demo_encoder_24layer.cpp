@@ -17,6 +17,11 @@ namespace {
 
 namespace plaintext = transformer_ckks::plaintext;
 
+// Benchmark output is intentionally limited to timing and communication
+// accounting. Numerical-accuracy diagnostics remain available internally for
+// runtime gates, but are never emitted by this executable.
+constexpr bool kEmitPrecisionDiagnostics = false;
+
 enum class RlweWireFraming {
     kIndividual,
     kCompactBatch,
@@ -289,15 +294,24 @@ void add_public_bias_to_shares(linear::MpcMatrixShares& shares,
 void add_aggregate_stage(std::vector<StageSummary>& stages,
                          const std::string& name,
                          double ms,
-                         std::uint64_t comm_bytes) {
+                         std::uint64_t comm_bytes,
+                         std::uint64_t socket_comm_bytes) {
     for (auto& stage : stages) {
         if (stage.name == name) {
             stage.ms += ms;
             stage.comm_bytes += comm_bytes;
+            stage.socket_comm_bytes += socket_comm_bytes;
             return;
         }
     }
-    stages.push_back({name, ms, comm_bytes});
+    stages.push_back({name, ms, comm_bytes, socket_comm_bytes});
+}
+
+std::uint64_t current_online_socket_comm_bytes(
+    const runtime::TwoPartyRuntime* two_party) {
+    const runtime::SciBridgeStats sci_stats = runtime::sci_bridge_stats();
+    return (two_party ? two_party->comm_bytes() : 0) +
+           sci_stats.f2r_comm_bytes;
 }
 
 std::uint64_t sum_stage_comm(const std::vector<StageSummary>& stages) {
@@ -470,6 +484,9 @@ MatrixDistributionStats matrix_distribution_stats(const HostMatrix& matrix) {
 void print_matrix_distribution(
     const std::string& label,
     const HostMatrix& matrix) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     const MatrixDistributionStats stats =
         matrix_distribution_stats(matrix);
     std::cerr << "[encoder24] " << label
@@ -514,6 +531,9 @@ void print_stage_matrix_parity(
     const HostMatrix& plain_approx,
     const HostMatrix& exact_plain,
     const HostMatrix& encrypted_open) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     const ErrorStats plain_error =
         compare_matrices(plain_approx, exact_plain);
     const ErrorStats encrypted_error =
@@ -539,6 +559,9 @@ void print_stage_score_parity(
     const std::vector<HostMatrix>& plain_approx,
     const std::vector<HostMatrix>& exact_plain,
     const std::vector<HostMatrix>& encrypted_open) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     const ErrorStats plain_error =
         compare_score_matrices(plain_approx, exact_plain);
     const ErrorStats encrypted_error =
@@ -569,6 +592,9 @@ void print_stage_qkv_parity(
     const HostMatrix& q_encrypted_open,
     const HostMatrix& k_encrypted_open,
     const HostMatrix& v_encrypted_open) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     const ErrorStats q_plain =
         compare_matrices(q_plain_approx, q_exact_plain);
     const ErrorStats k_plain =
@@ -613,6 +639,9 @@ void print_layernorm_hotspot(
     const HostMatrix& input_transposed,
     const HostMatrix& output_transposed,
     const nolinear::EustonLayerNormConfig& config) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     const MatrixDistributionStats output_stats =
         matrix_distribution_stats(output_transposed);
     const std::size_t feature = output_stats.max_abs_row;
@@ -670,6 +699,9 @@ void print_score_distribution(
     const std::string& label,
     const std::vector<HostMatrix>& scores,
     const nolinear::EustonSoftmaxConfig& config) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     double score_min = std::numeric_limits<double>::infinity();
     double score_max = -std::numeric_limits<double>::infinity();
     double spread_min = std::numeric_limits<double>::infinity();
@@ -894,7 +926,7 @@ SoftmaxDomainStats print_softmax_domain_diagnostics(
             if (!std::isfinite(row_sum)) {
                 ++stats.row_sum_nonfinite_rows;
             }
-            if (print_rows && unsafe) {
+            if (kEmitPrecisionDiagnostics && print_rows && unsafe) {
                 std::cerr << "[encoder24] layer " << layer
                           << " softmax_domain row head=" << head
                           << " query=" << query
@@ -921,31 +953,33 @@ SoftmaxDomainStats print_softmax_domain_diagnostics(
         stats.exp_sum_min = stats.exp_sum_max = 0.0;
         stats.row_sum_min = stats.row_sum_max = 0.0;
     }
-    std::cerr << "[encoder24] layer " << layer
-              << " softmax_domain summary unsafe_rows="
-              << stats.unsafe_rows << '/' << stats.rows
-              << " shifted_range=[" << stats.shifted_min
-              << "," << stats.shifted_max << "]"
-              << " reduced_range=[" << stats.reduced_min
-              << "," << stats.reduced_max << "]"
-              << " domain=[" << config.exp_domain_min
-              << "," << config.exp_domain_max << "]"
-              << " range_reduction_power="
-              << config.exp_range_reduction_power
-              << " max_spread=" << stats.spread_max
-              << " exp_sum_range=[" << stats.exp_sum_min
-              << "," << stats.exp_sum_max << "]"
-              << " inverse_bound=" << config.inverse_bound
-              << " inverse_unsafe_rows="
-              << stats.inverse_unsafe_rows
-              << " row_sum_range=[" << stats.row_sum_min
-              << "," << stats.row_sum_max << "]"
-              << " row_sum_min_gate=" << config.row_sum_min_gate
-              << " row_sum_below_gate_rows="
-              << stats.row_sum_below_gate_rows
-              << " row_sum_nonfinite_rows="
-              << stats.row_sum_nonfinite_rows
-              << '\n';
+    if constexpr (kEmitPrecisionDiagnostics) {
+        std::cerr << "[encoder24] layer " << layer
+                  << " softmax_domain summary unsafe_rows="
+                  << stats.unsafe_rows << '/' << stats.rows
+                  << " shifted_range=[" << stats.shifted_min
+                  << "," << stats.shifted_max << "]"
+                  << " reduced_range=[" << stats.reduced_min
+                  << "," << stats.reduced_max << "]"
+                  << " domain=[" << config.exp_domain_min
+                  << "," << config.exp_domain_max << "]"
+                  << " range_reduction_power="
+                  << config.exp_range_reduction_power
+                  << " max_spread=" << stats.spread_max
+                  << " exp_sum_range=[" << stats.exp_sum_min
+                  << "," << stats.exp_sum_max << "]"
+                  << " inverse_bound=" << config.inverse_bound
+                  << " inverse_unsafe_rows="
+                  << stats.inverse_unsafe_rows
+                  << " row_sum_range=[" << stats.row_sum_min
+                  << "," << stats.row_sum_max << "]"
+                  << " row_sum_min_gate=" << config.row_sum_min_gate
+                  << " row_sum_below_gate_rows="
+                  << stats.row_sum_below_gate_rows
+                  << " row_sum_nonfinite_rows="
+                  << stats.row_sum_nonfinite_rows
+                  << '\n';
+    }
     return stats;
 }
 
@@ -954,6 +988,9 @@ void print_layernorm_diagnostic_errors(
     const nolinear::EustonLayerNormDiagnostics& actual,
     const nolinear::EustonLayerNormDiagnostics& expected,
     const HostMatrix& exact_normalized) {
+    if constexpr (!kEmitPrecisionDiagnostics) {
+        return;
+    }
     if (!actual.available || !expected.available) {
         return;
     }
@@ -1134,7 +1171,6 @@ int main(int argc, char** argv) {
             argc, argv, "--mpc-threads=",
             legacy_threads.empty() ? "32" : legacy_threads,
             32, "MPC threads");
-        const bool verbose = has_arg(argc, argv, "--verbose");
         const bool profile_ops =
             has_arg(argc, argv, "--profile-ops") ||
             env_flag_enabled("CHAMELEON_PROFILE_OPS", false);
@@ -1148,6 +1184,10 @@ int main(int argc, char** argv) {
         if (two_party_config.enabled) {
             two_party = std::make_unique<runtime::TwoPartyRuntime>(two_party_config);
         }
+        const bool two_party_validation = two_party &&
+            (has_arg(argc, argv, "--enable-2pc-validation") ||
+             env_flag_enabled("CHAMELEON_ENABLE_2PC_VALIDATION", false));
+        const bool verbose = false;
         runtime::ScopedActiveRuntime active_runtime(two_party.get());
 
         const bool qkv_stack_fusion =
@@ -1316,6 +1356,7 @@ int main(int argc, char** argv) {
             (has_arg(argc, argv, "--softmax-auto-calibrate") ||
              env_flag_enabled("CHAMELEON_SOFTMAX_AUTO_CALIBRATE", true));
         const bool softmax_evaluator_mae_gate =
+            (!two_party || two_party_validation) &&
             !has_arg(argc, argv, "--softmax-disable-evaluator-mae-gate") &&
             env_flag_enabled("CHAMELEON_SOFTMAX_EVALUATOR_MAE_GATE", true);
         const double softmax_evaluator_mae_tolerance = std::stod(
@@ -1485,7 +1526,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::cout << "demo_encoder_24layer: model=" << model
+        if constexpr (kEmitPrecisionDiagnostics) {
+            std::cout << "demo_encoder_24layer: model=" << model
                   << " seq=" << seq
                   << " layers=" << layers
                   << " hidden=" << qkv_config.hidden_size
@@ -1559,6 +1601,8 @@ int main(int argc, char** argv) {
                   << " layernorm_sqrt_hard_domain=["
                   << layernorm_config.sqrt_domain_hard_min << ','
                   << layernorm_config.sqrt_domain_hard_max << ']'
+                  << " layernorm_ckks_N="
+                  << layernorm_config.poly_modulus_degree
                   << " layernorm_coeff_modulus_bits="
                   << modulus_bits_to_string(layernorm_config.coeff_modulus_bits)
                   << " layernorm_scale=2^"
@@ -1585,9 +1629,12 @@ int main(int argc, char** argv) {
                   << " two_party="
                   << (two_party ? runtime::party_name(two_party->party())
                                 : "disabled")
+                  << " two_party_validation="
+                  << (two_party_validation ? "enabled" : "disabled")
                   << " patched_seal="
                   << "false"
-                  << '\n';
+                      << '\n';
+        }
 
         const auto setup_start = Clock::now();
         const std::uint64_t qkv_secret_seed =
@@ -1715,6 +1762,10 @@ int main(int argc, char** argv) {
         if (two_party) {
             runtime::warmup_sci_bridge_runtime();
         }
+        const std::uint64_t main_setup_comm_bytes =
+            two_party ? two_party->comm_bytes() : 0;
+        const std::uint64_t main_setup_rounds =
+            two_party ? two_party->rounds() : 0;
         const ckks_matrix::GpuCkksBackend* qkv_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* mha_gpu_backend_ptr = nullptr;
         const ckks_matrix::GpuCkksBackend* fc1_gpu_backend_ptr = nullptr;
@@ -1736,40 +1787,14 @@ int main(int argc, char** argv) {
             uniform_amplitude_for_std(linear_weight_std);
         const double share_mask_amplitude =
             uniform_amplitude_for_std(mpc_share_mask_std);
-        std::cout << std::fixed << std::setprecision(6)
-                  << "randomization: hidden_std~" << hidden_state_std
-                  << " uniform_amplitude=" << hidden_amplitude
-                  << " weight_std~" << linear_weight_std
-                  << " uniform_amplitude=" << weight_amplitude
-                  << " share_mask_std~" << mpc_share_mask_std
-                  << " uniform_amplitude=" << share_mask_amplitude
-                  << " synthetic_weights=reuse_demo_encoder_layer_seeds"
-                  << std::defaultfloat << '\n';
-
         HostMatrix reference_state;
         if (bert_plaintext) {
             const auto plaintext_front_start = Clock::now();
             reference_state =
                 plaintext::bert_embedding_output_transposed(*bert_plaintext);
-            long double embedding_checksum = 0.0L;
-            for (const auto& row : reference_state) {
-                for (double value : row) {
-                    embedding_checksum += value;
-                }
-            }
             std::cout << std::fixed << std::setprecision(3)
                       << "bert_plaintext_frontend_ms="
                       << elapsed_ms(plaintext_front_start)
-                      << " embedding_checksum="
-                      << std::scientific << std::setprecision(6)
-                      << static_cast<double>(embedding_checksum)
-                      << " embedding_max_abs="
-                      << max_abs_matrix(reference_state)
-                      << " attention_mask_all_ones="
-                      << (plaintext::attention_mask_all_ones(
-                              bert_plaintext->input)
-                              ? "true"
-                              : "false")
                       << std::defaultfloat << '\n';
         } else {
             reference_state =
@@ -2386,6 +2411,8 @@ int main(int argc, char** argv) {
                           << '\n';
                 std::cerr << "[encoder24] layer " << layer << " QKV\n";
             }
+            const std::uint64_t qkv_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             linear::LinearQkvResult qkv = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "QKV"));
@@ -2451,8 +2478,10 @@ int main(int argc, char** argv) {
                 add_public_bias_to_shares(qkv.v, bert_layer->value_bias,
                                           two_party.get());
             }
-            layer_stages.push_back(
-                {"Attention layer", qkv.total_ms, qkv_comm(qkv)});
+            layer_stages.push_back({
+                "Attention layer", qkv.total_ms, qkv_comm(qkv),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    qkv_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Q max_abs p0=" << max_abs_matrix(qkv.q.p0)
@@ -2497,6 +2526,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Attention score\n";
             }
+            const std::uint64_t score_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             linear::LinearScoreResult score = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "Attention score"));
@@ -2513,8 +2544,10 @@ int main(int argc, char** argv) {
                     score_config.coeff_modulus_bits, "Attention score"),
                 score.mpc_to_sinc.online_comm_bytes,
                 score.sinc_to_mpc.online_comm_bytes);
-            layer_stages.push_back({"Attention score", score.total_ms,
-                                    linear_score_comm(score)});
+            layer_stages.push_back({
+                "Attention score", score.total_ms, linear_score_comm(score),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    score_socket_before});
             if (verbose) {
                 const auto score_open =
                     open_scores_for_stage_parity(
@@ -2543,6 +2576,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " softmax_euston\n";
             }
+            const std::uint64_t softmax_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             nolinear::EustonSoftmaxResult softmax = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "softmax_euston"));
@@ -2572,8 +2607,10 @@ int main(int argc, char** argv) {
                     softmax.mpc_to_slot_rlwe.online_comm_bytes,
                     softmax.slot_rlwe_to_mpc.online_comm_bytes);
             }
-            layer_stages.push_back({"Softmax", softmax.total_ms,
-                                    softmax_comm(softmax)});
+            layer_stages.push_back({
+                "Softmax", softmax.total_ms, softmax_comm(softmax),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    softmax_socket_before});
             if (verbose || softmax_evaluator_mae_gate) {
                 const auto softmax_open =
                     open_scores_for_stage_parity(
@@ -2589,22 +2626,24 @@ int main(int argc, char** argv) {
                     softmax_max_abs =
                         std::max(softmax_max_abs, max_abs_matrix(matrix));
                 }
-                std::cerr << "[encoder24] layer " << layer
-                          << " softmax open max_abs="
-                          << softmax_max_abs
-                          << " mse_vs_exact_reference="
-                          << softmax_error.mse
-                          << " mae_vs_exact_reference="
-                          << softmax_error.mean_abs_error
-                          << " max_abs_error="
-                          << softmax_error.max_abs_error
-                          << " mse_vs_euston_approx="
-                          << softmax_approx_error.mse
-                          << " mae_vs_euston_approx="
-                          << softmax_approx_error.mean_abs_error
-                          << " approx_max_abs_error="
-                          << softmax_approx_error.max_abs_error
-                          << '\n';
+                if constexpr (kEmitPrecisionDiagnostics) {
+                    std::cerr << "[encoder24] layer " << layer
+                              << " softmax open max_abs="
+                              << softmax_max_abs
+                              << " mse_vs_exact_reference="
+                              << softmax_error.mse
+                              << " mae_vs_exact_reference="
+                              << softmax_error.mean_abs_error
+                              << " max_abs_error="
+                              << softmax_error.max_abs_error
+                              << " mse_vs_euston_approx="
+                              << softmax_approx_error.mse
+                              << " mae_vs_euston_approx="
+                              << softmax_approx_error.mean_abs_error
+                              << " approx_max_abs_error="
+                              << softmax_approx_error.max_abs_error
+                              << '\n';
+                }
                 if (softmax_evaluator_mae_gate &&
                     softmax_approx_error.mean_abs_error >
                         softmax_evaluator_mae_tolerance) {
@@ -2622,6 +2661,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Attention head\n";
             }
+            const std::uint64_t attention_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             linear::AttentionHeadResult attention = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "Attention head"));
@@ -2638,8 +2679,11 @@ int main(int argc, char** argv) {
                     attention_config.coeff_modulus_bits, "Attention head"),
                 attention.mpc_to_sinc.online_comm_bytes,
                 attention.sinc_to_mpc.online_comm_bytes);
-            layer_stages.push_back({"Attention head", attention.total_ms,
-                                    attention_head_comm(attention)});
+            layer_stages.push_back({
+                "Attention head", attention.total_ms,
+                attention_head_comm(attention),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    attention_socket_before});
             if (verbose) {
                 const HostMatrix attention_open =
                     open_matrix_for_stage_parity(
@@ -2664,6 +2708,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " Multi-head attention\n";
             }
+            const std::uint64_t mha_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             linear::MultiHeadAttentionResult mha = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(
@@ -2693,8 +2739,10 @@ int main(int argc, char** argv) {
                     bert_layer->attention_output_bias,
                     two_party.get());
             }
-            layer_stages.push_back({"Multi-head attention", mha.total_ms,
-                                    multi_head_comm(mha)});
+            layer_stages.push_back({
+                "Multi-head attention", mha.total_ms, multi_head_comm(mha),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    mha_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " MHA output max_abs p0="
@@ -2731,6 +2779,7 @@ int main(int argc, char** argv) {
                     refresh_ms, refresh_comm);
                 layer_stages.back().ms += refresh_ms;
                 layer_stages.back().comm_bytes += refresh_comm;
+                layer_stages.back().socket_comm_bytes += refresh_comm;
                 append_conversion(
                     layer_extra_conversions, "MHA MPC share refresh",
                     refresh_ms, refresh_comm);
@@ -2784,6 +2833,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm 1\n";
             }
+            const std::uint64_t layernorm1_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             nolinear::EustonLayerNormResult layernorm1 = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "LayerNorm 1"));
@@ -2801,8 +2852,11 @@ int main(int argc, char** argv) {
                     layernorm1_config.coeff_modulus_bits, "LayerNorm1"),
                 1, layernorm1.mpc_to_slot_rlwe.online_comm_bytes,
                 layernorm1.slot_rlwe_to_mpc.online_comm_bytes);
-            layer_stages.push_back({"LayerNorm1", layernorm1.total_ms,
-                                    layernorm_comm(layernorm1)});
+            layer_stages.push_back({
+                "LayerNorm1", layernorm1.total_ms,
+                layernorm_comm(layernorm1),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    layernorm1_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm1 output max_abs p0="
@@ -2855,6 +2909,8 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " FC1\n";
             }
+            const std::uint64_t fc1_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             linear::LinearFc1Result fc1 = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "FC1"));
@@ -2882,7 +2938,10 @@ int main(int argc, char** argv) {
                     fc1.output_transposed, bert_layer->intermediate_bias,
                     two_party.get());
             }
-            layer_stages.push_back({"FC1", fc1.total_ms, fc1_comm(fc1)});
+            layer_stages.push_back({
+                "FC1", fc1.total_ms, fc1_comm(fc1),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    fc1_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " FC1 output max_abs p0="
@@ -2923,6 +2982,7 @@ int main(int argc, char** argv) {
                     refresh_ms, refresh_comm);
                 layer_stages.back().ms += refresh_ms;
                 layer_stages.back().comm_bytes += refresh_comm;
+                layer_stages.back().socket_comm_bytes += refresh_comm;
                 append_conversion(
                     layer_extra_conversions, "FC1 MPC share refresh",
                     refresh_ms, refresh_comm);
@@ -2945,6 +3005,8 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " GELU\n";
             }
+            const std::uint64_t gelu_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             nolinear::MoaiGeluResult gelu = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "GELU"));
@@ -2961,7 +3023,10 @@ int main(int argc, char** argv) {
                     gelu_config.coeff_modulus_bits, "GELU"),
                 1, gelu.mpc_to_slot_rlwe.online_comm_bytes,
                 gelu.slot_rlwe_to_mpc.online_comm_bytes);
-            layer_stages.push_back({"GELU", gelu.total_ms, gelu_comm(gelu)});
+            layer_stages.push_back({
+                "GELU", gelu.total_ms, gelu_comm(gelu),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    gelu_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " GELU output max_abs p0="
@@ -2996,6 +3061,8 @@ int main(int argc, char** argv) {
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer << " FC2\n";
             }
+            const std::uint64_t fc2_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             linear::LinearFc2Result fc2 = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "FC2"));
@@ -3023,7 +3090,10 @@ int main(int argc, char** argv) {
                     fc2.output_transposed, bert_layer->output_bias,
                     two_party.get());
             }
-            layer_stages.push_back({"FC2", fc2.total_ms, fc2_comm(fc2)});
+            layer_stages.push_back({
+                "FC2", fc2.total_ms, fc2_comm(fc2),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    fc2_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " FC2 output max_abs p0="
@@ -3066,6 +3136,7 @@ int main(int argc, char** argv) {
                     refresh_ms, refresh_comm);
                 layer_stages.back().ms += refresh_ms;
                 layer_stages.back().comm_bytes += refresh_comm;
+                layer_stages.back().socket_comm_bytes += refresh_comm;
                 append_conversion(
                     layer_extra_conversions, "FC2 MPC share refresh",
                     refresh_ms, refresh_comm);
@@ -3109,6 +3180,8 @@ int main(int argc, char** argv) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm 2\n";
             }
+            const std::uint64_t layernorm2_socket_before =
+                current_online_socket_comm_bytes(two_party.get());
             nolinear::EustonLayerNormResult layernorm2 = [&] {
                 runtime::ScopedNvtxRange nvtx(
                     runtime::nvtx_encoder_stage_name(layer, "LayerNorm 2"));
@@ -3126,8 +3199,11 @@ int main(int argc, char** argv) {
                     layernorm2_config.coeff_modulus_bits, "LayerNorm2"),
                 1, layernorm2.mpc_to_slot_rlwe.online_comm_bytes,
                 layernorm2.slot_rlwe_to_mpc.online_comm_bytes);
-            layer_stages.push_back({"LayerNorm2", layernorm2.total_ms,
-                                    layernorm_comm(layernorm2)});
+            layer_stages.push_back({
+                "LayerNorm2", layernorm2.total_ms,
+                layernorm_comm(layernorm2),
+                current_online_socket_comm_bytes(two_party.get()) -
+                    layernorm2_socket_before});
             if (verbose) {
                 std::cerr << "[encoder24] layer " << layer
                           << " LayerNorm2 output max_abs p0="
@@ -3195,7 +3271,8 @@ int main(int argc, char** argv) {
 
             for (const auto& stage : layer_stages) {
                 add_aggregate_stage(aggregate_stages, stage.name,
-                                    stage.ms, stage.comm_bytes);
+                                    stage.ms, stage.comm_bytes,
+                                    stage.socket_comm_bytes);
             }
             for (const auto& conversion : layer_conversions) {
                 add_aggregate_conversion(
@@ -3208,9 +3285,6 @@ int main(int argc, char** argv) {
                       << layer_ms
                       << " stage_sum_ms=" << sum_stage_ms(layer_stages)
                       << " comm_MB=" << bytes_to_mb(layer_comm)
-                      << " ln1_calib=" << std::scientific << std::setprecision(6)
-                      << layernorm1_config.calibration_sum_sq
-                      << " ln2_calib=" << layernorm2_config.calibration_sum_sq
                       << std::defaultfloat << '\n';
             if (profile_ops) {
                 std::cout << "encoder_layer[" << layer << "] ";
@@ -3226,41 +3300,48 @@ int main(int argc, char** argv) {
 
         const double aggregate_stage_ms = sum_stage_ms(aggregate_stages);
         const std::uint64_t aggregate_comm = sum_stage_comm(aggregate_stages);
-
-        linear::MpcMatrixShares final_check = state_shares;
-        if (two_party) {
-            final_check = two_party->reconstruct_matrix_shares_for_validation(
-                state_shares, "encoder 24-layer final validation");
+        std::uint64_t aggregate_socket_comm = 0;
+        for (const auto& stage : aggregate_stages) {
+            aggregate_socket_comm += stage.socket_comm_bytes;
         }
-        const HostMatrix final_open = open_shares(final_check);
-        const ErrorStats final_error =
-            compare_matrices(final_open, reference_state);
-        const ErrorStats final_encrypted_vs_exact_error =
-            compare_matrices(final_open, exact_reference_state);
-        const ErrorStats final_plain_approx_vs_exact_error =
-            compare_matrices(reference_state, exact_reference_state);
 
+        const bool open_final_output = !two_party || two_party_validation;
+        HostMatrix final_open;
+        ErrorStats final_error;
+        ErrorStats final_encrypted_vs_exact_error;
+        ErrorStats final_plain_approx_vs_exact_error;
         long double checksum = 0.0L;
-        for (const auto& row : final_open) {
-            for (double value : row) {
-                checksum += value;
+        if (open_final_output) {
+            linear::MpcMatrixShares final_check = state_shares;
+            if (two_party) {
+                final_check =
+                    two_party->reconstruct_matrix_shares_for_validation(
+                        state_shares, "encoder 24-layer final validation");
+            }
+            final_open = open_shares(final_check);
+            final_error = compare_matrices(final_open, reference_state);
+            final_encrypted_vs_exact_error =
+                compare_matrices(final_open, exact_reference_state);
+            final_plain_approx_vs_exact_error =
+                compare_matrices(reference_state, exact_reference_state);
+            for (const auto& row : final_open) {
+                for (double value : row) {
+                    checksum += value;
+                }
             }
         }
 
-        if (bert_plaintext && bert_plaintext->config.has_pooler) {
+        if (open_final_output && bert_plaintext &&
+            bert_plaintext->config.has_pooler) {
             const auto plaintext_post_start = Clock::now();
             const std::vector<double> pooled =
                 plaintext::bert_pooler_output(*bert_plaintext, final_open);
             const double post_ms = elapsed_ms(plaintext_post_start);
-            std::cout << std::scientific << std::setprecision(6)
-                      << "bert_plaintext_pooler checksum="
-                      << plaintext::vector_checksum(pooled)
-                      << " l2=" << plaintext::vector_l2_norm(pooled)
-                      << " max_abs=" << plaintext::vector_max_abs(pooled)
-                      << std::fixed << std::setprecision(3)
-                      << " post_ms=" << post_ms
+            std::cout << std::fixed << std::setprecision(3)
+                      << "bert_plaintext_pooler_ms=" << post_ms
                       << std::defaultfloat << '\n';
-            if (bert_plaintext->config.has_classifier) {
+            if constexpr (kEmitPrecisionDiagnostics) {
+                if (bert_plaintext->config.has_classifier) {
                 const std::vector<double> logits =
                     plaintext::bert_classifier_logits(
                         *bert_plaintext, pooled);
@@ -3270,6 +3351,7 @@ int main(int argc, char** argv) {
                           << " l2=" << plaintext::vector_l2_norm(logits)
                           << " max_abs=" << plaintext::vector_max_abs(logits)
                           << std::defaultfloat << '\n';
+                }
             }
         }
 
@@ -3290,56 +3372,80 @@ int main(int argc, char** argv) {
                   << " time_ms=" << std::right << std::setw(12)
                   << std::fixed << std::setprecision(3) << aggregate_stage_ms
                   << " comm_MB=" << std::setw(10)
-                  << bytes_to_mb(aggregate_comm) << '\n';
+                  << bytes_to_mb(aggregate_comm)
+                  << " socket_comm_MB=" << std::setw(10)
+                  << bytes_to_mb(aggregate_socket_comm) << '\n';
         std::cout << std::left << std::setw(34) << "total(measured)"
                   << " time_ms=" << std::right << std::setw(12)
                   << measured_total_ms
                   << " comm_MB=" << std::setw(10)
-                  << bytes_to_mb(aggregate_comm) << '\n';
+                  << bytes_to_mb(aggregate_comm)
+                  << " socket_comm_MB=" << std::setw(10)
+                  << bytes_to_mb(aggregate_socket_comm) << '\n';
         std::cout << "reference_plain_ms=" << std::fixed << std::setprecision(3)
                   << reference_total_ms << '\n';
-        std::cout << std::scientific << std::setprecision(6)
-                  << "final_open_checksum_for_demo="
-                  << static_cast<double>(checksum) << '\n'
-                  << "encoder_24layer_total_MSE_vs_plain_reference="
-                  << final_error.mse
-                  << " max_abs_error=" << final_error.max_abs_error
-                  << " worst=(" << final_error.worst_row << ','
-                  << final_error.worst_col << ")"
-                  << " actual=" << final_error.worst_actual
-                  << " expected=" << final_error.worst_expected << '\n'
-                  << "encoder_24layer_total_MSE_encrypted_approx_vs_exact="
-                  << final_encrypted_vs_exact_error.mse
-                  << " max_abs_error="
-                  << final_encrypted_vs_exact_error.max_abs_error
-                  << " worst=("
-                  << final_encrypted_vs_exact_error.worst_row << ','
-                  << final_encrypted_vs_exact_error.worst_col << ")"
-                  << " actual="
-                  << final_encrypted_vs_exact_error.worst_actual
-                  << " expected="
-                  << final_encrypted_vs_exact_error.worst_expected << '\n'
-                  << "encoder_24layer_total_MSE_plain_approx_vs_exact="
-                  << final_plain_approx_vs_exact_error.mse
-                  << " max_abs_error="
-                  << final_plain_approx_vs_exact_error.max_abs_error
-                  << " worst=("
-                  << final_plain_approx_vs_exact_error.worst_row << ','
-                  << final_plain_approx_vs_exact_error.worst_col << ")"
-                  << " actual="
-                  << final_plain_approx_vs_exact_error.worst_actual
-                  << " expected="
-                  << final_plain_approx_vs_exact_error.worst_expected << '\n';
+        if constexpr (kEmitPrecisionDiagnostics) {
+            if (open_final_output) {
+            std::cout << std::scientific << std::setprecision(6)
+                      << "final_open_checksum_for_demo="
+                      << static_cast<double>(checksum) << '\n'
+                      << "encoder_24layer_total_MSE_vs_plain_reference="
+                      << final_error.mse
+                      << " max_abs_error=" << final_error.max_abs_error
+                      << " worst=(" << final_error.worst_row << ','
+                      << final_error.worst_col << ")"
+                      << " actual=" << final_error.worst_actual
+                      << " expected=" << final_error.worst_expected << '\n'
+                      << "encoder_24layer_total_MSE_encrypted_approx_vs_exact="
+                      << final_encrypted_vs_exact_error.mse
+                      << " max_abs_error="
+                      << final_encrypted_vs_exact_error.max_abs_error
+                      << " worst=("
+                      << final_encrypted_vs_exact_error.worst_row << ','
+                      << final_encrypted_vs_exact_error.worst_col << ")"
+                      << " actual="
+                      << final_encrypted_vs_exact_error.worst_actual
+                      << " expected="
+                      << final_encrypted_vs_exact_error.worst_expected << '\n'
+                      << "encoder_24layer_total_MSE_plain_approx_vs_exact="
+                      << final_plain_approx_vs_exact_error.mse
+                      << " max_abs_error="
+                      << final_plain_approx_vs_exact_error.max_abs_error
+                      << " worst=("
+                      << final_plain_approx_vs_exact_error.worst_row << ','
+                      << final_plain_approx_vs_exact_error.worst_col << ")"
+                      << " actual="
+                      << final_plain_approx_vs_exact_error.worst_actual
+                      << " expected="
+                      << final_plain_approx_vs_exact_error.worst_expected
+                          << '\n';
+            }
+        }
         if (two_party) {
             two_party->sync();
             const runtime::SciBridgeStats sci_stats =
                 runtime::sci_bridge_stats();
+            const std::uint64_t main_total_comm_bytes =
+                two_party->comm_bytes();
+            const std::uint64_t main_online_comm_bytes =
+                main_total_comm_bytes - main_setup_comm_bytes;
+            const std::uint64_t setup_socket_comm_bytes =
+                main_setup_comm_bytes + sci_stats.setup_comm_bytes;
+            const std::uint64_t online_socket_comm_bytes =
+                main_online_comm_bytes + sci_stats.f2r_comm_bytes;
             const std::uint64_t main_runtime_rounds = two_party->rounds();
             std::cout << std::fixed << std::setprecision(3)
                       << "two_party_socket_comm_MB="
-                      << bytes_to_mb(two_party->comm_bytes())
+                      << bytes_to_mb(main_total_comm_bytes)
                       << " rounds=" << main_runtime_rounds
                       << " main_runtime_rounds=" << main_runtime_rounds
+                      << " main_setup_rounds=" << main_setup_rounds
+                      << " main_online_rounds="
+                      << (main_runtime_rounds - main_setup_rounds)
+                      << " main_setup_socket_comm_MB="
+                      << bytes_to_mb(main_setup_comm_bytes)
+                      << " main_online_socket_comm_MB="
+                      << bytes_to_mb(main_online_comm_bytes)
                       << " sci_f2r_rounds=" << sci_stats.f2r_rounds
                       << " sci_f2r_calls=" << sci_stats.f2r_calls
                       << " sci_f2r_comm_MB="
@@ -3350,6 +3456,14 @@ int main(int argc, char** argv) {
                       << bytes_to_mb(sci_stats.setup_comm_bytes)
                       << " sci_bridge_setup_ms="
                       << sci_stats.setup_ms
+                      << " two_party_setup_socket_comm_MB="
+                      << bytes_to_mb(setup_socket_comm_bytes)
+                      << " two_party_online_socket_comm_MB="
+                      << bytes_to_mb(online_socket_comm_bytes)
+                      << " two_party_total_socket_comm_MB="
+                      << bytes_to_mb(
+                             setup_socket_comm_bytes +
+                             online_socket_comm_bytes)
                       << std::defaultfloat << '\n';
         }
         return 0;

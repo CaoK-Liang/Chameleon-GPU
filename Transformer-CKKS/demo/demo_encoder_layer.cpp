@@ -44,6 +44,8 @@ struct StageSummary {
     std::string name;
     double ms = 0.0;
     std::uint64_t comm_bytes = 0;
+    // Bytes actually sent by this process on the main and SCI online sockets.
+    std::uint64_t socket_comm_bytes = 0;
 };
 
 struct ConversionSummary {
@@ -497,7 +499,9 @@ void print_stage(const StageSummary& stage) {
               << " time_ms=" << std::right << std::setw(12)
               << std::fixed << std::setprecision(3) << stage.ms
               << " comm_MB=" << std::setw(10)
-              << bytes_to_mb(stage.comm_bytes) << '\n';
+              << bytes_to_mb(stage.comm_bytes)
+              << " socket_comm_MB=" << std::setw(10)
+              << bytes_to_mb(stage.socket_comm_bytes) << '\n';
 }
 
 void print_conversion_detail(const std::string& prefix,
@@ -681,6 +685,8 @@ void print_encoder_stage_breakdown(
                   << " time_ms=" << std::fixed << std::setprecision(3)
                   << stages[i].ms
                   << " comm_MB=" << bytes_to_mb(stages[i].comm_bytes)
+                  << " socket_comm_MB="
+                  << bytes_to_mb(stages[i].socket_comm_bytes)
                   << '\n';
     }
 }
@@ -700,7 +706,8 @@ void print_conversion_breakdown(
     std::cout << "[conversion-profile-total] " << scope
               << " time_ms=" << profile_conversion_ms(conversions)
               << " comm_MB="
-              << bytes_to_mb(profile_conversion_comm(conversions)) << '\n';
+              << bytes_to_mb(profile_conversion_comm(conversions))
+              << " accounting=party_sent_payload_only" << '\n';
 }
 
 PhaseSummary make_phase_summary(
@@ -1212,6 +1219,9 @@ int main(int argc, char** argv) {
                   << " patched_seal="
                   << "false"
                   << '\n';
+        std::cout << "[communication-accounting] comm_MB="
+                  << "party_sent_payload_only recv_bytes=excluded"
+                  << " socket_fields=separate" << '\n';
         std::cout << "score/attention SinC CKKS: N="
                   << score_config.poly_modulus_degree
                   << " coeff_modulus_bits="

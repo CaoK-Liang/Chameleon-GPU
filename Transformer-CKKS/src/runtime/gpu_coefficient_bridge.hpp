@@ -691,13 +691,18 @@ inline GpuCoeffRlweBridgeResult gpu_mpc_to_coeff_rlwe_bridge(
             gpu_bridge_detail::set_raw_rlwe_ciphertext_moduli(
                 raw, level.coeff_moduli);
             raw.components = encrypted_components;
-            result.profile.online_comm_bytes +=
-                gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
             if (runtime && runtime->is_alice()) {
+                result.profile.online_comm_bytes +=
+                    gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
                 gpu_bridge_detail::send_raw_rlwe_ciphertext(*runtime, raw);
                 result.profile.online_ms +=
                     gpu_bridge_detail::elapsed_ms(online_start);
                 continue;
+            }
+
+            if (runtime == nullptr) {
+                result.profile.online_comm_bytes +=
+                    gpu_bridge_detail::raw_rlwe_wire_bytes(raw);
             }
 
             gpu_bridge_detail::add_ntt_plain_to_components_c0(
@@ -976,13 +981,13 @@ inline linear::MpcMatrixShares gpu_coeff_rlwe_to_mpc_gpu_local(
             throw std::invalid_argument(
                 "coefficient-packed matrix shape exceeds ring degree");
         }
-        profile.online_comm_bytes +=
-            gpu_bridge_detail::raw_rlwe_wire_bytes_for_shape(
-                ring_degree, moduli.size(), 2);
         const std::uint64_t modulus = moduli.front();
         const auto components =
             ckks_matrix::gpu::gpu_download_rlwe_ciphertext(
                 *ciphertexts.ciphertexts[strip]);
+        profile.online_comm_bytes +=
+            gpu_bridge_detail::raw_rlwe_wire_bytes_for_shape(
+                ring_degree, moduli.size(), components.size());
         const std::vector<std::uint64_t> coeffs =
             gpu_backend.decrypt_rlwe_to_coeffs(
                 backend_parms_id, components, ciphertexts.scale);

@@ -23,7 +23,7 @@ struct EustonSoftmaxConfig {
     std::vector<double> public_exp_shift_by_head;
     std::vector<std::vector<double>> public_exp_shift_by_head_query;
 
-    std::size_t poly_modulus_degree = 16384;
+    std::size_t poly_modulus_degree = 32768;
     std::vector<int> coeff_modulus_bits =
         {58, 40, 41, 41, 41, 41, 41, 42, 39, 39, 39, 58};
     int scale_bits = 38;

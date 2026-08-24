@@ -3556,7 +3556,8 @@ bool gpu_device_memory_pool_enabled() {
 
 struct CachedDeviceBlock {
     void* ptr = nullptr;
-    cudaEvent_t ready = nullptr;
+    cudaEvent_t legacy_ready = nullptr;
+    cudaEvent_t per_thread_ready = nullptr;
 };
 
 class DeviceMemoryPool {
@@ -3564,8 +3565,10 @@ public:
     ~DeviceMemoryPool() {
         for (auto& entry : free_blocks_) {
             for (auto& block : entry.second) {
-                if (block.ready != nullptr)
-                    cudaEventDestroy(block.ready);
+                if (block.legacy_ready != nullptr)
+                    cudaEventDestroy(block.legacy_ready);
+                if (block.per_thread_ready != nullptr)
+                    cudaEventDestroy(block.per_thread_ready);
                 if (block.ptr != nullptr)
                     cudaFree(block.ptr);
             }
@@ -3578,11 +3581,18 @@ public:
         if (found != free_blocks_.end()) {
             auto& blocks = found->second;
             for (auto it = blocks.begin(); it != blocks.end(); ++it) {
-                if (it->ready == nullptr ||
-                    cudaEventQuery(it->ready) == cudaSuccess) {
+                const bool legacy_done =
+                    it->legacy_ready == nullptr ||
+                    cudaEventQuery(it->legacy_ready) == cudaSuccess;
+                const bool per_thread_done =
+                    it->per_thread_ready == nullptr ||
+                    cudaEventQuery(it->per_thread_ready) == cudaSuccess;
+                if (legacy_done && per_thread_done) {
                     void* ptr = it->ptr;
-                    if (it->ready != nullptr)
-                        cudaEventDestroy(it->ready);
+                    if (it->legacy_ready != nullptr)
+                        cudaEventDestroy(it->legacy_ready);
+                    if (it->per_thread_ready != nullptr)
+                        cudaEventDestroy(it->per_thread_ready);
                     blocks.erase(it);
                     return ptr;
                 }
@@ -3596,17 +3606,25 @@ public:
     void release(void* ptr, std::size_t bytes) noexcept {
         if (ptr == nullptr || bytes == 0)
             return;
-        cudaEvent_t ready = nullptr;
-        if (cudaEventCreateWithFlags(&ready, cudaEventDisableTiming) !=
-                cudaSuccess ||
-            cudaEventRecord(ready, 0) != cudaSuccess) {
-            if (ready != nullptr)
-                cudaEventDestroy(ready);
+        cudaEvent_t legacy_ready = nullptr;
+        cudaEvent_t per_thread_ready = nullptr;
+        if (cudaEventCreateWithFlags(
+                &legacy_ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(
+                &per_thread_ready, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventRecord(legacy_ready, cudaStreamLegacy) != cudaSuccess ||
+            cudaEventRecord(per_thread_ready, cudaStreamPerThread) !=
+                cudaSuccess) {
+            if (legacy_ready != nullptr)
+                cudaEventDestroy(legacy_ready);
+            if (per_thread_ready != nullptr)
+                cudaEventDestroy(per_thread_ready);
             cudaFree(ptr);
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        free_blocks_[bytes].push_back(CachedDeviceBlock{ptr, ready});
+        free_blocks_[bytes].push_back(
+            CachedDeviceBlock{ptr, legacy_ready, per_thread_ready});
     }
 
 private:

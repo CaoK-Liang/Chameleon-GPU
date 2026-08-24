@@ -14,7 +14,8 @@ struct MoaiGeluConfig {
     std::size_t intermediate_size = 4096;
     bool transposed_input = true;
 
-    std::size_t poly_modulus_degree = 32768;
+    // The 435-bit degree-24 chain fits the 438-bit tc128 budget at N=16384.
+    std::size_t poly_modulus_degree = 16384;
     // Degree-24 MOAI GELU has large negative-tail cancellation after
     // input scaling; 45-bit middle primes preserve enough CKKS precision.
     std::vector<int> coeff_modulus_bits =

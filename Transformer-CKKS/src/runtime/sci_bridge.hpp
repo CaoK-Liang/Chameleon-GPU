@@ -24,12 +24,14 @@ namespace transformer_ckks::runtime {
 
 struct FieldToRingResult {
     std::vector<std::int64_t> ring_share;
+    // SCI NetIO's get_comm() is the current party's send counter.
     std::uint64_t comm_bytes = 0;
     std::uint64_t rounds = 0;
     double wall_ms = 0.0;
 };
 
 struct SciBridgeStats {
+    // Communication fields below are per-party bytes sent, never received.
     std::uint64_t setup_comm_bytes = 0;
     std::uint64_t setup_rounds = 0;
     double setup_ms = 0.0;

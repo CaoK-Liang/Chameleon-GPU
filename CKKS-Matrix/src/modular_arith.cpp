@@ -1,7 +1,9 @@
 #include "modular_arith.hpp"
 
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 
 namespace ckks_matrix {
@@ -79,8 +81,13 @@ int64_t encode_scaled_integer(double value, long double scale) {
     const long double scaled = static_cast<long double>(value) * scale;
     const long double min_int = static_cast<long double>(std::numeric_limits<int64_t>::min());
     const long double max_int = static_cast<long double>(std::numeric_limits<int64_t>::max());
-    if (scaled < min_int || scaled > max_int)
-        throw std::overflow_error("Scaled plaintext value does not fit in int64_t");
+    if (!std::isfinite(scaled) || scaled < min_int || scaled > max_int) {
+        std::ostringstream message;
+        message << std::setprecision(20)
+                << "Scaled plaintext value does not fit in int64_t: value="
+                << value << ", scale=" << scale << ", scaled=" << scaled;
+        throw std::overflow_error(message.str());
+    }
     return static_cast<int64_t>(std::llround(scaled));
 }
 
